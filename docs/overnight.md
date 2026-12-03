@@ -366,6 +366,10 @@ Uncertainties / not from the manual (COP1):
    ignored.
 6. **Tininess**: detected after rounding (result denormal, or zero produced
    by an inexact operation). The manual doesn't say before/after rounding.
+   **CORRECTION (2026-12-03):** wrong. 8.2.6 says "The MIPS architecture
+   detects an underflow after rounding" with the unbounded-exponent
+   definition, and the check above missed results that round to exactly
+   +-2^Emin. Fixed: see "Silent cases" below.
 7. **FCR0 Rev field**: not given; 0.
 8. **Overflow on CVT.S.D** follows Table 8-1 like arithmetic (O and I,
    result by rounding mode). Underflow there follows the same E / flush rule.
@@ -561,3 +565,67 @@ and keeps a history comment.
 - Manual 8.2.7 "Restrictions": a NaN, infinity or denormal operand raises an unimplemented operation (FPE, E). That is what the code does now.
 - Hardware: infinity converts to infinity with no flags; a quiet NaN gives the default NaN with V set (no trap while V is disabled).
 - This is outside the six approved, so per the standing rule it waits for the user.
+
+
+## Silent cases and manual gaps from the nemu64-test triage (2026-12-03)
+
+The standing rule is "follow hardware where the manual is silent or says undefined". Each case is marked
+NOT FROM THE MANUAL in code and tests. Source: nemu64-test, plus ares where
+the test only shows the effect.
+
+**Results:**
+- nemu64-test: **Failed 372 of 4637** (was 427).
+- Dillon's ROMs: 26 of 26.
+- Unit tests: 472,652 checks, 0 failures (-Werror, ASan/UBSan).
+
+| Case | Hardware behavior now implemented |
+|---|---|
+| Address Error (AdEL/AdES), all sources: load/store alignment, segment errors, fetch | Context, XContext and EntryHi are loaded from the bad address as for a TLB exception (BadVPN2, R; ASID kept). 6.4.7 names only BadVAddr. |
+| CACHE with an address not word-aligned | AdEL (the manual lists Address Error for CACHE without a rule) |
+| JAL/JALR/BGEZAL in another jump's delay slot | links to the first jump's target + 4 (the manual does not define a jump in a delay slot) |
+| Unused CP0 registers 7, 21–25, 31 | read the last value written to any CP0 register (MFC0 sign-extends, DMFC0 all 64 bits) |
+| CFC0, CTC0, BC0 (COP0 rs 2, 6, 8) | inert, no exception. My earlier code treated them as gamma (RI), which was a misreading of Figure 16-1: they are COPz encodings with no CP0 operation. test_reserved_instructions dropped them from its RI list, with history; a new test pins them as inert. |
+| PRId Rev | 0x22 (PRId 0x0B22); the manual gives no Rev |
+| Random with Wired > 31 | counts down modulo 64 and reloads 31 on reaching Wired. Identical to the manual for Wired <= 31. |
+| TLB PageMask | the upper bit of each bit pair is kept (0x2000 → 0, 0x4000 → 0x6000) |
+| TLB EntryLo | bits 25:1 + G are stored (0x3FFFFFFF → 0x03FFFFFE) |
+| FPU registers | see below |
+
+**FPU register model.** `fgr[]` is now the 32 physical 64-bit registers:
+- FR=0 32-bit FGRs: even = low half of `fgr[n]`, odd = high half of `fgr[n-1]`.
+- Where the manual says undefined, ares's hardware model applies:
+  - fs operands use `fgr[fs & ~1]` when FR=0; ft uses `fgr[ft]`.
+  - Results go to `fgr[fd]`; a 32-bit result zeroes the upper half.
+  - MOV copies all 64 bits.
+  - A change of FR keeps the physical registers.
+- Test helpers set_s/set_d/get_s/get_d now implement the Figure 7-1 view on the physical registers (history comment).
+- test_fr_register_modes uses them instead of raw `fgr[]`; the values are unchanged.
+
+**Manual gaps fixed (from the manual):**
+- **PErr:** bits 7:0.
+- **CacheErr:** read-only 0.
+- **TagHi:** 0.
+- **TagLo:** PTagLo 27:8 and PState 7:6; the rest reads 0.
+- PErr, CacheErr and TagHi agree with hardware.
+
+**Tininess (manual-conformance bug):** 8.2.6 defines it as "after rounding, exponent unbounded". A MUL, DIV or CVT result that rounds to exactly ±2^Emin is now rechecked with the exact value doubled (exact scaling). The new vectors were verified with exact rational arithmetic. The nemu64 DIV.S min-normal/1.0000001 cases now pass.
+
+**Revert check:** putting back each old behavior fails its tests. The first pass found that three FPU-model reverts went unnoticed; test_fpu_register_model_not_from_manual was added, and all are caught now.
+
+### New direct contradictions: not changed, waiting for the user
+
+They are outside the six approved, so per the standing rule they are batched here:
+
+1. **CVT.S.D / CVT.D.S of infinity or a quiet NaN** (12 nemu64 cases).
+   - Manual 8.2.7: unimplemented operation (E). This is what the code does now.
+   - Hardware: infinity → infinity, no flags; QNaN → default NaN with V.
+2. **Address not sign-extended in 32-bit mode** (LW/SW, 2 cases).
+   - Manual, every load/store page: "In the 32-bit Kernel mode, the high-order 32 bits are ignored during virtual address creation". This is what the code does now; test_address_calculation pins it.
+   - Hardware: AdEL/AdES with the full 64-bit BadVAddr.
+   - The earlier triage put this under "silent"; that was wrong.
+3. **TagLo write mask** (1 case, plus a knock-on failure in nemu64's TagHi test, which reads TagLo).
+   - Figure 5-18: bits 31:28 and 5:0 are RFU and read 0. This is what the code does now.
+   - Hardware: all 32 bits read back (0x89ABCDEF).
+
+**Still open (not decisions):**
+- RE (reverse-endian user mode): 7 cases, a manual-defined feature not implemented yet.

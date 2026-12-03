@@ -168,7 +168,10 @@ typedef struct {
     /* CP0 registers used by exception processing (others in cp0_other). */
     uint32_t cp0_cause;
     uint64_t cp0_epc, cp0_errorepc;
-    uint64_t cp0_other[32]; /* plain storage for registers not modelled (7, 21-29, 31) */
+    uint64_t cp0_other[32]; /* storage for registers 26-29 (PErr, CacheErr, TagLo, TagHi) */
+    /* NOT FROM THE MANUAL: the unused registers 7, 21-25 and 31 read back
+       the last value written to any CP0 register (nemu64-test cop0). */
+    uint64_t cp0_latch;
 
     /* Memory management (Chapter 5). */
     Vr4300TlbEntry tlb[VR4300_TLB_ENTRIES];

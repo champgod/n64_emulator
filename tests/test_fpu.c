@@ -83,21 +83,26 @@ static void setup(uint32_t status) {
     cpu.fcr31 = 0;
 }
 
-/* Put values in FPRs following the register layout of Figure 7-1. */
-static void set_s(unsigned r, uint32_t v) { cpu.fgr[r] = (cpu.fgr[r] & ~0xFFFFFFFFull) | v; }
-static void set_d(unsigned r, uint64_t v) {
-    if (cpu.cp0_status & VR4300_STATUS_FR) {
-        cpu.fgr[r] = v;
-    } else {
-        cpu.fgr[r] = (uint32_t)v;
-        cpu.fgr[r + 1] = v >> 32;
-    }
+/* Put values in FPRs following the register layout of Figure 7-1, on the
+   physical registers cpu.fgr[] (see vr4300.c): with FR = 0 an odd 32-bit
+   FGR is the high half of the even register. History: until the hardware
+   register model, fgr[] held the 32-bit FGRs themselves with FR = 0. */
+static void set_s(unsigned r, uint32_t v) {
+    if ((cpu.cp0_status & VR4300_STATUS_FR) || !(r & 1u))
+        cpu.fgr[r] = (cpu.fgr[r] & ~0xFFFFFFFFull) | v;
+    else
+        cpu.fgr[r & ~1u] = (cpu.fgr[r & ~1u] & 0xFFFFFFFFull) | ((uint64_t)v << 32);
 }
-static uint32_t get_s(unsigned r) { return (uint32_t)cpu.fgr[r]; }
+static void set_d(unsigned r, uint64_t v) {
+    cpu.fgr[(cpu.cp0_status & VR4300_STATUS_FR) ? r : r & ~1u] = v;
+}
+static uint32_t get_s(unsigned r) {
+    if ((cpu.cp0_status & VR4300_STATUS_FR) || !(r & 1u))
+        return (uint32_t)cpu.fgr[r];
+    return (uint32_t)(cpu.fgr[r & ~1u] >> 32);
+}
 static uint64_t get_d(unsigned r) {
-    if (cpu.cp0_status & VR4300_STATUS_FR)
-        return cpu.fgr[r];
-    return ((uint64_t)(uint32_t)cpu.fgr[r + 1] << 32) | (uint32_t)cpu.fgr[r];
+    return cpu.fgr[(cpu.cp0_status & VR4300_STATUS_FR) ? r : r & ~1u];
 }
 
 static unsigned cause(void) { return (cpu.fcr31 >> VR4300_FCR31_CAUSE_SHIFT) & 0x3Fu; }
@@ -551,6 +556,53 @@ static void test_underflow(void) { /* 7.2.4 FS bit, Table 7-2, 8.2.6, Table 8-2 
     CHECK_EQ(op_s(F_MUL, 0x01000000u, S_HALF, RN, 0), S_MIN);
 }
 
+
+/* 8.2.6: tininess "after rounding" = the result rounded as though the
+   exponent range were unbounded lies strictly between +-2^Emin. Results that
+   round to exactly +-2^Emin in the format can still be tiny. Vectors checked
+   with exact rational arithmetic; the DIV.S cases are nemu64-test
+   "COP1: DIV.S" (1.1754944e-38 / 1.0000001, RP and RM -> U, I).
+   History: added after the nemu64-test triage showed the check missed them. */
+static void test_tininess_at_min_normal(void) {
+    /* DIV.S 2^-126 / (1 + 2^-23), RP: rounds to 2^-126 in the format, tiny unbounded */
+    trap_s(RP, S, F_DIV, S_MIN, 0x3F800001u, E_); /* FS = 0: unimplemented */
+    setup(ST_KERNEL);
+    cpu.fcr31 = VR4300_FCR31_FS | RP;
+    set_s(2, S_MIN);
+    set_s(4, 0x3F800001u);
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 4, 2, 0, F_DIV)), VR4300_OK);
+    CHECK_EQ(get_s(0), S_MIN); /* flushed: +2^Emin in RP */
+    CHECK_EQ(cause(), U_ | I_);
+    CHECK_EQ(flags(), U_ | I_);
+    setup(ST_KERNEL);
+    cpu.fcr31 = VR4300_FCR31_FS | RM;
+    set_s(2, S_MIN | 0x80000000u);
+    set_s(4, 0x3F800001u);
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 4, 2, 0, F_DIV)), VR4300_OK);
+    CHECK_EQ(get_s(0), S_MIN | 0x80000000u);
+    CHECK_EQ(cause(), U_ | I_);
+    /* MUL.S (1 - 2^-23) * 2^-126 (1 + 2^-23) = 2^-126 (1 - 2^-46): rounds to
+       2^-126 both ways, not tiny: only I */
+    CHECK_EQ(op_s(F_MUL, 0x3F7FFFFEu, 0x00800001u, RN, I_), S_MIN);
+    CHECK_EQ(op_s(F_MUL, 0x3F7FFFFEu, 0x00800001u, RP, I_), S_MIN);
+    /* MUL.S (1 - 4000 * 2^-24) * 2^-126 (1 + 2000 * 2^-23): in RN rounds to
+       2^-126 in the format but below it unbounded (tiny); in RP not tiny */
+    trap_s(RN, S, F_MUL, 0x3F7FF060u, 0x008007D0u, E_);
+    CHECK_EQ(op_s(F_MUL, 0x3F7FF060u, 0x008007D0u, RP, I_), S_MIN);
+    /* the same with the operands swapped (other scaling branch) */
+    trap_s(RN, S, F_MUL, 0x008007D0u, 0x3F7FF060u, E_);
+    /* CVT.S.D of 2^-126 (1 - 2^-25 - 2^-40): RN rounds to 2^-126 in the
+       format, tiny unbounded. 2^-126 (1 - 2^-26): not tiny. */
+    trap_s(RN, D, F_CVT_S, 0x380FFFFFEFFFE000ull, 0, E_);
+    setup(ST_KERNEL);
+    set_d(2, 0x380FFFFFF8000000ull);
+    CHECK_EQ(vr4300_execute(&cpu, cop1(D, 0, 2, 0, F_CVT_S)), VR4300_OK);
+    CHECK_EQ(get_s(0), S_MIN);
+    CHECK_EQ(cause(), I_);
+    /* double: DIV.D 2^-1022 / (1 + 2^-52), RP: rounds to 2^-1022, tiny */
+    trap_s(RP, D, F_DIV, D_MIN, 0x3FF0000000000001ull, E_);
+}
+
 static void test_unimplemented_operation(void) { /* 8.2.7, Table 8-2, B.1.5 */
     /* Denormalized source */
     trap_s(0, S, F_ADD, S_DEN, S_ONE, E_);
@@ -924,18 +976,20 @@ static void test_bc1(void) { /* pp.561-564 */
 static void test_fr_register_modes(void) { /* 7.2.1, 7.2.2, Figure 7-1 */
     /* FR = 0: double operands live in even/odd pairs */
     setup(ST_KERNEL);
-    cpu.fgr[2] = 0x00000000u;           /* 1.5 = 0x3FF8000000000000 */
-    cpu.fgr[3] = 0x3FF80000u;
-    cpu.fgr[4] = 0x00000000u;           /* 2.25 = 0x4002000000000000 */
-    cpu.fgr[5] = 0x40020000u;
+    /* (History: these wrote/read cpu.fgr[] as 32-bit FGRs; now through the
+       Figure 7-1 helpers on the physical registers. Same values.) */
+    set_s(2, 0x00000000u);           /* 1.5 = 0x3FF8000000000000 */
+    set_s(3, 0x3FF80000u);
+    set_s(4, 0x00000000u);           /* 2.25 = 0x4002000000000000 */
+    set_s(5, 0x40020000u);
     CHECK_EQ(vr4300_execute(&cpu, cop1(D, 4, 2, 6, F_ADD)), VR4300_OK);
-    CHECK_EQ((uint32_t)cpu.fgr[6], 0x00000000u);
-    CHECK_EQ((uint32_t)cpu.fgr[7], 0x400E0000u); /* 3.75 */
+    CHECK_EQ(get_s(6), 0x00000000u);
+    CHECK_EQ(get_s(7), 0x400E0000u); /* 3.75 */
     /* single operands use the even register's 32 bits */
-    cpu.fgr[8] = S_ONE;
-    cpu.fgr[10] = S_TWO;
+    set_s(8, S_ONE);
+    set_s(10, S_TWO);
     CHECK_EQ(vr4300_execute(&cpu, cop1(S, 10, 8, 12, F_ADD)), VR4300_OK);
-    CHECK_EQ((uint32_t)cpu.fgr[12], S_THREE);
+    CHECK_EQ(get_s(12), S_THREE);
     /* FR = 1: 32 independent 64-bit registers, odd numbers valid */
     setup(ST_KERNEL | VR4300_STATUS_FR);
     cpu.fgr[1] = 0x3FF8000000000000ull;
@@ -948,6 +1002,80 @@ static void test_fr_register_modes(void) { /* 7.2.1, 7.2.2, Figure 7-1 */
     cpu.fgr[9] = S_TWO;
     CHECK_EQ(vr4300_execute(&cpu, cop1(S, 9, 7, 11, F_ADD)), VR4300_OK);
     CHECK_EQ((uint32_t)cpu.fgr[11], S_THREE);
+}
+
+
+/* NOT FROM THE MANUAL (undefined there: odd registers with FR = 0, the upper
+   half after a 32-bit result, a change of FR). Hardware register model,
+   nemu64-test cop1/full_vs_half_mode.rs; see fpr_read in vr4300.c. */
+static void test_fpu_register_model_not_from_manual(void) {
+    const uint32_t FR = VR4300_STATUS_FR;
+    /* A 32-bit result zeroes the upper half (FR = 1): "DMFC1 after ADD.S" */
+    setup(ST_KERNEL | FR);
+    cpu.fgr[0] = 0x0000111122223333ull;
+    cpu.fgr[28] = 0x01234567C1200000ull; /* -10.0f, junk above */
+    cpu.fgr[30] = 0x0123456741800000ull; /* 16.0f */
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 30, 28, 0, F_ADD)), VR4300_OK);
+    CHECK_EQ(cpu.fgr[0], 0x40C00000ull); /* 6.0f, upper half 0 */
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 0, 28, 2, F_CVT_W)), VR4300_OK);
+    CHECK_EQ(cpu.fgr[2], 0xFFFFFFF6ull); /* W result: upper half 0 too */
+    /* MOV.S copies all 64 bits */
+    cpu.fgr[31] = 0x01234567C1800000ull;
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 0, 31, 7, F_MOV)), VR4300_OK);
+    CHECK_EQ(cpu.fgr[7], 0x01234567C1800000ull);
+    /* FR = 0: fs drops its low bit, ft does not ("Comparisons in half mode
+       with odd register indices") */
+    setup(ST_KERNEL);
+    cpu.fgr[4] = 0x2222222212345678ull;
+    cpu.fgr[5] = 0x2222222222345678ull;
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 4, 5, 0, F_C + 2)), VR4300_OK); /* C.EQ.S $5, $4 */
+    CHECK_EQ(cpu.fcr31 & VR4300_FCR31_C, VR4300_FCR31_C);
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 5, 4, 0, F_C + 2)), VR4300_OK); /* C.EQ.S $4, $5 */
+    CHECK_EQ(cpu.fcr31 & VR4300_FCR31_C, 0);
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 5, 5, 0, F_C + 2)), VR4300_OK); /* $5 vs $5: unequal */
+    CHECK_EQ(cpu.fcr31 & VR4300_FCR31_C, 0);
+    /* upper 32 bits are not compared */
+    cpu.fgr[0] = 0x0000000022223333ull;
+    cpu.fgr[2] = 0x1111111122223333ull;
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 2, 0, 0, F_C + 2)), VR4300_OK);
+    CHECK_EQ(cpu.fcr31 & VR4300_FCR31_C, VR4300_FCR31_C);
+    /* FR = 0, S result to an odd fd: written to that physical register's low
+       half (not visible to MFC1 with FR = 0), upper half zeroed */
+    cpu.fgr[3] = 0xAAAAAAAABBBBBBBBull;
+    cpu.fgr[28] = 0xC1200000ull;
+    cpu.fgr[30] = 0x41800000ull;
+    CHECK_EQ(vr4300_execute(&cpu, cop1(S, 30, 28, 3, F_ADD)), VR4300_OK);
+    CHECK_EQ(cpu.fgr[3], 0x40C00000ull);
+    /* D operation, FR = 0: odd fs uses the even register, odd ft its own */
+    cpu.fgr[28] = 0xC024000000000000ull; /* -10.0 */
+    cpu.fgr[29] = 0x4024000000000000ull; /* 10.0 */
+    cpu.fgr[30] = 0x4030000000000000ull; /* 16.0 */
+    cpu.fgr[31] = 0xC030000000000000ull; /* -16.0 */
+    CHECK_EQ(vr4300_execute(&cpu, cop1(D, 30, 29, 1, F_ADD)), VR4300_OK); /* ADD.D $1, $29, $30 */
+    CHECK_EQ(cpu.fgr[1], 0x4018000000000000ull); /* -10 + 16 = 6, into physical 1 */
+    CHECK_EQ(vr4300_execute(&cpu, cop1(D, 31, 28, 2, F_ADD)), VR4300_OK); /* ft = 31 itself */
+    CHECK_EQ(cpu.fgr[2], 0xC03A000000000000ull); /* -10 + -16 = -26 */
+    /* A change of FR keeps the physical registers ("Move To/From in Mixed
+       Mode", "MTC1 with odd index in 32 bit mode") */
+    setup(ST_KERNEL | FR);
+    cpu.gpr[1] = 0x0000111122223333ull;
+    CHECK_EQ(vr4300_execute(&cpu, DMTC1(1, 0)), VR4300_OK);
+    cpu.gpr[1] = 0x4444555566667777ull;
+    CHECK_EQ(vr4300_execute(&cpu, DMTC1(1, 1)), VR4300_OK);
+    cpu.cp0_status &= ~FR;
+    CHECK_EQ(vr4300_execute(&cpu, DMFC1(2, 0)), VR4300_OK);
+    CHECK_EQ(cpu.gpr[2], 0x0000111122223333ull);
+    CHECK_EQ(vr4300_execute(&cpu, DMFC1(2, 1)), VR4300_OK); /* odd: the pair of 0 */
+    CHECK_EQ(cpu.gpr[2], 0x0000111122223333ull);
+    CHECK_EQ(vr4300_execute(&cpu, MFC1(2, 1)), VR4300_OK);  /* odd FGR: high half of 0 */
+    CHECK_EQ(cpu.gpr[2], 0x1111u);
+    cpu.gpr[1] = 0x01234567u;
+    CHECK_EQ(vr4300_execute(&cpu, MTC1(1, 1)), VR4300_OK);
+    cpu.cp0_status |= FR;
+    CHECK_EQ(vr4300_execute(&cpu, DMFC1(2, 0)), VR4300_OK);
+    CHECK_EQ(cpu.gpr[2], 0x0123456722223333ull);
+    CHECK_EQ(vr4300_execute(&cpu, DMFC1(2, 1)), VR4300_OK); /* physical 1 untouched */
+    CHECK_EQ(cpu.gpr[2], 0x4444555566667777ull);
 }
 
 /* NOT FROM THE MANUAL: pins the default Q-NaN encoding chosen in vr4300.c
@@ -967,6 +1095,7 @@ void run_fpu_tests(void) {
     RUN(test_default_results);
     RUN(test_enabled_exceptions);
     RUN(test_underflow);
+    RUN(test_tininess_at_min_normal);
     RUN(test_unimplemented_operation);
     RUN(test_abs_neg_mov);
     RUN(test_convert_float_formats);
@@ -976,5 +1105,6 @@ void run_fpu_tests(void) {
     RUN(test_compare);
     RUN(test_bc1);
     RUN(test_fr_register_modes);
+    RUN(test_fpu_register_model_not_from_manual);
     RUN(test_default_qnan_not_from_manual);
 }

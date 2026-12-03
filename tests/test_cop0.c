@@ -828,6 +828,236 @@ static void test_tlb_refill_round_trip(void) {
     CHECK_EQ(cpu.tlb[cpu.cp0_index].lo0, lo(0x10, 0, 1, 1, 0));
 }
 
+
+/* NOT FROM THE MANUAL (manual silent: 6.4.7 names only BadVAddr). Hardware
+   loads Context, XContext and EntryHi from the bad address on every Address
+   Error exception, as for a TLB exception; ASID is kept
+   (nemu64-test address_error_exception/mod.rs, tlb64/exceptions.rs). */
+static void check_adr_regs(uint64_t va, unsigned code) {
+    CHECK_EQ(exc_code_of(cpu.cp0_cause), code);
+    CHECK_EQ(cpu.bad_vaddr, va);
+    uint64_t vpn = (va >> 13) & 0x7FFFFFFull, r = va >> 62;
+    CHECK_EQ(cpu.cp0_context, 0xFFFFFFFFFF800000ull | ((vpn & 0x7FFFFu) << 4)); /* PTEBase kept */
+    CHECK_EQ(cpu.cp0_xcontext & 0x1FFFFFFFFull, (vpn << 4) | (r << 31));
+    CHECK_EQ(cpu.cp0_entryhi, (vpn << 13) | (r << 62) | 0x5Au); /* ASID 0x5A kept */
+}
+
+static void adr_setup(uint32_t status) {
+    boot(status);
+    cpu.cp0_context = 0xFFFFFFFFFF800000ull;
+    cpu.cp0_xcontext = 0;
+    cpu.cp0_entryhi = 0x5A;
+}
+
+static void test_address_error_context_not_from_manual(void) {
+    /* unaligned LW / SW (nemu64: Context 0x403ff0 for VA 0x807FE002-ish) */
+    adr_setup(ST_KERNEL);
+    cpu.gpr[1] = 0xFFFFFFFF807FE002ull;
+    CHECK_EQ(run1(LW(2, 1, 0)), VR4300_EXCEPTION);
+    check_adr_regs(0xFFFFFFFF807FE002ull, ADEL);
+    CHECK_EQ(cpu.cp0_context & 0x7FFFF0u, 0x403FF0u); /* the triage example */
+    adr_setup(ST_KERNEL);
+    cpu.gpr[1] = 0xFFFFFFFF80012341ull;
+    CHECK_EQ(run1(SW(2, 1, 0)), VR4300_EXCEPTION);
+    check_adr_regs(0xFFFFFFFF80012341ull, ADES);
+    /* unaligned fetch (jump to an odd address) */
+    adr_setup(ST_KERNEL);
+    cpu.gpr[1] = 0xFFFFFFFF80024682ull;
+    put(0, enc_r(0x08, 1, 0, 0, 0)); /* JR r1 */
+    put(1, NOP);
+    vr4300_set_pc(&cpu, PROG);
+    CHECK_EQ(step(), VR4300_OK);
+    CHECK_EQ(step(), VR4300_OK);
+    CHECK_EQ(step(), VR4300_EXCEPTION);
+    check_adr_regs(0xFFFFFFFF80024682ull, ADEL);
+    /* segment errors in 64-bit addressing mode (nemu64 tlb64/exceptions.rs) */
+    static const uint64_t bad[] = { 0x0000010000020FF4ull, 0x4000010000020FF4ull,
+                                    0xC00000FF80000000ull, 0xC00000FFFFFFFFF4ull,
+                                    0xC000010000020FF4ull };
+    for (unsigned i = 0; i < 5; i++) {
+        adr_setup(ST_KERNEL | VR4300_STATUS_KX);
+        cpu.gpr[1] = bad[i];
+        CHECK_EQ(run1(LW(2, 1, 0)), VR4300_EXCEPTION);
+        check_adr_regs(bad[i], ADEL);
+    }
+    /* unaligned in 64-bit mode: XContext R and VPN2(39:13) */
+    adr_setup(ST_KERNEL | VR4300_STATUS_KX);
+    cpu.gpr[1] = 0x400000FFFFFFFFFBull;
+    CHECK_EQ(run1(LW(2, 1, 0)), VR4300_EXCEPTION);
+    check_adr_regs(0x400000FFFFFFFFFBull, ADEL);
+    CHECK_EQ(cpu.cp0_xcontext & 0x1FFFFFFFFull, 0x80000000ull | 0x7FFFFFF0ull);
+}
+
+/* NOT FROM THE MANUAL: CACHE with an address not word-aligned raises AdEL
+   (nemu64-test "Unaligned CACHE (data/instruction) address"). */
+static void test_cache_alignment_not_from_manual(void) {
+    static const unsigned ops[2] = { 0x01, 0x00 }; /* Data / Instr Index (Writeback) Invalidate */
+    for (unsigned k = 0; k < 2; k++) {
+        adr_setup(ST_KERNEL);
+        uint32_t cache = (0x2Fu << 26) | (1u << 21) | (ops[k] << 16);
+        cpu.gpr[1] = 0xFFFFFFFF80010000ull;
+        CHECK_EQ(run1(cache), VR4300_OK);
+        cpu.gpr[1] = 0xFFFFFFFF80010004ull; /* word aligned: fine */
+        CHECK_EQ(run1(cache), VR4300_OK);
+        cpu.gpr[1] = 0xFFFFFFFF80010002ull;
+        CHECK_EQ(run1(cache), VR4300_EXCEPTION);
+        check_adr_regs(0xFFFFFFFF80010002ull, ADEL);
+        CHECK_EQ(cpu.cp0_epc, PROG);
+    }
+}
+
+
+/* Wired > 31 (manual: Random lies in [Wired, 31], which is empty here).
+   NOT FROM THE MANUAL: hardware counts down modulo 64 and reloads 31 on
+   reaching Wired (nemu64-test "Wired OOB/Random": 0..63 is seen). */
+static void test_random_wired_above_31_not_from_manual(void) {
+    boot(ST_KERNEL);
+    for (unsigned i = 0; i < 64; i++)
+        put(i, NOP);
+    cpu.cp0_wired = 40;
+    cpu.cp0_random = 31;
+    unsigned seen[64] = { 0 };
+    for (unsigned k = 0; k < 100; k++) {
+        vr4300_set_pc(&cpu, PROG);
+        CHECK_EQ(step(), VR4300_OK);
+        seen[cpu.cp0_random]++;
+    }
+    for (unsigned v = 0; v < 64; v++)
+        CHECK_EQ(seen[v] != 0, v < 32 || v >= 40); /* 31..0, 63..40, then 31 */
+    /* sequence detail: 0 -> 63, 40 -> 31 */
+    cpu.cp0_random = 0;
+    vr4300_set_pc(&cpu, PROG);
+    CHECK_EQ(step(), VR4300_OK);
+    CHECK_EQ(cpu.cp0_random, 63);
+    cpu.cp0_random = 40;
+    vr4300_set_pc(&cpu, PROG);
+    CHECK_EQ(step(), VR4300_OK);
+    CHECK_EQ(cpu.cp0_random, 31);
+}
+
+/* NOT FROM THE MANUAL: the TLB keeps the upper bit of each PageMask bit
+   pair, and EntryLo bits 25:1 (+G). nemu64-test tlb/mod.rs vectors. */
+static void test_tlb_stored_bits_not_from_manual(void) {
+    static const uint32_t pm[][2] = {
+        { 0x0000u << 13, 0x0000u << 13 }, { 0x0003u << 13, 0x0003u << 13 },
+        { 0x00FFu << 13, 0x00FFu << 13 }, { 0x0FFFu << 13, 0x0FFFu << 13 },
+        { 0x0001u << 13, 0 },              { 0x0007u << 13, 0x0003u << 13 },
+        { 0x00FFu << 13 | (1u << 21), 0x00FFu << 13 }, /* 0x1FF -> 0xFF */
+        { 0x0002u << 13, 0x0003u << 13 }, { 0x0004u << 13, 0 },
+        { 0x0008u << 13, 0x000Cu << 13 }, { 0x0020u << 13, 0x0030u << 13 },
+        { 0x0C69u << 13, 0x0C3Cu << 13 }, /* 0b00_11_00_01_10_10_01 */
+        { 0x017FC000u, 0x01FFE000u },
+    };
+    boot(ST_KERNEL);
+    for (unsigned i = 0; i < sizeof pm / sizeof pm[0]; i++) {
+        cpu.cp0_pagemask = pm[i][0] & 0x01FFE000u;
+        cpu.cp0_entryhi = 0;
+        cpu.cp0_index = i;
+        CHECK_EQ(run1(TLBWI), VR4300_OK);
+        cpu.cp0_pagemask = 0x12345678u;
+        CHECK_EQ(run1(TLBR), VR4300_OK);
+        CHECK_EQ(cpu.cp0_pagemask, pm[i][1]);
+    }
+    /* EntryLo: (lo0 written, lo0 read, lo1 written, lo1 read) */
+    static const uint32_t el[][4] = {
+        { 0x3FFFFFFFu, 0x03FFFFFEu, 0, 0 },
+        { 0, 0, 0x3FFFFFFFu, 0x03FFFFFEu },
+        { 0x3FFFFFFFu, 0x03FFFFFFu, 0x3FFFFFFFu, 0x03FFFFFFu },
+    };
+    for (unsigned i = 0; i < 3; i++) {
+        cpu.cp0_pagemask = 0;
+        cpu.cp0_entryhi = 0xC00000FFFFFFE0FFull;
+        cpu.cp0_entrylo0 = el[i][0];
+        cpu.cp0_entrylo1 = el[i][2];
+        cpu.cp0_index = 3;
+        CHECK_EQ(run1(TLBWI), VR4300_OK);
+        cpu.cp0_entrylo0 = cpu.cp0_entrylo1 = 0x11111111u;
+        cpu.cp0_entryhi = 0;
+        CHECK_EQ(run1(TLBR), VR4300_OK);
+        CHECK_EQ(cpu.cp0_entrylo0, el[i][1]);
+        CHECK_EQ(cpu.cp0_entrylo1, el[i][3]);
+        CHECK_EQ(cpu.cp0_entryhi, 0xC00000FFFFFFE0FFull);
+    }
+    /* 16 KB: VPN2 bits 14:13 read back 0 */
+    cpu.cp0_pagemask = 0x6000;
+    cpu.cp0_entryhi = 0xFFFFE0FFull;
+    CHECK_EQ(run1(TLBWI), VR4300_OK);
+    CHECK_EQ(run1(TLBR), VR4300_OK);
+    CHECK_EQ(cpu.cp0_entryhi, 0xFFFF80FFull);
+}
+
+/* Unused CP0 registers 7, 21-25, 31. NOT FROM THE MANUAL: they read back the
+   last value written to any CP0 register (nemu64-test "Unused COP0
+   Registers (with extra mtc0)"). */
+static void test_unused_cop0_latch_not_from_manual(void) {
+    static const unsigned unused[] = { 7, 21, 22, 23, 24, 25, 31 };
+    boot(ST_KERNEL);
+    for (unsigned i = 0; i < 7; i++) {
+        wr(unused[i], 0x13171A1Eu);
+        CHECK_EQ(rd(unused[i]), 0x13171A1Eu);
+        wr(VR4300_CP0_COMPARE, 0x8BADF00Du);
+        cpu.gpr[2] = 0;
+        CHECK_EQ(run1(MFC0(2, unused[i])), VR4300_OK);
+        CHECK_EQ(cpu.gpr[2], 0xFFFFFFFF8BADF00Dull); /* MFC0 sign-extends */
+        wr(VR4300_CP0_EPC, 0x0123456789ABCDEFull);    /* DMTC0: 64-bit latch */
+        CHECK_EQ(rd(unused[i]), 0x0123456789ABCDEFull);
+        wr(VR4300_CP0_RANDOM, 0x55);                   /* even a read-only one */
+        CHECK_EQ(rd(unused[i]), 0x55);
+    }
+    CHECK_EQ(rd(VR4300_CP0_COMPARE), 0x8BADF00Du); /* real registers unaffected */
+}
+
+/* TagLo, TagHi (5.4.8, Figure 5-18), PErr (Figure 6-11), CacheErr (Figure
+   6-12). From the manual: RFU bits read 0, CacheErr is read-only. nemu64-test
+   agrees for TagHi (0), PErr (mask 0xFF), CacheErr (0). TagLo: the manual's
+   mask is used here; hardware differs (see docs/overnight.md, waiting for
+   the user). */
+static void test_tag_perr_cacheerr(void) {
+    static const uint64_t vals[] = { 0xF123456789ABCDEFull, ~0ull, 0xFFFFFFFFull, 0x1FFFFFFFFull, 0 };
+    boot(ST_KERNEL);
+    for (unsigned i = 0; i < 5; i++) {
+        wr(28, vals[i]);
+        CHECK_EQ(rd(28), vals[i] & 0x0FFFFFC0u); /* PTagLo 27:8, PState 7:6 */
+        wr(29, vals[i]);
+        CHECK_EQ(rd(29), 0);
+        wr(26, vals[i]);
+        CHECK_EQ(rd(26), vals[i] & 0xFFu);
+        wr(27, vals[i]);
+        CHECK_EQ(rd(27), 0);
+    }
+}
+
+/* PRId: Imp 0x0B from the manual; Rev 0x22 is NOT FROM THE MANUAL (hardware;
+   nemu64-test "ProcessorRevisionID (masking)" accepts 0x0B22 or 0x0B10). */
+static void test_prid_not_from_manual(void) {
+    boot(ST_KERNEL);
+    CHECK_EQ(rd(VR4300_CP0_PRID), 0x0B22u);
+    wr(VR4300_CP0_PRID, 0xFFFFFFFFu);
+    CHECK_EQ(rd(VR4300_CP0_PRID), 0x0B22u);
+}
+
+/* CFC0, CTC0, BC0 (rs 2, 6, 8): COPz encodings in Figure 16-1, no CP0
+   operation defined. NOT FROM THE MANUAL: inert on hardware, no exception
+   (nemu64-test "COP0 CFC0/CTC0/BC0 are recognised (no RI)"). */
+static void test_cop0_cf_ct_bc_inert_not_from_manual(void) {
+    static const unsigned rs[3] = { 2, 6, 8 };
+    for (unsigned i = 0; i < 3; i++)
+        for (unsigned rt = 0; rt < 4; rt++) {
+            boot(ST_KERNEL);
+            for (unsigned r = 1; r < 32; r++)
+                cpu.gpr[r] = 0x1000 + r;
+            uint32_t st = cpu.cp0_status, ca = cpu.cp0_cause;
+            CHECK_EQ(run1(cop0(rs[i], rt, 5) | 0x10u), VR4300_OK);
+            CHECK_EQ(cpu.gpr[rt], rt ? 0x1000u + rt : 0);
+            CHECK_EQ(cpu.gpr[5], 0x1005u);
+            CHECK_EQ(cpu.cp0_status, st);
+            CHECK_EQ(cpu.cp0_cause, ca);
+            CHECK_EQ(cpu.pc, PROG + 4);
+            CHECK_EQ(cpu.next_pc, PROG + 8); /* BC0: no branch (offset 0x2810 words) */
+            CHECK_EQ(cpu.next_in_delay_slot, 0);
+        }
+}
+
 /* ---- Watch, LLAddr ---------------------------------------------------------- */
 
 static void test_watch(void) { /* 6.4.17, 6.3.8 */
@@ -1199,6 +1429,14 @@ void run_cop0_tests(void) {
     RUN(test_tlbwi_tlbr);
     RUN(test_random_and_tlbwr);
     RUN(test_tlbp);
+    RUN(test_address_error_context_not_from_manual);
+    RUN(test_cache_alignment_not_from_manual);
+    RUN(test_random_wired_above_31_not_from_manual);
+    RUN(test_tlb_stored_bits_not_from_manual);
+    RUN(test_unused_cop0_latch_not_from_manual);
+    RUN(test_tag_perr_cacheerr);
+    RUN(test_prid_not_from_manual);
+    RUN(test_cop0_cf_ct_bc_inert_not_from_manual);
     RUN(test_tlb_instruction_usability);
     RUN(test_kernel32_unmapped);
     RUN(test_tlb_mapping_32);

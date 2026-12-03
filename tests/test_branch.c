@@ -282,6 +282,41 @@ static void test_j_region_from_delay_slot(void) {
     CHECK_EQ(cpu.pc, 0xFFFFFFFF90000000ull);
 }
 
+
+/* NOT FROM THE MANUAL (manual does not define a jump in a delay slot).
+   Hardware: a linking jump/branch in the delay slot of another jump links
+   to the first jump's target + 4 (nemu64-test "JAL: Within delay slot of
+   J", "JALR: Within delay slot of JALR", "BGEZAL: Within delay slot of J,
+   but not taken"). */
+static void test_link_in_delay_slot_not_from_manual(void) {
+    /* JAL in the delay slot of J */
+    setup(KSEG0, ST_KERNEL, KSEG0);
+    put(KSEG0, jtype(OP_J, KSEG0 + 0x100));
+    put(KSEG0 + 4, jtype(OP_JAL, KSEG0 + 0x200));
+    STEP_OK();
+    STEP_OK();
+    CHECK_EQ(cpu.gpr[31], KSEG0 + 0x104);
+    /* BGEZAL (not taken) in the delay slot of J: still links */
+    setup(KSEG0, ST_KERNEL, KSEG0);
+    cpu.gpr[1] = 0xFFFFFFFFFFFFFFFFull;
+    put(KSEG0, jtype(OP_J, KSEG0 + 0x100));
+    put(KSEG0 + 4, regimm(0x11, 1, 0x10)); /* BGEZAL r1 */
+    STEP_OK();
+    STEP_OK();
+    CHECK_EQ(cpu.gpr[31], KSEG0 + 0x104);
+    CHECK_EQ(cpu.pc, KSEG0 + 0x100);
+    /* JALR in the delay slot of JALR */
+    setup(KSEG0, ST_KERNEL, KSEG0);
+    cpu.gpr[1] = KSEG0 + 0x180;
+    cpu.gpr[2] = KSEG0 + 0x280;
+    put(KSEG0, enc_r(F_JALR, 1, 0, 5, 0));
+    put(KSEG0 + 4, enc_r(F_JALR, 2, 0, 6, 0));
+    STEP_OK();
+    CHECK_EQ(cpu.gpr[5], KSEG0 + 8); /* outside a delay slot: PC + 8 */
+    STEP_OK();
+    CHECK_EQ(cpu.gpr[6], KSEG0 + 0x184);
+}
+
 static void test_jr_jalr(void) { /* pp.437-438 */
     setup(KSEG0, ST_KERNEL, KSEG0);
     put(KSEG0, enc_r(F_JR, 1, 0, 0, 0));
@@ -490,6 +525,7 @@ void run_branch_tests(void) {
     RUN(test_j_jal);
     RUN(test_j_region_from_delay_slot);
     RUN(test_jr_jalr);
+    RUN(test_link_in_delay_slot_not_from_manual);
     RUN(test_jr_misaligned);
     RUN(test_exception_in_delay_slot);
     RUN(test_fetch_bus_error);

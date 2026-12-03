@@ -197,6 +197,13 @@ static void jump(Vr4300 *cpu, uint64_t target) {
 
 /* GPR[31] / GPR[rd] <- PC + 8 */
 static uint64_t link_addr(const Vr4300 *cpu) {
+    /* NOT FROM THE MANUAL (the manual does not define a jump or branch
+       placed in a delay slot): a linking jump or branch in the delay slot of
+       another jump links to the instruction after the one it returns to,
+       i.e. the first jump's target + 4 (nemu64-test "JAL/JALR/BGEZAL:
+       Within delay slot of J/JALR"). cpu->pc already holds that target. */
+    if (cpu->in_delay_slot)
+        return addr_wrap(cpu, cpu->pc + 4);
     return addr_wrap(cpu, cpu->cur_pc + 8);
 }
 
@@ -525,6 +532,18 @@ static Vr4300Result tlb_exception(Vr4300 *cpu, uint64_t va, int code, int refill
     return VR4300_EXCEPTION;
 }
 
+/*
+ * Address Error exception (AdEL/AdES). The manual sets only BadVAddr
+ * (6.4.7). NOT FROM THE MANUAL: hardware also loads Context, XContext and
+ * EntryHi from the bad address exactly as for a TLB exception: BadVPN2 =
+ * VA(31:13) / VA(39:13), R = VA(63:62), ASID kept (nemu64-test
+ * address_error_exception/mod.rs, tlb64/exceptions.rs).
+ */
+static Vr4300Result address_error(Vr4300 *cpu, uint64_t va, int store) {
+    tlb_exception(cpu, va, store ? VR4300_EXC_ADES : VR4300_EXC_ADEL, 0);
+    return VR4300_EXCEPTION;
+}
+
 /* Lowest page-offset bit that selects the odd page: 0x1000 for 4 KB pages. */
 static uint64_t odd_page_bit(uint32_t mask) {
     return ((uint64_t)(mask >> 1) | 0xFFFu) + 1;
@@ -538,8 +557,7 @@ Vr4300Result vr4300_translate(Vr4300 *cpu, uint64_t va, int access, uint64_t *pa
     }
     switch (segment(cpu, va, pa)) {
     case SEG_ERROR:
-        cpu->bad_vaddr = va;
-        return raise(cpu, store ? VR4300_EXC_ADES : VR4300_EXC_ADEL);
+        return address_error(cpu, va, store);
     case SEG_UNMAPPED:
         return VR4300_OK;
     default:
@@ -575,12 +593,26 @@ Vr4300Result vr4300_translate(Vr4300 *cpu, uint64_t va, int access, uint64_t *pa
     return VR4300_OK;
 }
 
+/*
+ * NOT FROM THE MANUAL (Figure 5-12 lists only the valid PageMask values):
+ * the TLB keeps one bit per pair of PageMask bits, the upper one, so a pair
+ * reads back as 00 or 11 (nemu64-test "PageMask after TLBWI/TLBR", e.g.
+ * 0x2000 -> 0, 0x4000 -> 0x6000).
+ */
+static uint32_t tlb_pagemask(uint32_t m) {
+    uint32_t hi = m & 0x01554000u; /* upper bit of each pair: 14, 16, ... 24 */
+    return hi | (hi >> 1);
+}
+
 static void tlb_write(Vr4300 *cpu, unsigned i) { /* TLBWI / TLBWR (pp.534-535) */
     Vr4300TlbEntry *e = &cpu->tlb[i & 31u];
-    e->mask = cpu->cp0_pagemask;
-    e->hi = cpu->cp0_entryhi & ~(uint64_t)cpu->cp0_pagemask;
-    e->lo0 = cpu->cp0_entrylo0 & ~1u;
-    e->lo1 = cpu->cp0_entrylo1 & ~1u;
+    e->mask = tlb_pagemask(cpu->cp0_pagemask);
+    e->hi = cpu->cp0_entryhi & ~(uint64_t)e->mask;
+    /* NOT FROM THE MANUAL: the TLB holds PFN 25:6, C, D and V (EntryLo bits
+       29:26 are not stored), so TLBR reads them back as 0 (nemu64-test
+       "EntryLo0/1/Hi after TLBWI/TLBR": 0x3FFFFFFF -> 0x03FFFFFE). */
+    e->lo0 = cpu->cp0_entrylo0 & 0x03FFFFFEu;
+    e->lo1 = cpu->cp0_entrylo1 & 0x03FFFFFEu;
     e->g = (int)(cpu->cp0_entrylo0 & cpu->cp0_entrylo1 & 1u);
 }
 
@@ -701,8 +733,7 @@ static Vr4300Result mem_write(Vr4300 *cpu, uint64_t ea, uint64_t addr, unsigned 
 }
 
 static Vr4300Result addr_error(Vr4300 *cpu, uint64_t vaddr, int store) {
-    cpu->bad_vaddr = vaddr;
-    return raise(cpu, store ? VR4300_EXC_ADES : VR4300_EXC_ADEL);
+    return address_error(cpu, vaddr, store);
 }
 
 #define TRY(expr)                              \
@@ -895,7 +926,8 @@ static uint64_t cp0_read(const Vr4300 *cpu, unsigned r) {
     case VR4300_CP0_WATCHHI:  return cpu->cp0_watchhi;
     case VR4300_CP0_XCONTEXT: return cpu->cp0_xcontext;
     case VR4300_CP0_ERROREPC: return cpu->cp0_errorepc;
-    default:                  return cpu->cp0_other[r];
+    case 26: case 27: case 28: case 29: return cpu->cp0_other[r]; /* PErr, CacheErr, TagLo, TagHi */
+    default:                  return cpu->cp0_latch; /* unused: 7, 21-25, 31 */
     }
 }
 
@@ -903,6 +935,7 @@ static uint64_t cp0_read(const Vr4300 *cpu, unsigned r) {
    (RFU) read as zero; read-only registers ignore writes. */
 static void cp0_write(Vr4300 *cpu, unsigned r, uint64_t v) {
     uint32_t v32 = (uint32_t)v;
+    cpu->cp0_latch = v; /* NOT FROM THE MANUAL, see Vr4300.cp0_latch */
     switch (r) {
     case VR4300_CP0_INDEX:    cpu->cp0_index = v32 & 0x8000003Fu; break; /* P, Index 5:0 */
     case VR4300_CP0_RANDOM:   break; /* read-only (5.4.2) */
@@ -945,7 +978,13 @@ static void cp0_write(Vr4300 *cpu, unsigned r, uint64_t v) {
         cpu->cp0_xcontext = (v & XCONTEXT_PTEBASE) | (cpu->cp0_xcontext & ~XCONTEXT_PTEBASE);
         break;
     case VR4300_CP0_ERROREPC: cpu->cp0_errorepc = v; break;
-    default:                  cpu->cp0_other[r] = v; break;
+    case 26: cpu->cp0_other[26] = v32 & 0xFFu; break; /* PErr: Diagnostic 7:0 (Figure 6-11) */
+    case 27: break;                                    /* CacheErr: read-only, 0 (Figure 6-12) */
+    case 28: /* TagLo: PTagLo 27:8, PState 7:6; rest RFU, reads 0 (Figure 5-18) */
+        cpu->cp0_other[28] = v32 & 0x0FFFFFC0u;
+        break;
+    case 29: break;                                    /* TagHi: all RFU, reads 0 (Figure 5-18) */
+    default: break;                                    /* unused: only the latch */
     }
 }
 
@@ -1001,6 +1040,12 @@ static Vr4300Result exec_cop0(Vr4300 *cpu, uint32_t instr) {
             return VR4300_OK;
         }
     }
+    /* CFC0 (2), CTC0 (6), BC0 (8): Figure 16-1 lists CF, CT and BC as COPz
+       encodings, not gamma, but defines no CP0 operation for them.
+       NOT FROM THE MANUAL: on hardware they do nothing and raise no exception
+       (nemu64-test "COP0 CFC0/CTC0/BC0 are recognised (no RI)"). */
+    if (RS(instr) == 0x02 || RS(instr) == 0x06 || RS(instr) == 0x08)
+        return VR4300_OK;
     return raise(cpu, VR4300_EXC_RI); /* gamma: reserved rs codes */
 }
 
@@ -1037,29 +1082,57 @@ enum { FMT_S = 16, FMT_D = 17, FMT_W = 20, FMT_L = 21 };
 static int fp_fr(const Vr4300 *cpu) { return (cpu->cp0_status & VR4300_STATUS_FR) != 0; }
 static int fmt64(unsigned fmt) { return fmt == FMT_D || fmt == FMT_L; }
 
-/* ValueFPR / StoreFPR (p.557-558). With FR = 0 a 64-bit value uses the
-   even/odd FGR pair; odd register numbers are undefined there and are
-   treated as the even register of the pair. */
+/*
+ * FPU registers. cpu->fgr[] holds the 32 physical 64-bit registers. With
+ * FR = 1 they are the 32 FPRs (Figure 7-1). With FR = 0 the manual's 32-bit
+ * FGRs map onto them: an even FGR is the low half of fgr[n], an odd one the
+ * high half of fgr[n - 1], so the even/odd pair holds a double (Figure 7-1,
+ * "high-order bits in the odd register").
+ *
+ * The manual leaves undefined an odd register number in an operation with
+ * FR = 0, and the upper half of a register after a 32-bit result. NOT FROM
+ * THE MANUAL: in those cases this follows hardware (nemu64-test cop1 "odd
+ * index", "half mode", "Upper bits of 32 bit operation"), as modelled by
+ * ares (cpu/interpreter-fpu.cpp):
+ * - fs operands use fgr[fs & ~1] with FR = 0 (low half for S/W);
+ * - ft operands use fgr[ft] (low half for S/W);
+ * - fd results go to fgr[fd]; a 32-bit result zeroes the upper half.
+ */
+static unsigned fpr_index(const Vr4300 *cpu, unsigned r) { return fp_fr(cpu) ? r : r & ~1u; }
+
+/* fs operand */
 static uint64_t fpr_read(const Vr4300 *cpu, unsigned r, unsigned fmt) {
-    if (!fmt64(fmt))
-        return (uint32_t)cpu->fgr[r];
-    if (fp_fr(cpu))
-        return cpu->fgr[r];
-    r &= ~1u;
-    return ((uint64_t)(uint32_t)cpu->fgr[r + 1] << 32) | (uint32_t)cpu->fgr[r];
+    uint64_t v = cpu->fgr[fpr_index(cpu, r)];
+    return fmt64(fmt) ? v : (uint32_t)v;
 }
 
-static void fpr_write(Vr4300 *cpu, unsigned r, unsigned fmt, uint64_t v) {
-    if (!fmt64(fmt)) { /* upper 32 bits "undefined": left as they were */
-        cpu->fgr[r] = (cpu->fgr[r] & ~0xFFFFFFFFull) | (uint32_t)v;
-    } else if (fp_fr(cpu)) {
-        cpu->fgr[r] = v;
-    } else {
-        r &= ~1u;
-        cpu->fgr[r] = (cpu->fgr[r] & ~0xFFFFFFFFull) | (uint32_t)v;
-        cpu->fgr[r + 1] = (cpu->fgr[r + 1] & ~0xFFFFFFFFull) | (uint32_t)(v >> 32);
-    }
+/* ft operand */
+static uint64_t fpr_read_t(const Vr4300 *cpu, unsigned r, unsigned fmt) {
+    return fmt64(fmt) ? cpu->fgr[r] : (uint32_t)cpu->fgr[r];
 }
+
+/* fd result */
+static void fpr_write(Vr4300 *cpu, unsigned r, unsigned fmt, uint64_t v) {
+    cpu->fgr[r] = fmt64(fmt) ? v : (uint32_t)v;
+}
+
+/* 32-bit FGR as MFC1/MTC1/LWC1/SWC1 see it (Figure 7-1). */
+static uint32_t fgr32_get(const Vr4300 *cpu, unsigned r) {
+    if (fp_fr(cpu) || !(r & 1u))
+        return (uint32_t)cpu->fgr[r];
+    return (uint32_t)(cpu->fgr[r & ~1u] >> 32);
+}
+static void fgr32_set(Vr4300 *cpu, unsigned r, uint32_t v) {
+    if (fp_fr(cpu) || !(r & 1u))
+        cpu->fgr[r] = (cpu->fgr[r] & ~0xFFFFFFFFull) | v;
+    else
+        cpu->fgr[r & ~1u] = (cpu->fgr[r & ~1u] & 0xFFFFFFFFull) | ((uint64_t)v << 32);
+}
+
+/* 64-bit FPR as DMFC1/DMTC1/LDC1/SDC1 see it: with FR = 0 the even/odd
+   pair; an odd number (undefined) uses the pair it belongs to. */
+static uint64_t fgr64_get(const Vr4300 *cpu, unsigned r) { return cpu->fgr[fpr_index(cpu, r)]; }
+static void fgr64_set(Vr4300 *cpu, unsigned r, uint64_t v) { cpu->fgr[fpr_index(cpu, r)] = v; }
 
 typedef struct {
     int nan, snan, inf, zero, denorm, neg;
@@ -1237,10 +1310,55 @@ static Vr4300Result fp_commit(Vr4300 *cpu, unsigned exc, int tiny, unsigned fd, 
 }
 
 /* A result is tiny when it is denormalized, or a zero produced by rounding a
-   nonzero value (inexact). */
+   nonzero value (inexact). See fp_tiny_op for the min-normal case. */
 static int fp_tiny(uint64_t r, int dbl, unsigned exc) {
     FpClass c = fp_class(r, dbl);
     return c.denorm || (c.zero && (exc & FX_I));
+}
+
+static unsigned fp_expfield(uint64_t v, int dbl) {
+    return dbl ? (unsigned)((v >> 52) & 0x7FFu) : (unsigned)((v >> 23) & 0xFFu);
+}
+
+/* 2v for a normal v whose double stays finite (exact). */
+static uint64_t fp_scale2(uint64_t v, int dbl) {
+    return dbl ? v + (1ull << 52) : (uint64_t)(uint32_t)((uint32_t)v + (1u << 23));
+}
+
+/*
+ * 8.2.6: "The MIPS architecture detects an underflow after rounding (when a
+ * nonzero result, computed as though the exponent range were unbounded,
+ * would lie strictly between +-2^Emin)". A result that rounds up to exactly
+ * +-2^Emin in the format can still be below 2^Emin when rounded with an
+ * unbounded exponent (one more bit of precision there). To tell, redo the
+ * operation with the exact value doubled: then the result is normal, where
+ * the format's rounding is the unbounded one, and v is tiny iff
+ * |round(2v)| < 2^(Emin+1). Only MUL, DIV and conversions can round to the
+ * boundary; a sum that small is exact. History: before the nemu64-test
+ * triage only denormal/zero results were treated as tiny (fp_tiny), which
+ * missed this (DIV.S of min-normal by 1.0000001 in RP: U and I).
+ */
+static int fp_tiny_op(int op, uint64_t a, uint64_t b, int src_dbl, int dst_dbl, int rm,
+                      uint64_t r, unsigned exc) {
+    if (fp_tiny(r, dst_dbl, exc))
+        return 1;
+    if (!(exc & FX_I) || fp_expfield(r, dst_dbl) != 1u ||
+        (r & (dst_dbl ? 0xFFFFFFFFFFFFFull : 0x7FFFFFull)) != 0)
+        return 0; /* not exactly +-2^Emin from an inexact operation */
+    /* Doubling the smaller-exponent factor (MUL), the dividend (DIV: a
+       quotient near 2^Emin needs a dividend far below the format maximum)
+       or the source (CVT) is exact and cannot overflow here. */
+    if (op == HOP_MUL) {
+        if (fp_expfield(a, src_dbl) <= fp_expfield(b, src_dbl)) a = fp_scale2(a, src_dbl);
+        else b = fp_scale2(b, src_dbl);
+    } else if (op == HOP_DIV || op == HOP_TO_S || op == HOP_TO_D) {
+        a = fp_scale2(a, src_dbl);
+    } else {
+        return 0;
+    }
+    unsigned ignored = 0;
+    uint64_t r2 = host_op(op, a, b, src_dbl, rm, &ignored);
+    return fp_expfield(r2, dst_dbl) <= 1u;
 }
 
 static uint64_t qnan(int dbl) { return dbl ? QNAN_D : QNAN_S; }
@@ -1251,7 +1369,7 @@ static Vr4300Result fp_arith(Vr4300 *cpu, int op, unsigned fmt, unsigned fs, uns
     uint64_t a = fpr_read(cpu, fs, fmt), b = 0, r;
     unsigned exc = src_exc(a, dbl);
     if (op != HOP_SQRT) {
-        b = fpr_read(cpu, ft, fmt);
+        b = fpr_read_t(cpu, ft, fmt);
         exc |= src_exc(b, dbl);
     }
     if (exc & FX_E)
@@ -1261,7 +1379,9 @@ static Vr4300Result fp_arith(Vr4300 *cpu, int op, unsigned fmt, unsigned fs, uns
     r = host_op(op, a, b, dbl, host_rounding(cpu->fcr31), &exc);
     if (exc & FX_V)
         r = qnan(dbl);
-    return fp_commit(cpu, exc, !(exc & FX_V) && fp_tiny(r, dbl, exc), fd, fmt, r);
+    return fp_commit(cpu, exc,
+                     !(exc & FX_V) && fp_tiny_op(op, a, b, dbl, dbl, host_rounding(cpu->fcr31), r, exc),
+                     fd, fmt, r);
 }
 
 /* ABS, NEG (pp.559, 598): arithmetic, so NaN/denormal checks apply. */
@@ -1315,6 +1435,10 @@ static Vr4300Result fp_cvt_float(Vr4300 *cpu, unsigned fmt, unsigned to, unsigne
         if (c.nan || c.inf || c.denorm) /* 8.2.7 Restrictions */
             return fp_commit(cpu, FX_E, 0, fd, to, 0);
         r = host_op(to == FMT_S ? HOP_TO_S : HOP_TO_D, a, 0, fmt == FMT_D, rm, &exc);
+        return fp_commit(cpu, exc,
+                         fp_tiny_op(to == FMT_S ? HOP_TO_S : HOP_TO_D, a, 0, fmt == FMT_D, to == FMT_D,
+                                    rm, r, exc),
+                         fd, to, r);
     } else if (fmt == FMT_W) {
         if (to == FMT_S) {
             r = host_op(HOP_W_TO_S, a, 0, 0, rm, &exc);
@@ -1335,7 +1459,7 @@ static Vr4300Result fp_cvt_float(Vr4300 *cpu, unsigned fmt, unsigned to, unsigne
    compared normally; any NaN with cond3 set, or an S-NaN, signals V. */
 static Vr4300Result fp_compare(Vr4300 *cpu, unsigned cond, unsigned fmt, unsigned fs, unsigned ft) {
     int dbl = fmt == FMT_D;
-    uint64_t a = fpr_read(cpu, fs, fmt), b = fpr_read(cpu, ft, fmt);
+    uint64_t a = fpr_read(cpu, fs, fmt), b = fpr_read_t(cpu, ft, fmt);
     FpClass ca = fp_class(a, dbl), cb = fp_class(b, dbl);
     int less = 0, equal = 0, unordered = 0;
     unsigned exc = 0;
@@ -1394,7 +1518,9 @@ static Vr4300Result exec_fp_op(Vr4300 *cpu, uint32_t instr) {
     case 0x06: /* MOV: a transfer; no exceptions, FCR31 unchanged */
         if (!is_float)
             break;
-        fpr_write(cpu, fd, fmt, fpr_read(cpu, fs, fmt));
+        /* NOT FROM THE MANUAL: hardware copies all 64 bits for MOV.S as
+           well (ares FMOV_S = FMOV_D) */
+        cpu->fgr[fd] = cpu->fgr[fpr_index(cpu, fs)];
         return VR4300_OK;
     case 0x08: case 0x09: case 0x0A: case 0x0B: /* ROUND/TRUNC/CEIL/FLOOR.L (eta) */
         REQUIRE_64BIT();
@@ -1464,21 +1590,21 @@ static Vr4300Result exec_cop1(Vr4300 *cpu, uint32_t instr) {
         return raise(cpu, VR4300_EXC_CPU);
     switch (RS(instr)) {
     case 0x00: /* MFC1: (data31)^32 || FGR[fs]31...0 */
-        set_gpr(cpu, rt, sext32((uint32_t)cpu->fgr[fs]));
+        set_gpr(cpu, rt, sext32(fgr32_get(cpu, fs)));
         return VR4300_OK;
     case 0x01: /* DMFC1 */
         REQUIRE_64BIT();
-        set_gpr(cpu, rt, fpr_read(cpu, fs, FMT_D));
+        set_gpr(cpu, rt, fgr64_get(cpu, fs));
         return VR4300_OK;
     case 0x02: /* CFC1: defined for fs = 0, 31 */
         set_gpr(cpu, rt, sext32(fs == 31 ? cpu->fcr31 : fs == 0 ? VR4300_FCR0 : 0));
         return VR4300_OK;
     case 0x04: /* MTC1 */
-        fpr_write(cpu, fs, FMT_S, cpu->gpr[rt]);
+        fgr32_set(cpu, fs, (uint32_t)cpu->gpr[rt]);
         return VR4300_OK;
     case 0x05: /* DMTC1 */
         REQUIRE_64BIT();
-        fpr_write(cpu, fs, FMT_D, cpu->gpr[rt]);
+        fgr64_set(cpu, fs, cpu->gpr[rt]);
         return VR4300_OK;
     case 0x06: /* CTC1: FCR31 written, then FPE if a Cause bit is enabled (or E) */
         if (fs == 31) {
@@ -1520,19 +1646,19 @@ static Vr4300Result exec_cop1_mem(Vr4300 *cpu, uint32_t instr) {
     case 0x31: /* LWC1 */
         if (vaddr & 3) return addr_error(cpu, vaddr, 0);
         TRY(mem_read(cpu, vaddr, vaddr, 4, &m));
-        fpr_write(cpu, ft, FMT_S, m);
+        fgr32_set(cpu, ft, (uint32_t)m);
         return VR4300_OK;
     case 0x35: /* LDC1 */
         if (vaddr & 7) return addr_error(cpu, vaddr, 0);
         TRY(mem_read(cpu, vaddr, vaddr, 8, &m));
-        fpr_write(cpu, ft, FMT_D, m);
+        fgr64_set(cpu, ft, m);
         return VR4300_OK;
     case 0x39: /* SWC1 */
         if (vaddr & 3) return addr_error(cpu, vaddr, 1);
-        return mem_write(cpu, vaddr, vaddr, 4, (uint32_t)cpu->fgr[ft]);
+        return mem_write(cpu, vaddr, vaddr, 4, fgr32_get(cpu, ft));
     default: /* 0x3D SDC1 */
         if (vaddr & 7) return addr_error(cpu, vaddr, 1);
-        return mem_write(cpu, vaddr, vaddr, 8, fpr_read(cpu, ft, FMT_D));
+        return mem_write(cpu, vaddr, vaddr, 8, fgr64_get(cpu, ft));
     }
 }
 
@@ -1633,12 +1759,16 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
     case 0x38: case 0x3C: case 0x3F:
         res = exec_store(cpu, instr);
         break;
-    case 0x2F: /* CACHE: caches are not emulated; only the CP0 usability check */
+    case 0x2F: /* CACHE: caches are not emulated; usability and alignment only */
         if (!cp0_usable(cpu)) {
             cpu->exc_ce = 0;
             res = raise(cpu, VR4300_EXC_CPU);
         } else {
-            res = VR4300_OK;
+            /* NOT FROM THE MANUAL: an address not word-aligned raises AdEL
+               (nemu64-test "Unaligned CACHE (data/instruction) address");
+               the manual lists Address Error for CACHE without the rule. */
+            uint64_t va = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr)));
+            res = (va & 3u) ? address_error(cpu, va, 0) : VR4300_OK;
         }
         break;
     /* Opcodes marked reserved in Figure 16-1 (p.544). */
@@ -1683,10 +1813,8 @@ static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {
         return raise(cpu, VR4300_EXC_INT);
 
     /* Instruction fetch: must be word aligned (16.3, 6.4.7), then translated. */
-    if (cur & 3) {
-        cpu->bad_vaddr = cur;
-        return raise(cpu, VR4300_EXC_ADEL);
-    }
+    if (cur & 3)
+        return address_error(cpu, cur, 0);
     if (vr4300_translate(cpu, cur, VR4300_ACCESS_FETCH, &pa) != VR4300_OK)
         return VR4300_EXCEPTION;
     if (bus->read(bus->ctx, pa, 4, &word) != 0)
@@ -1706,7 +1834,11 @@ static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {
         cpu->next_in_delay_slot = saved_next_ds;
     } else if (!cpu->random_hold) {
         /* Random decrements per executed instruction within [Wired, 31] (5.4.2). */
-        cpu->cp0_random = (cpu->cp0_random <= cpu->cp0_wired) ? 31u : cpu->cp0_random - 1;
+        /* Manual: within [Wired, 31]. NOT FROM THE MANUAL (Wired > 31 is not
+           covered): hardware counts down modulo 64 and reloads 31 on
+           reaching Wired, so Random takes 0..63 when Wired > 31 (nemu64-test
+           "Wired OOB/Random"). Same as the manual when Wired <= 31. */
+        cpu->cp0_random = (cpu->cp0_random == cpu->cp0_wired) ? 31u : (cpu->cp0_random - 1u) & 63u;
     }
     return res;
 }
@@ -1769,7 +1901,9 @@ void vr4300_cold_reset(Vr4300 *cpu, unsigned ec) {
     cpu->cp0_random = 31;
     cpu->cp0_wired = 0;
     cpu->cp0_config = ((uint32_t)(ec & 7u) << 28) | VR4300_CONFIG_BE | VR4300_CONFIG_FIXED; /* EP = 0 */
-    cpu->cp0_prid = 0x0B00u; /* Imp = 0x0B (5.4.5); Rev not given by the manual */
+    /* Imp = 0x0B (5.4.5). Rev is not given by the manual. NOT FROM THE MANUAL:
+       0x22, which hardware reads (nemu64-test accepts 0x0B22 or 0x0B10). */
+    cpu->cp0_prid = 0x0B22u;
     vr4300_set_pc(cpu, VR4300_VECTOR_RESET);
 }
 

@@ -140,7 +140,11 @@ static void test_reserved_instructions(void) {
                                        0x29, 0x35, 0x37, 0x39, 0x3D };
     static const unsigned regimm[] = { 4, 5, 6, 7, 13, 15, 20, 21, 22, 23, 24, 25,
                                        26, 27, 28, 29, 30, 31 };
-    static const unsigned cop0_rs[] = { 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    /* History: the list was { 2, 3, 6, 7, 8, ... }. Re-reading Figure 16-1,
+       rs 2 (CF), 6 (CT) and 8 (BC) are COPz encodings, not gamma; for COP0
+       they are inert on hardware (NOT FROM THE MANUAL, see
+       test_cop0_cf_ct_bc_inert_not_from_manual). The gamma codes stay here. */
+    static const unsigned cop0_rs[] = { 3, 7, 9, 10, 11, 12, 13, 14, 15 };
     for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) {
         vr4300_reset(&cpu);
         CHECK_EQ(vr4300_execute(&cpu, ops[i] << 26), VR4300_EXCEPTION);
