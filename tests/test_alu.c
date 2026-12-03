@@ -548,12 +548,12 @@ static void test_64bit_mode_gating(void) {
 }
 
 static void test_unimplemented_groups(void) {
-    /* Outside the integer instruction set: COP1 (FPU, op 0x11) and TLBWI
-       (COP0 CO function 0x02, TLB not modelled).
-       History: was J (until group 2), then LW and SYSCALL (until group 3). */
+    /* Not built yet: COP1 (FPU, op 0x11) and LWC1 (op 0x31).
+       History: was J (until group 2), then LW and SYSCALL (until group 3),
+       then COP1 and TLBWI 0x42000002 (until the COP0 phase built the TLB). */
     fresh(ST_KERNEL);
     CHECK_EQ(vr4300_execute(&cpu, 0x44000000u), VR4300_UNIMPLEMENTED);
-    CHECK_EQ(vr4300_execute(&cpu, 0x42000002u), VR4300_UNIMPLEMENTED);
+    CHECK_EQ(vr4300_execute(&cpu, 0xC4000000u), VR4300_UNIMPLEMENTED);
 }
 
 void run_alu_tests(void) {

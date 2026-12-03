@@ -50,5 +50,6 @@ void run_alu_tests(void);
 void run_branch_tests(void);
 void run_ldst_tests(void);
 void run_system_tests(void);
+void run_cop0_tests(void);
 
 #endif

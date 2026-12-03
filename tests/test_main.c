@@ -11,6 +11,8 @@ int main(void) {
     run_ldst_tests();
     printf("Group 3: system instructions and exceptions\n");
     run_system_tests();
+    printf("COP0: TLB, translation, exceptions, interrupts, timer, reset\n");
+    run_cop0_tests();
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

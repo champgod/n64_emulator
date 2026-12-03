@@ -149,3 +149,110 @@ Uncertainties / choices:
 9. Exceptions on the same instruction follow Table 6-5 where they can
    collide here: CpU before RI (DMFC0), RI before address error (LD),
    address error before bus error.
+
+---
+
+## COP0 phase: system control: DONE
+
+Built (Chapters 5, 6, 14; pp.532-535 for the TLB instructions):
+- **TLB**: 32 entries; TLBR, TLBWI, TLBWR, TLBP per their Operation sections
+  (G = AND of the EntryLo G bits; EntryHi stored "and not PageMask"; Index /
+  Random bits 4:0 select the entry). All seven page sizes (Table 5-7).
+- **Address translation** (Figure 5-19, Tables 5-1..5-5) for User, Supervisor
+  and Kernel in 32- and 64-bit addressing: kseg0/kseg1/ckseg0/ckseg1, xkphys
+  (bits 58:32 must be 0), kuseg unmapped when ERL = 1, all mapped segments
+  through the TLB, address errors for every out-of-segment reference.
+  Applies to instruction fetch and every load/store (LWL/LWR etc. translate
+  the instruction's effective address). The bus then gets 32-bit physical
+  addresses.
+- **TLB exceptions**: TLBL/TLBS miss (refill vector 0x000, XTLB 0x080, only
+  when EXL = 0), invalid, Mod; BadVAddr, Context.BadVPN2, XContext.R/BadVPN2,
+  EntryHi.VPN2 (ASID kept) updated. Priority: AdE > miss > invalid > Mod >
+  Watch > bus error (Table 6-5).
+- **CP0 registers** with manual formats: Index, Random (decrements per
+  instruction in [Wired, 31]; reset to 31 by a Wired write), EntryLo0/1,
+  Context, PageMask, Wired, Count, EntryHi, Compare, PRId (Imp 0x0B),
+  Config (EC read-only, fixed bits, EP/BE/CU/K0 writable), LLAddr (LL writes
+  PA 31:4), WatchLo/WatchHi, XContext.
+- **Watch exception** (code 23): physical address 31:3 vs WatchLo, R/W bits,
+  not taken while EXL = 1.
+- **Interrupts**: IP1:0 (software), IP6:2 = Int pins OR internal Interrupt
+  register (external write with SysAD20:16 enables), IP7 timer; taken at the
+  instruction boundary when IE = 1, EXL = ERL = 0 and IP & IM != 0.
+- **Count/Compare**: Count +1 every 2 PClocks, wraps; Count == Compare sets
+  IP7; writing Compare clears IP7.
+- **Cold Reset, Soft Reset, NMI** (Figure 6-16): Status bits, Random/Wired,
+  Config, ErrorEPC (branch address when PC is a delay slot, 6.3.12), reset
+  vector 0xBFC00000; NMI also via an external write (SysAD6 + enable SysAD22).
+- CP0 function codes: 0x10 (xi) raises RI; phi codes are no-ops
+  (Figure 16-1 key: "invalid but do not cause reserved instruction
+  exceptions"; checked against a render of p.545).
+
+`cpu->mmu`: 0 (set by `vr4300_reset`) keeps the integer tests' model, where
+the bus sees untranslated virtual addresses; 1 (`vr4300_cold_reset`) turns on
+full translation. All earlier tests run unchanged in mode 0.
+
+Full run: 141,932 checks, 0 failures (groups 1-3 re-run: 140,926; COP0 suite:
+1,006). Mutation check: 24 planted bugs, all caught (TLBWI G as OR, page-size
+odd bit, XTLB offset, refill vector with EXL = 1, Compare not clearing IP7,
+Count every PClock, IE ignored, Watch ignoring EXL, kseg1 offset, TLBP
+comparing R, Random bound, Wired not resetting Random, Context shift, ASID
+ignored, Soft Reset ErrorEPC, SC translating only with LLbit, NMI ErrorEPC in
+delay slot, xkphys 58:32, D checked before V, external-write enables, sseg in
+User mode, EntryHi R on miss, LLAddr shift, Config EC writable). The first
+ASID mutation did not compile (unused variable) and was redone.
+
+Test edits (none weakened):
+- `test_unimplemented_groups` (group 1): TLBWI is built now; its
+  "unimplemented" check moved to LWC1 (0xC4000000). Same assertion.
+- My own new test had a wrong expectation (odd-page last word written as
+  `2*size - 4` past the frame instead of `size - 4`); arithmetic slip, fixed
+  before commit.
+- New test boot code initializes the TLB to distinct kseg0 VPN2s (as boot
+  software must: contents are undefined after reset). With an all-zero TLB,
+  VA 0..0x1FFF hits entry 0 (V = 0) and gives TLB Invalid. That is correct
+  behaviour, but it was not what those tests meant to exercise.
+
+Manual inconsistencies:
+- Cause IP7: 6.3.6 says all Cause bits except IP1:0 are read-only, but 6.4.18
+  and 14.4 say to "clear the IP7 bit of the Cause register, or change
+  Compare". Followed 6.3.6 (MTC0 cannot clear IP7; writing Compare does).
+- Random: 5.4.2 calls it read-only, then says "Bit 5 is readable and
+  writable by software". Treated as read-only.
+- TLBP: the 32-bit Operation line omits the PageMask and the 64-bit line
+  omits R; translation (5.4.9) compares A63, A62. Followed the 64-bit TLBP
+  line (no R, with mask) for TLBP and 5.4.9 (with R) for translation.
+- Soft Reset ErrorEPC: Figure 6-16 shows it unconditional, the 6.4.5 text
+  says "when the ERL bit ... is 0". Followed the text.
+
+Uncertainties / choices:
+1. Timing: one PClock per `vr4300_step`, so Count advances every second
+   instruction. The manual only says "half the PClock"; real CPI (stalls,
+   cache misses) is not modelled.
+2. Interrupt vs. the instruction's own exceptions: the interrupt is sampled
+   before fetching, so it pre-empts that instruction's exceptions (which
+   happen after the handler returns). Table 6-5 ranks Interrupt lowest; the
+   pipeline-stage timing that decides this is not modelled.
+3. Random decrements only when an instruction completes without exception.
+   A Wired write's "Random = 31" is visible to the next instruction (the
+   decrement is skipped for the writing instruction).
+4. Count == Compare is checked only when Count increments, not on writes to
+   Count or Compare.
+5. More than one matching entry: TS is set and the lowest-index entry is used
+   (manual: TLB operation "not correctly executed").
+6. PFN low bits on large pages: PA = (PFN<<12 with page-offset bits cleared)
+   | offset ("Offset ... concatenated to the PFN").
+7. 64-bit kernel with ERL = 1: only 0..0x7FFFFFFF of xkuseg is unmapped
+   ("a 2 GB area"); the rest stays mapped. Not tested beyond the 2 GB.
+8. XTLB vs TLB refill vector: chosen by the addressing mode (KX/SX/UX) in
+   force when the exception is taken.
+9. NMI and Soft Reset are applied at once by `vr4300_nmi` /
+   `vr4300_soft_reset` (the caller is at an instruction boundary). Cold
+   Reset zeroes registers the manual leaves undefined. PRId.Rev is 0 (not
+   given by the manual). Config.EC is the caller's DivMode value.
+10. Cache attributes (C bits, Config.K0, xkphys 61:59) do not change
+    behaviour: caches are not emulated. CACHE does no translation.
+11. BC0F/BC0T/BC0FL/BC0TL still raise RI (COP0 rs = 8); CP0 has no condition
+    signal described for them. CP0 hazards (Chapter 19) not modelled.
+12. Watch: only WatchLo.PAddr0 (PA 31:3) is compared; WatchHi.PAddr1 is
+    stored but "invalid" on the VR4300 (32-bit PA).
