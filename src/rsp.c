@@ -319,9 +319,191 @@ static void exec_swc2(Rsp *rsp, uint32_t instr) {
     }
 }
 
+/* ---- vector unit: computational instructions (step 2b) ---------------------- */
+
+#define VE(i)  (((i) >> 21) & 15u)  /* broadcast modifier, bits 24:21 */
+#define VT_(i) (((i) >> 16) & 31u)
+#define VS_(i) (((i) >> 11) & 31u)
+#define VD_(i) (((i) >> 6) & 31u)
+
+static int64_t sext48(uint64_t v) { return (int64_t)(v << 16) >> 16; }
+static uint64_t acc48(int64_t v) { return (uint64_t)v & 0xFFFFFFFFFFFFull; }
+static int16_t clamp16(int64_t v) { return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); }
+
+/* Broadcast modifier (wiki table): lane i of vt reads lane sel(e, i). */
+static unsigned bsel(unsigned e, unsigned i) {
+    if (e < 2) return i;
+    if (e < 4) return (i & ~1u) | (e & 1u);  /* 0q, 1q */
+    if (e < 8) return (i & ~3u) | (e & 3u);  /* 0h..3h */
+    return e & 7u;                           /* single lane */
+}
+
+/* Signed clamping (wiki "Clamping"): the 48-bit accumulator clamped to the
+   32-bit signed range, then the requested 16-bit slice extracted. The wiki
+   does not say which bits are clamped; this reading (mid slice: 0x8000 /
+   0x7FFF; low slice: 0x0000 / 0xFFFF) is the one hardware shows (nemu64-test
+   VMADL/VMADN; same as ares accumulatorSaturate). */
+static uint16_t clamp_mid(uint64_t a) {
+    int64_t x = sext48(a) >> 16;
+    return x < -32768 ? 0x8000 : x > 32767 ? 0x7FFF : (uint16_t)x;
+}
+static uint16_t clamp_low(uint64_t a) {
+    int64_t x = sext48(a) >> 16;
+    return x < -32768 ? 0x0000 : x > 32767 ? 0xFFFF : (uint16_t)a;
+}
+/* Unsigned clamping (wiki): on bits 47:16, < 0 -> 0, > 32767 -> 65535. */
+static uint16_t clamp_unsigned(uint64_t a) {
+    int64_t x = sext48(a) >> 16;
+    return x < 0 ? 0 : x > 32767 ? 0xFFFF : (uint16_t)x;
+}
+
+static void exec_vu(Rsp *rsp, uint32_t instr) {
+    unsigned op = instr & 63u, e = VE(instr);
+    const uint8_t *vs = rsp->vr[VS_(instr)], *vtr = rsp->vr[VT_(instr)];
+    uint16_t s[8], t[8], d[8];
+    for (unsigned i = 0; i < 8; i++) {
+        s[i] = lane(vs, i);
+        t[i] = lane(vtr, bsel(e, i));
+    }
+    uint64_t *acc = rsp->acc;
+    switch (op) {
+    /* Multiplies (wiki table; exact accumulator arithmetic per hardware,
+       nemu64-test op_vm*.rs, as ares). vs is the S/U "first" operand. */
+    case 0x00: case 0x01: case 0x08: case 0x09: /* VMULF, VMULU, VMACF, VMACU */
+        for (unsigned i = 0; i < 8; i++) {
+            int64_t p = (int64_t)(int16_t)s[i] * (int16_t)t[i] * 2;
+            acc[i] = op < 8 ? acc48(p + 0x8000) : acc48(sext48(acc[i]) + p);
+            d[i] = (op & 1) ? clamp_unsigned(acc[i]) : clamp_mid(acc[i]);
+        }
+        break;
+    case 0x04: case 0x0C: /* VMUDL, VMADL: U * U >> 16 */
+        for (unsigned i = 0; i < 8; i++) {
+            int64_t p = (int64_t)(((uint32_t)s[i] * t[i]) >> 16);
+            acc[i] = op == 0x04 ? acc48(p) : acc48(sext48(acc[i]) + p);
+            d[i] = op == 0x04 ? (uint16_t)acc[i] : clamp_low(acc[i]);
+        }
+        break;
+    case 0x05: case 0x0D: /* VMUDM, VMADM: S(vs) * U(vt) */
+        for (unsigned i = 0; i < 8; i++) {
+            int64_t p = (int64_t)(int16_t)s[i] * t[i];
+            acc[i] = op == 0x05 ? acc48(p) : acc48(sext48(acc[i]) + p);
+            d[i] = op == 0x05 ? (uint16_t)(acc[i] >> 16) : clamp_mid(acc[i]);
+        }
+        break;
+    case 0x06: case 0x0E: /* VMUDN, VMADN: U(vs) * S(vt) */
+        for (unsigned i = 0; i < 8; i++) {
+            int64_t p = (int64_t)s[i] * (int16_t)t[i];
+            acc[i] = op == 0x06 ? acc48(p) : acc48(sext48(acc[i]) + p);
+            d[i] = op == 0x06 ? (uint16_t)acc[i] : clamp_low(acc[i]);
+        }
+        break;
+    case 0x07: case 0x0F: /* VMUDH, VMADH: S * S << 16 */
+        for (unsigned i = 0; i < 8; i++) {
+            int64_t p = (int64_t)(int16_t)s[i] * (int16_t)t[i] * 65536;
+            acc[i] = op == 0x07 ? acc48(p) : acc48(sext48(acc[i]) + p);
+            d[i] = clamp_mid(acc[i]);
+        }
+        break;
+    /* NOT FROM THE WIKI (hardware: nemu64-test VMULQ, VMACQ, VRNDN, VRNDP;
+       algorithm as ares). */
+    case 0x03: /* VMULQ */
+        for (unsigned i = 0; i < 8; i++) {
+            int32_t p = (int16_t)s[i] * (int16_t)t[i];
+            if (p < 0) p += 31;
+            acc[i] = acc48((int64_t)p * 65536);
+            d[i] = (uint16_t)(clamp16(p >> 1) & ~15);
+        }
+        break;
+    case 0x0B: /* VMACQ: operands ignored */
+        for (unsigned i = 0; i < 8; i++) {
+            int32_t p = (int32_t)(uint32_t)(acc[i] >> 16);
+            if (!(p & 32)) {
+                if (p < 0) p += 32;
+                else if (p >= 32) p -= 32;
+            }
+            acc[i] = (acc[i] & 0xFFFFu) | ((uint64_t)(uint32_t)p << 16);
+            d[i] = (uint16_t)(clamp16(p >> 1) & ~15);
+        }
+        break;
+    case 0x02: case 0x0A: /* VRNDP, VRNDN: vs field is a flag (odd: << 16) */
+        for (unsigned i = 0; i < 8; i++) {
+            int64_t p = (int16_t)t[i], a = sext48(acc[i]);
+            if (VS_(instr) & 1) p *= 65536;
+            if (op == 0x02 ? a >= 0 : a < 0)
+                a = sext48(acc48(a + p));
+            acc[i] = acc48(a);
+            d[i] = (uint16_t)clamp16(a >> 16);
+        }
+        break;
+    /* Add/subtract. "Vector add with carry" (wiki); the carry is VCO's low
+       half and the exact flag/accumulator behaviour is hardware
+       (nemu64-test op_vector_arithmetic.rs). Accumulator: bits 15:0 only. */
+    case 0x10: case 0x11: /* VADD, VSUB: vs +/- vt +/- carry, clamped */
+        for (unsigned i = 0; i < 8; i++) {
+            int32_t c = (rsp->vco >> i) & 1;
+            int32_t r = op == 0x10 ? (int16_t)s[i] + (int16_t)t[i] + c : (int16_t)s[i] - (int16_t)t[i] - c;
+            acc[i] = (acc[i] & ~0xFFFFull) | (uint16_t)r;
+            d[i] = (uint16_t)clamp16(r);
+        }
+        rsp->vco = 0;
+        break;
+    case 0x13: /* VABS: vt with the sign of vs ("absolute value" when vs = vt) */
+        for (unsigned i = 0; i < 8; i++) {
+            int16_t sv = (int16_t)s[i];
+            uint16_t r = sv < 0 ? (uint16_t)(0u - t[i]) : sv > 0 ? t[i] : 0;
+            acc[i] = (acc[i] & ~0xFFFFull) | r;
+            d[i] = (sv < 0 && t[i] == 0x8000) ? 0x7FFF : r;
+        }
+        break;
+    case 0x14: case 0x15: { /* VADDC, VSUBC: unsigned, carry/borrow to VCO */
+        uint16_t vco = 0;
+        for (unsigned i = 0; i < 8; i++) {
+            int32_t r = op == 0x14 ? (int32_t)s[i] + t[i] : (int32_t)s[i] - t[i];
+            if (op == 0x14 ? r > 0xFFFF : r < 0) vco |= (uint16_t)(1u << i);
+            if (op == 0x15 && r != 0) vco |= (uint16_t)(0x100u << i);
+            acc[i] = (acc[i] & ~0xFFFFull) | (uint16_t)r;
+            d[i] = (uint16_t)r;
+        }
+        rsp->vco = vco;
+        break;
+    }
+    case 0x1D: /* VSAR: e 8/9/10 = high/mid/low slice; other e read 0
+                  (NOT FROM THE WIKI: hardware, nemu64-test op_vsar.rs) */
+        for (unsigned i = 0; i < 8; i++)
+            d[i] = e == 8 ? (uint16_t)(acc[i] >> 32) : e == 9 ? (uint16_t)(acc[i] >> 16) : e == 10 ? (uint16_t)acc[i] : 0;
+        break;
+    case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: /* logic */
+        for (unsigned i = 0; i < 8; i++) {
+            uint16_t r = op < 0x2A ? s[i] & t[i] : op < 0x2C ? s[i] | t[i] : s[i] ^ t[i];
+            if (op & 1) r = (uint16_t)~r;
+            acc[i] = (acc[i] & ~0xFFFFull) | r;
+            d[i] = r;
+        }
+        break;
+    case 0x37: case 0x3F: /* VNOP, VNULL: nothing (hardware) */
+        return;
+    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
+    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36:
+        rsp->vu_unimplemented++; /* compares/selects: step 2c; VRCP group: 2d */
+        return;
+    default:
+        /* Unassigned opcodes (VSUT, VADDB..VSUM, 0x1E/0x1F, 0x2E/0x2F,
+           VEXTT..VINSN, 0x3B): accumulator bits 15:0 = vs + vt, vd = 0.
+           NOT FROM THE WIKI (hardware: nemu64-test "RSP VSUT" etc.). */
+        for (unsigned i = 0; i < 8; i++) {
+            acc[i] = (acc[i] & ~0xFFFFull) | (uint16_t)(s[i] + t[i]);
+            d[i] = 0;
+        }
+        break;
+    }
+    uint8_t *vd = rsp->vr[VD_(instr)];
+    for (unsigned i = 0; i < 8; i++)
+        set_lane(vd, i, d[i]);
+}
+
 static void exec_cop2(Rsp *rsp, uint32_t instr) {
     if (instr & (1u << 25))
-        rsp->vu_unimplemented++; /* vector computational: step 2b */
+        exec_vu(rsp, instr);
     else
         exec_cop2_move(rsp, instr);
 }

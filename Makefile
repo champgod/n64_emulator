@@ -11,7 +11,7 @@ TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c tests/test_ldst.
 test: build/tests
 	./build/tests
 
-build/tests: $(SRC) $(TESTS) src/vr4300.h src/n64sys.h src/rsp.h tests/test.h tests/testmem.h
+build/tests: $(SRC) $(TESTS) src/vr4300.h src/n64sys.h src/rsp.h tests/test.h tests/testmem.h tests/rsp_vu_hw_tables.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) $(TESTS) $(LDFLAGS) -o $@
 

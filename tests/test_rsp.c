@@ -405,10 +405,13 @@ static void test_rsp_missing_ops_not_from_wiki(void) {
     }
     /* History: in step 1 all three below were counted (expected 3). Since
        step 2a LWC2/SWC2 execute (LBV/SBV here); only vector computational
-       ops (COP2 with bit 25) are counted until step 2b. */
+       ops (COP2 with bit 25) are counted until step 2b. Since step 2b
+       VMULF executes too (expected 1 before); only compares/selects (2c)
+       and the VRCP group (2d) are counted, so VLT is added (expected 1). */
     reset();
     emit(0x4A000000u); emit(0xC8000000u); emit(0xE8000000u); /* VMULF, LBV, SBV */
-    for (int n = 0; n < 3; n++) rsp_step(&rsp);
+    emit(0x4A000020u);                                       /* VLT */
+    for (int n = 0; n < 4; n++) rsp_step(&rsp);
     CHECK_EQ(rsp.vu_unimplemented, 1);
 }
 
@@ -721,6 +724,339 @@ static void test_rsp_vector_moves(void) {
     }
 }
 
+
+/* ==== Vector unit: computational instructions (step 2b) ==================== */
+
+#include "rsp_vu_hw_tables.h"
+
+static uint32_t vop(unsigned op, unsigned vd, unsigned vs, unsigned vt, unsigned e) {
+    return (0x12u << 26) | (1u << 25) | (e << 21) | (vt << 16) | (vs << 11) | (vd << 6) | op;
+}
+static uint16_t dm16(uint32_t a) { return (uint16_t)(dmem[a] << 8 | dmem[a + 1]); }
+static void vload(unsigned r, const uint16_t v[8]) { for (unsigned i = 0; i < 8; i++) vset(rsp.vr[r], i, v[i]); }
+static int veq(unsigned r, const uint16_t v[8]) {
+    for (unsigned i = 0; i < 8; i++) if (vlane(rsp.vr[r], i) != v[i]) return 0;
+    return 1;
+}
+
+/* nemu64-test op_vm*.rs: hardware-captured tables (generated header). Each
+   case runs nemu64's own program end to end: result at 0x100, accumulator
+   high/mid/low at 0x110..0x130, and the two aliased runs (vd = vs, vd = vt)
+   at 0x140/0x150 must match the result. */
+static void test_rsp_vu_multiply_hardware_tables(void) {
+    for (unsigned c = 0; c < sizeof vu_hw_cases / sizeof *vu_hw_cases; c++) {
+        const VuHwCase *k = &vu_hw_cases[c];
+        reset();
+        for (unsigned i = 0; i < 8; i++) {
+            dmem[2 * i] = (uint8_t)(k->in0[i] >> 8); dmem[2 * i + 1] = (uint8_t)k->in0[i];
+            dmem[16 + 2 * i] = (uint8_t)(k->in1[i] >> 8); dmem[16 + 2 * i + 1] = (uint8_t)k->in1[i];
+        }
+        org(0);
+        for (unsigned n = 0; n < k->n; n++) emit(k->prog[n] | (k->eslot[n] ? k->e << 21 : 0));
+        run(0);
+        unsigned bad = 0;
+        for (unsigned i = 0; i < 8; i++) {
+            bad += dm16(0x100 + 2 * i) != k->res[i];
+            bad += dm16(0x110 + 2 * i) != k->hi[i];
+            bad += dm16(0x120 + 2 * i) != k->mid[i];
+            bad += dm16(0x130 + 2 * i) != k->lo[i];
+            bad += dm16(0x140 + 2 * i) != k->res[i];
+            bad += dm16(0x150 + 2 * i) != k->res[i];
+        }
+        if (bad) printf("    case %s\n", k->name);
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Accumulator overflow wraps at 48 bits: nemu64-test "RSP VMADH
+   (accumulator itself overflowed)", values copied from the test. */
+static void test_rsp_vu_accumulator_wraps(void) {
+    static const uint16_t a[8] = { 0x8000, 0x7FFF }, b[8] = { 0x8000, 0x8000 };
+    static const uint16_t r1[8] = { 0x8000, 0x8000 }, h1[8] = { 0x8000, 0x8000 }, m1[8] = { 0x8000, 0x8001 },
+                          r2[8] = { 0x8000, 0x7FFF }, h2[8] = { 0xC000, 0x4001 }, m2[8] = { 0x8000, 1 },
+                          l[8] = { 0x8000, 0x8000, 0x8000, 0x8000, 0x8000, 0x8000, 0x8000, 0x8000 };
+    reset();
+    vload(0, a); vload(1, b);
+    org(0);
+    emit(vop(0x00, 2, 1, 0, 0)); /* VMULF v2, v1(vs), v0(vt) */
+    emit(vop(0x0F, 2, 1, 0, 0)); emit(vop(0x0F, 2, 1, 0, 0));
+    emit(vop(0x1D, 3, 0, 0, 8)); emit(vop(0x1D, 4, 0, 0, 9)); emit(vop(0x1D, 5, 0, 0, 10));
+    emit(0x0D);
+    run(0);
+    CHECK_EQ(veq(2, r1), 1); CHECK_EQ(veq(3, h1), 1); CHECK_EQ(veq(4, m1), 1); CHECK_EQ(veq(5, l), 1);
+    org(0);
+    emit(vop(0x0F, 2, 1, 0, 0));
+    emit(vop(0x1D, 3, 0, 0, 8)); emit(vop(0x1D, 4, 0, 0, 9)); emit(vop(0x1D, 5, 0, 0, 10));
+    emit(0x0D);
+    run(0);
+    CHECK_EQ(veq(2, r2), 1); CHECK_EQ(veq(3, h2), 1); CHECK_EQ(veq(4, m2), 1); CHECK_EQ(veq(5, l), 1);
+}
+
+/* Broadcast modifier: the wiki's table, lane by lane (VOR with vs = 0
+   copies vt as broadcast). */
+static const unsigned lanes[16][8] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7 }, { 0, 1, 2, 3, 4, 5, 6, 7 }, { 0, 0, 2, 2, 4, 4, 6, 6 }, { 1, 1, 3, 3, 5, 5, 7, 7 },
+        { 0, 0, 0, 0, 4, 4, 4, 4 }, { 1, 1, 1, 1, 5, 5, 5, 5 }, { 2, 2, 2, 2, 6, 6, 6, 6 }, { 3, 3, 3, 3, 7, 7, 7, 7 },
+        { 0, 0, 0, 0, 0, 0, 0, 0 }, { 1, 1, 1, 1, 1, 1, 1, 1 }, { 2, 2, 2, 2, 2, 2, 2, 2 }, { 3, 3, 3, 3, 3, 3, 3, 3 },
+        { 4, 4, 4, 4, 4, 4, 4, 4 }, { 5, 5, 5, 5, 5, 5, 5, 5 }, { 6, 6, 6, 6, 6, 6, 6, 6 }, { 7, 7, 7, 7, 7, 7, 7, 7 } };
+static unsigned bsel_test(unsigned e, unsigned i) { return lanes[e][i]; }
+static void test_rsp_vu_broadcast_wiki_table(void) {
+    for (unsigned e = 0; e < 16; e++) {
+        reset();
+        for (unsigned i = 0; i < 8; i++) vset(rsp.vr[7], i, (uint16_t)(0x1100 * (i + 1)));
+        exec1(vop(0x2A, 9, 0, 7, e)); /* VOR v9, v0, v7[e] */
+        for (unsigned i = 0; i < 8; i++) CHECK_EQ(vlane(rsp.vr[9], i), 0x1100 * (lanes[e][i] + 1));
+    }
+}
+
+/* Clamping (wiki "Clamping"): signed for VMUDH (mid slice), unsigned for
+   VMACU; the accumulator itself is never clamped. */
+static void test_rsp_vu_clamping_wiki(void) {
+    static const struct { int64_t acc; uint16_t sgn, uns; } c[] = {
+        { 0, 0, 0 }, { 32767 * 65536LL, 0x7FFF, 0x7FFF }, { 32768 * 65536LL, 0x7FFF, 0xFFFF },
+        { -32768 * 65536LL, 0x8000, 0 }, { -32769 * 65536LL, 0x8000, 0 }, { -1 * 65536LL, 0xFFFF, 0 },
+        { 0x7FFFFFFFFFFFLL, 0x7FFF, 0xFFFF }, { -0x800000000000LL, 0x8000, 0 } };
+    for (unsigned k = 0; k < sizeof c / sizeof *c; k++) {
+        reset();
+        for (unsigned i = 0; i < 8; i++) rsp.acc[i] = (uint64_t)c[k].acc & 0xFFFFFFFFFFFFull;
+        exec1(vop(0x0F, 2, 0, 0, 0)); /* VMADH + 0 * 0: signed clamp */
+        exec1(vop(0x09, 3, 0, 0, 0)); /* VMACU + 0 * 0: unsigned clamp */
+        for (unsigned i = 0; i < 8; i++) {
+            CHECK_EQ(vlane(rsp.vr[2], i), c[k].sgn);
+            CHECK_EQ(vlane(rsp.vr[3], i), c[k].uns);
+            CHECK_EQ(rsp.acc[i], (uint64_t)c[k].acc & 0xFFFFFFFFFFFFull);
+        }
+    }
+}
+
+/* nemu64-test op_vector_arithmetic.rs: its per-lane models, ported as
+   oracles, over all 16 elements, 16 flag settings, the five register
+   aliasing configurations and vt broadcast from lane 0. */
+typedef struct { uint16_t s1, s2, tgt, acc; int col, coh, ccl, cch, ce; } Lane;
+enum { M_VADD, M_VSUB, M_VABS, M_VADDC, M_VSUBC, M_AND, M_NAND, M_OR, M_NOR, M_XOR, M_NXOR, M_ZERO, M_NOP };
+static void model(int m, Lane *l) {
+    switch (m) {
+    case M_VADD: case M_VSUB: {
+        int32_t u = m == M_VADD ? (int16_t)l->s1 + (int16_t)l->s2 + l->col : (int16_t)l->s2 - (int16_t)l->s1 - l->col;
+        l->tgt = (uint16_t)(u < -32768 ? -32768 : u > 32767 ? 32767 : u);
+        l->acc = (uint16_t)u; l->col = l->coh = 0;
+        break;
+    }
+    case M_VABS:
+        if ((int16_t)l->s2 < 0) {
+            if (l->s1 == 0x8000) { l->acc = 0x8000; l->tgt = 0x7FFF; }
+            else { l->acc = (uint16_t)(-(int16_t)l->s1); l->tgt = l->acc; }
+        } else if (l->s2 == 0) { l->acc = 0; l->tgt = 0; }
+        else { l->acc = l->s1; l->tgt = l->s1; }
+        break;
+    case M_VADDC: {
+        uint32_t sum = (uint32_t)l->s1 + l->s2;
+        l->col = (uint16_t)sum != sum; l->coh = 0; l->tgt = l->acc = (uint16_t)sum;
+        break;
+    }
+    case M_VSUBC: {
+        int32_t r = (int32_t)l->s2 - (int32_t)l->s1;
+        l->coh = r != 0; l->col = r < 0; l->tgt = l->acc = (uint16_t)r;
+        break;
+    }
+    case M_AND: l->tgt = l->acc = l->s1 & l->s2; break;
+    case M_NAND: l->tgt = l->acc = (uint16_t)~(l->s1 & l->s2); break;
+    case M_OR: l->tgt = l->acc = l->s1 | l->s2; break;
+    case M_NOR: l->tgt = l->acc = (uint16_t)~(l->s1 | l->s2); break;
+    case M_XOR: l->tgt = l->acc = l->s1 ^ l->s2; break;
+    case M_NXOR: l->tgt = l->acc = (uint16_t)~(l->s1 ^ l->s2); break;
+    case M_ZERO: l->acc = (uint16_t)(l->s1 + l->s2); l->tgt = 0; break;
+    default: break;
+    }
+}
+
+static void arith_case(int m, unsigned op, const uint16_t v1[8], const uint16_t v2[8]) {
+    static const uint16_t AH[8] = { 0x3FFF, 0xFFFF, 0x0007, 0x0000, 0xFFFF, 0x0000, 0x3FFF, 0x3FFF },
+                          AM[8] = { 0x4000, 0xFFFF, 0xFFF7, 0x0000, 0xFFFF, 0x0000, 0x4000, 0xC000 },
+                          AL[8] = { 0x0001, 0x8001, 0xFFF0, 0x0000, 0xFFFF, 0x0001, 0x0001, 0x0000 },
+                          TD[8] = { 0xFFFF, 0x8001, 0xFFFF, 0, 0xFFFF, 0x0001, 0xFFFF, 0xFFFF };
+    static const unsigned cfg[5][3] = { { 2, 4, 5 }, { 6, 6, 7 }, { 8, 9, 8 }, { 10, 11, 11 }, { 12, 12, 12 } };
+    static const uint16_t VCO[4] = { 0x0000, 0x00FF, 0xFF00, 0xFFFF };
+    static const uint16_t VCC[4] = { 0x0F33, 0, 0xFFFF, 0xFFFF };
+    static const uint8_t VCE[4] = { 0xA9, 0, 0xFF, 0 };
+    for (unsigned e = 0; e < 16; e++)
+        for (unsigned f = 0; f < 16; f++)
+            for (unsigned c = 0; c < 5; c++) {
+                unsigned vd = cfg[c][0], vt = cfg[c][1], vs = cfg[c][2];
+                const uint16_t *src2 = vt == vs ? v1 : v2;
+                reset();
+                vload(vd, TD);
+                vload(vs, src2);
+                vload(vt, v1);
+                for (unsigned i = 0; i < 8; i++)
+                    rsp.acc[i] = (uint64_t)AH[i] << 32 | (uint64_t)AM[i] << 16 | AL[i];
+                rsp.vco = VCO[f >> 2]; rsp.vcc = VCC[f & 3]; rsp.vce = VCE[f & 3];
+                uint8_t before[16];
+                memcpy(before, rsp.vr[vd], 16);
+                exec1(vop(op, vd, vs, vt, e));
+                uint16_t vco = 0, vcc = 0; uint8_t vce = 0;
+                for (unsigned i = 0; i < 8; i++) {
+                    Lane l = { v1[bsel_test(e, i)], src2[i], vlane(before, i), AL[i],
+                               (VCO[f >> 2] >> i) & 1, (VCO[f >> 2] >> (8 + i)) & 1,
+                               (VCC[f & 3] >> i) & 1, (VCC[f & 3] >> (8 + i)) & 1, (VCE[f & 3] >> i) & 1 };
+                    model(m, &l);
+                    CHECK_EQ(vlane(rsp.vr[vd], i), l.tgt);
+                    CHECK_EQ(rsp.acc[i], (uint64_t)AH[i] << 32 | (uint64_t)AM[i] << 16 | l.acc);
+                    vco |= (uint16_t)(l.col << i | l.coh << (8 + i));
+                    vcc |= (uint16_t)(l.ccl << i | l.cch << (8 + i));
+                    vce |= (uint8_t)(l.ce << i);
+                }
+                CHECK_EQ(rsp.vco, vco); CHECK_EQ(rsp.vcc, vcc); CHECK_EQ(rsp.vce, vce);
+            }
+}
+
+static void arith_both(int m, unsigned op, const uint16_t v1[8], const uint16_t v2[8], int vary) {
+    arith_case(m, op, v1, v2);
+    if (vary) {
+        uint16_t b[8];
+        for (unsigned i = 0; i < 8; i++) b[i] = v2[0];
+        arith_case(m, op, v1, b);
+    }
+}
+
+static void test_rsp_vu_add_sub(void) {
+    { static const uint16_t a[8] = { 0, 1, 0x8000, 0xFFFF, 0x7fff, 0x8001, 0x8000, 0x0001 }, b[8] = { 0, 2, 0x7FFF, 0x7FFF, 0x7fff, 0x8001, 0xFFFF, 0xFFFF };
+      arith_both(M_VADD, 0x10, a, b, 1); }
+    { static const uint16_t a[8] = { 0, 1, 0x0010, 0xFFFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x8000 }, b[8] = { 0, 2, 0x7FFF, 0x7FFF, 0x0000, 0xFFFF, 0xFFFE, 0x7FFF };
+      arith_both(M_VSUB, 0x11, a, b, 1); }
+    { static const uint16_t a[8] = { 0x1234, 0x1234, 0x8765, 0x0001, 0xFFFF, 0x0000, 0x7FFF, 0x8000 }, b[8] = { 0x0000, 0x0002, 0x0002, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+      arith_both(M_VABS, 0x13, a, b, 1); }
+    { static const uint16_t a[8] = { 0x0001, 0x7FFF, 0xF000, 0xF000, 0xFFFF, 0x8000, 0xFFFF, 0xFFFF }, b[8] = { 0x0001, 0x7FFF, 0x1000, 0xF001, 0xFFFF, 0xFFFF, 0x8000, 0x0001 };
+      arith_both(M_VADDC, 0x14, a, b, 1); }
+    { static const uint16_t a[8] = { 0x0001, 0x0002, 0xFFFF, 0x0000, 0xFFFF, 0x0050, 0x0050, 0x0050 }, b[8] = { 0x0003, 0x0003, 0x0000, 0xFFFF, 0xFFFF, 0x004F, 0x0050, 0x0051 };
+      arith_both(M_VSUBC, 0x15, a, b, 1); }
+}
+
+static void test_rsp_vu_logic(void) {
+    static const uint16_t a[8] = { 0x1111, 0x1245, 0x3333, 0x4444, 0xB0C5, 0x6666, 0x0000, 0xFFFF },
+                          b[8] = { 0xFF0F, 0xEF20, 0x0000, 0xFFFF, 0x3312, 0x0000, 0xEFEF, 0xEFEF };
+    for (int m = M_AND; m <= M_NXOR; m++) arith_both(m, 0x28u + (unsigned)(m - M_AND), a, b, 0);
+}
+
+/* Unassigned opcodes behave alike (hardware): vd = 0, accumulator low =
+   vs + vt. VNOP and VNULL change nothing. */
+static void test_rsp_vu_unassigned_and_nop_not_from_wiki(void) {
+    static const uint16_t a[8] = { 0, 1, 0x0010, 0xFFFF, 0x7FFF, 0x7FFF, 0x7FFF, 0xFFFF },
+                          b[8] = { 0, 2, 0x7FFF, 0x7FFF, 0x0000, 0xFFFF, 0xFFFE, 0xFFFF };
+    static const unsigned zero_ops[] = { 0x12, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1E, 0x1F, 0x2E, 0x2F,
+                                         0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E };
+    for (unsigned k = 0; k < sizeof zero_ops / sizeof *zero_ops; k++) arith_both(M_ZERO, zero_ops[k], a, b, 1);
+    arith_both(M_NOP, 0x37, a, b, 1);
+    arith_both(M_NOP, 0x3F, a, b, 1);
+}
+
+/* VSAR: e = 8, 9, 10 read the high, mid, low slices; any other e reads 0
+   and the accumulator is unchanged (nemu64-test op_vsar.rs). */
+static void test_rsp_vu_vsar(void) {
+    for (unsigned e = 0; e < 16; e++) {
+        reset();
+        for (unsigned i = 0; i < 8; i++) { rsp.acc[i] = 0x123456789ABCull + i; vset(rsp.vr[4], i, 0xBEEF); }
+        exec1(vop(0x1D, 4, 5, 6, e));
+        for (unsigned i = 0; i < 8; i++) {
+            uint16_t w = e == 8 ? 0x1234 : e == 9 ? 0x5678 : e == 10 ? (uint16_t)(0x9ABC + i) : 0;
+            CHECK_EQ(vlane(rsp.vr[4], i), w);
+            CHECK_EQ(rsp.acc[i], 0x123456789ABCull + i);
+        }
+    }
+}
+
+/* VMACQ: nemu64-test's simulate() ported as the oracle, over a sweep of
+   accumulator values (each lane independent; vs/vt ignored). */
+static void vmacq_model(uint64_t in, uint16_t *res, uint64_t *out) {
+    int64_t a = (int64_t)(in << 16) >> 16, o = a;
+    if (!(a & 0x200000)) {
+        int32_t up = (int32_t)(a >> 22);
+        if (up < 0) o = a + 0x200000;
+        else if (up > 0) o = a - 0x200000;
+    }
+    uint16_t cs = o < 0 ? (((~o) >> 32) != 0 ? 0x8000 : (uint16_t)(o >> 17))
+                        : ((o >> 32) != 0 ? 0x7FFF : (uint16_t)(o >> 17));
+    *res = cs & 0xFFF0;
+    *out = (uint64_t)o & 0xFFFFFFFFFFFFull;
+}
+static void test_rsp_vu_vmacq(void) {
+    static const uint64_t seeds[] = { 0, 1, 0x1F0000, 0x200000, 0x3FFFFF, 0x400000, 0x5FFFFF, 0x600000,
+        0x7FFFFFFFFFFF, 0x800000000000, 0xFFFFFFFFFFFF, 0xFFFFFFC00000, 0xFFFFFFBFFFFF, 0xFFFFFFE00000,
+        0x0000FFFFFFFF, 0x000100000000, 0xFFFF00000000, 0xFFFEFFFFFFFF, 0x00007FFF0000, 0x123456789ABC };
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (unsigned n = 0; n < 2000; n++) {
+        reset();
+        uint64_t in[8];
+        for (unsigned i = 0; i < 8; i++) {
+            if (n < sizeof seeds / sizeof *seeds) in[i] = (seeds[n] + i * 0x200000ull) & 0xFFFFFFFFFFFFull;
+            else { x ^= x << 13; x ^= x >> 7; x ^= x << 17; in[i] = x & 0xFFFFFFFFFFFFull; }
+            rsp.acc[i] = in[i];
+        }
+        exec1(vop(0x0B, 3, (n * 7) & 31, (n * 11) & 31, n & 15));
+        for (unsigned i = 0; i < 8; i++) {
+            uint16_t r; uint64_t o;
+            vmacq_model(in[i], &r, &o);
+            CHECK_EQ(vlane(rsp.vr[3], i), r);
+            CHECK_EQ(rsp.acc[i], o);
+        }
+    }
+}
+
+/* VRNDN/VRNDP: nemu64-test's tables, for every even and every odd vs
+   (vs is a flag: odd shifts vt << 16). The accumulator is first set by
+   VMUDH + VMADL on nemu64's data, as there. */
+static void vrnd_case(unsigned op, unsigned e, unsigned vs, unsigned vt, const uint16_t w[4][8]) {
+    static const uint16_t A0[8] = { 0x0000, 0x0001, 0x0001, 0x7FFF, 0xFFFF, 0x7FFF, 0x3FFF, 0x8000 },
+                          A1[8] = { 0x0000, 0x0001, 0xFFFF, 0xFFFF, 0xFFFF, 0x7FFF, 0x7FFF, 0x7FFF },
+                          IN[8] = { 0x0000, 0x0001, 0x0002, 0x7FFF, 0xFFFF, 0x8000, 0x8001, 0x8002 };
+    reset();
+    vload(0, A0); vload(1, A1);
+    org(0);
+    emit(vop(0x07, 2, 1, 0, 0)); emit(vop(0x0C, 2, 1, 0, 0)); emit(0x0D);
+    run(0);
+    if (vs != vt) for (unsigned i = 0; i < 8; i++) vset(rsp.vr[vs], i, (uint16_t)(0x4D2 * (i + 1)));
+    vload(vt, IN);
+    exec1(vop(op, 2, vs, vt, e));
+    CHECK_EQ(veq(2, w[0]), 1);
+    for (unsigned i = 0; i < 8; i++) {
+        CHECK_EQ((uint16_t)(rsp.acc[i] >> 32), w[1][i]);
+        CHECK_EQ((uint16_t)(rsp.acc[i] >> 16), w[2][i]);
+        CHECK_EQ((uint16_t)rsp.acc[i], w[3][i]);
+    }
+}
+static void test_rsp_vu_vrnd_not_from_wiki(void) {
+    static const uint16_t NE[4][8] = { { 0, 1, 0xFFFF, 0x8001, 1, 0x7FFF, 0x7fff, 0x8000 }, { 0, 0, 0xffff, 0xffff, 0, 0x3fff, 0x1fff, 0xc000 },
+                                       { 0, 1, 0xffff, 0x8001, 1, 1, 0x4001, 0x7fff }, { 0, 0, 2, 0xfffd, 0xfffe, 0x3fff, 0x1fff, 0xc001 } },
+                          NO[4][8] = { { 0, 1, 1, 0, 1, 0x7fff, 0x7fff, 0x8000 }, { 0, 0, 0, 0, 0, 0x3fff, 0x1fff, 0xc000 },
+                                       { 0, 1, 1, 0, 1, 1, 0x4001, 2 }, { 0, 0, 0, 0x7ffe, 0xfffe, 0x3fff, 0x1fff, 0x3fff } },
+                          NH[4][8] = { { 0, 1, 0xffff, 0x8001, 1, 0x7fff, 0x7fff, 0x8000 }, { 0, 0, 0xffff, 0xffff, 0, 0x3fff, 0x1fff, 0xc000 },
+                                       { 0, 1, 0xffff, 0x8001, 1, 1, 0x4001, 0x7fff }, { 0, 0, 0, 0x7ffe, 0xfffe, 0x3fff, 0x1fff, 0x3fff } };
+    for (unsigned i = 0; i < 32; i += 2) vrnd_case(0x0A, 0, i, i == 0 ? 1 : 0, NE);
+    for (unsigned i = 1; i < 32; i += 2) vrnd_case(0x0A, 0, i, 0, NO);
+    vrnd_case(0x0A, 4, 1, 2, NH);
+    static const uint16_t PE[4][8] = { { 0, 1, 0xFFFF, 0x8001, 1, 0x7FFF, 0x7fff, 0x8000 }, { 0, 0, 0xffff, 0xffff, 0, 0x3fff, 0x1fff, 0xc000 },
+                                       { 0, 1, 0xffff, 0x8001, 1, 0, 0x4000, 0x8000 }, { 0, 1, 0, 0x7ffe, 0xfffd, 0xbfff, 0xa000, 0x3fff } },
+                          PO[4][8] = { { 0, 2, 0xFFFF, 0x8001, 0, 0x7FFF, 0x7fff, 0x8000 }, { 0, 0, 0xffff, 0xffff, 0, 0x3ffe, 0x1ffe, 0xc000 },
+                                       { 0, 2, 0xffff, 0x8001, 0, 0x8001, 0xc002, 0x8000 }, { 0, 0, 0, 0x7ffe, 0xfffe, 0x3fff, 0x1fff, 0x3fff } },
+                          PH[4][8] = { { 0, 1, 0xffff, 0x8001, 0, 0x7fff, 0x7fff, 0x8000 }, { 0, 0, 0xffff, 0xffff, 0, 0x3fff, 0x1fff, 0xc000 },
+                                       { 0, 1, 0xffff, 0x8001, 0, 0, 0x4000, 0x8000 }, { 0, 0, 0, 0x7ffe, 0xfffe, 0x3fff, 0x1fff, 0x3fff } };
+    for (unsigned i = 0; i < 32; i += 2) vrnd_case(0x02, 0, i, i == 0 ? 1 : 0, PE);
+    for (unsigned i = 1; i < 32; i += 2) vrnd_case(0x02, 0, i, 0, PO);
+    vrnd_case(0x02, 4, 1, 2, PH);
+    /* Accumulator exactly 0: VRNDN adds only to a negative accumulator,
+       VRNDP to a non-negative one (as ares; NO HARDWARE EVIDENCE: nemu64's
+       zero lane also has vt = 0; see docs/overnight.md). */
+    for (unsigned k = 0; k < 2; k++) {
+        reset();
+        for (unsigned i = 0; i < 8; i++) vset(rsp.vr[4], i, 0x0100);
+        exec1(vop(k ? 0x02u : 0x0Au, 2, 0, 4, 0));
+        for (unsigned i = 0; i < 8; i++) {
+            CHECK_EQ(rsp.acc[i], k ? 0x100u : 0u);
+            CHECK_EQ(vlane(rsp.vr[2], i), 0);
+        }
+    }
+}
+
 void run_rsp_tests(void) {
     RUN(test_rsp_alu);
     RUN(test_rsp_loads);
@@ -733,4 +1069,14 @@ void run_rsp_tests(void) {
     RUN(test_rsp_vector_moves);
     RUN(test_rsp_vector_loads);
     RUN(test_rsp_vector_stores);
+    RUN(test_rsp_vu_broadcast_wiki_table);
+    RUN(test_rsp_vu_clamping_wiki);
+    RUN(test_rsp_vu_multiply_hardware_tables);
+    RUN(test_rsp_vu_accumulator_wraps);
+    RUN(test_rsp_vu_add_sub);
+    RUN(test_rsp_vu_logic);
+    RUN(test_rsp_vu_unassigned_and_nop_not_from_wiki);
+    RUN(test_rsp_vu_vsar);
+    RUN(test_rsp_vu_vmacq);
+    RUN(test_rsp_vu_vrnd_not_from_wiki);
 }
