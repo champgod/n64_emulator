@@ -5,7 +5,7 @@ CFLAGS  := -std=c11 -g -O1 \
 LDFLAGS := -fsanitize=address,undefined
 
 SRC   := src/vr4300.c
-TESTS := tests/test_main.c tests/test_alu.c
+TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c
 
 .PHONY: test clean
 test: build/tests

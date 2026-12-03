@@ -548,9 +548,10 @@ static void test_64bit_mode_gating(void) {
 }
 
 static void test_unimplemented_groups(void) {
-    /* J (op 0x02) and SYSCALL (SPECIAL 0x0C) belong to later groups. */
+    /* LW (op 0x23) and SYSCALL (SPECIAL 0x0C) belong to group 3.
+       (Was J, op 0x02, until group 2 implemented it.) */
     fresh(ST_KERNEL);
-    CHECK_EQ(vr4300_execute(&cpu, 0x08000000u), VR4300_UNIMPLEMENTED);
+    CHECK_EQ(vr4300_execute(&cpu, 0x8C000000u), VR4300_UNIMPLEMENTED);
     CHECK_EQ(vr4300_execute(&cpu, 0x0000000Cu), VR4300_UNIMPLEMENTED);
 }
 

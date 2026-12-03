@@ -5,6 +5,8 @@ int g_checks, g_failures, g_suite_failures;
 int main(void) {
     printf("Group 1: computational instructions\n");
     run_alu_tests();
+    printf("Group 2: jumps and branches\n");
+    run_branch_tests();
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

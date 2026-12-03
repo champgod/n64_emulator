@@ -47,5 +47,6 @@ static inline uint32_t enc_i(unsigned op, unsigned rs, unsigned rt, uint16_t imm
 #define ST_USER       (2u << VR4300_STATUS_KSU_SHIFT)
 
 void run_alu_tests(void);
+void run_branch_tests(void);
 
 #endif

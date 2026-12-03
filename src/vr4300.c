@@ -129,6 +129,91 @@ int vr4300_64bit_ops_enabled(const Vr4300 *cpu) {
     return (st & VR4300_STATUS_UX) != 0;
 }
 
+int vr4300_64bit_addressing(const Vr4300 *cpu) {
+    uint32_t st = cpu->cp0_status;
+    unsigned ksu = (st & VR4300_STATUS_KSU_MASK) >> VR4300_STATUS_KSU_SHIFT;
+    if (ksu == 0 || (st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)))
+        return (st & VR4300_STATUS_KX) != 0;
+    if (ksu == 1)
+        return (st & VR4300_STATUS_SX) != 0;
+    return (st & VR4300_STATUS_UX) != 0;
+}
+
+/* In 32-bit addressing mode the PC is a 32-bit value (the "32" Operation
+   lines); it is held sign-extended in the 64-bit fields. */
+static uint64_t addr_wrap(const Vr4300 *cpu, uint64_t a) {
+    return vr4300_64bit_addressing(cpu) ? a : sext32((uint32_t)a);
+}
+
+void vr4300_set_pc(Vr4300 *cpu, uint64_t pc) {
+    cpu->pc = pc;
+    cpu->next_pc = addr_wrap(cpu, pc + 4);
+    cpu->in_delay_slot = 0;
+    cpu->next_in_delay_slot = 0;
+}
+
+/* ---- jumps and branches (section 16.3, pp.385-400, 435-438) -------------- */
+
+/*
+ * Branch at cpu->cur_pc. target <- sext(offset || 0^2), added to the address of
+ * the delay slot. The delay slot always follows; for "likely" branches that are
+ * not taken it is nullified (skipped).
+ */
+static void branch(Vr4300 *cpu, int cond, uint16_t offset, int likely) {
+    uint64_t delay_slot = addr_wrap(cpu, cpu->cur_pc + 4);
+    cpu->next_in_delay_slot = 1;
+    if (cond) {
+        cpu->next_pc = addr_wrap(cpu, delay_slot + (sext16(offset) << 2));
+    } else if (likely) {
+        /* NullifyCurrentInstruction: skip the delay slot. */
+        cpu->pc = cpu->next_pc;
+        cpu->next_pc = addr_wrap(cpu, cpu->next_pc + 4);
+        cpu->next_in_delay_slot = 0;
+    }
+}
+
+/* Jump to an absolute address after the delay slot. */
+static void jump(Vr4300 *cpu, uint64_t target) {
+    cpu->next_pc = addr_wrap(cpu, target);
+    cpu->next_in_delay_slot = 1;
+}
+
+/* GPR[31] / GPR[rd] <- PC + 8 */
+static uint64_t link_addr(const Vr4300 *cpu) {
+    return addr_wrap(cpu, cpu->cur_pc + 8);
+}
+
+static Vr4300Result exec_regimm(Vr4300 *cpu, uint32_t instr) {
+    uint64_t v = cpu->gpr[RS(instr)]; /* read before any link write */
+    uint16_t off = IMM(instr);
+    int neg = (v & SIGN64) != 0;      /* 64: GPR[rs]63 */
+
+    switch (RT(instr)) {
+    case 0x00: branch(cpu, neg, off, 0); return VR4300_OK;  /* BLTZ  */
+    case 0x01: branch(cpu, !neg, off, 0); return VR4300_OK; /* BGEZ  */
+    case 0x02: branch(cpu, neg, off, 1); return VR4300_OK;  /* BLTZL */
+    case 0x03: branch(cpu, !neg, off, 1); return VR4300_OK; /* BGEZL */
+    case 0x10: /* BLTZAL: link unconditionally */
+        set_gpr(cpu, 31, link_addr(cpu));
+        branch(cpu, neg, off, 0);
+        return VR4300_OK;
+    case 0x11: /* BGEZAL */
+        set_gpr(cpu, 31, link_addr(cpu));
+        branch(cpu, !neg, off, 0);
+        return VR4300_OK;
+    case 0x12: /* BLTZALL */
+        set_gpr(cpu, 31, link_addr(cpu));
+        branch(cpu, neg, off, 1);
+        return VR4300_OK;
+    case 0x13: /* BGEZALL */
+        set_gpr(cpu, 31, link_addr(cpu));
+        branch(cpu, !neg, off, 1);
+        return VR4300_OK;
+    default:
+        return VR4300_UNIMPLEMENTED; /* traps (group 3), reserved codes */
+    }
+}
+
 static Vr4300Result raise(Vr4300 *cpu, int code) {
     cpu->exc_code = code;
     return VR4300_EXCEPTION;
@@ -164,6 +249,15 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
         return VR4300_OK;
     case 0x07: /* SRAV */
         set_gpr(cpu, rd, sext32(sra32(b32, (unsigned)(a & 31u))));
+        return VR4300_OK;
+
+    /* -- register jumps (pp.437-438) -- */
+    case 0x08: /* JR */
+        jump(cpu, a);
+        return VR4300_OK;
+    case 0x09: /* JALR: temp <- GPR[rs] is read before GPR[rd] <- PC + 8 */
+        set_gpr(cpu, rd, link_addr(cpu));
+        jump(cpu, a);
         return VR4300_OK;
 
     /* -- HI/LO moves (pp.472-478) -- */
@@ -295,7 +389,7 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     case 0x3F: REQUIRE_64BIT(); set_gpr(cpu, rd, sra64(b, 32u + sa)); return VR4300_OK;      /* DSRA32 */
 
     default:
-        /* JR, JALR, SYSCALL, BREAK, SYNC, traps, reserved codes: later groups. */
+        /* SYSCALL, BREAK, SYNC, traps, reserved codes: later groups. */
         return VR4300_UNIMPLEMENTED;
     }
 }
@@ -310,6 +404,28 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
     case 0x00:
         res = exec_special(cpu, instr);
         break;
+    case 0x01:
+        res = exec_regimm(cpu, instr);
+        break;
+    case 0x02: /* J: PC63...28 of the delay slot || target || 0^2 */
+    case 0x03: { /* JAL */
+        uint64_t delay_slot = addr_wrap(cpu, cpu->cur_pc + 4);
+        if (OP(instr) == 0x03)
+            set_gpr(cpu, 31, link_addr(cpu));
+        jump(cpu, (delay_slot & ~0x0FFFFFFFull) | ((uint64_t)(instr & 0x03FFFFFFu) << 2));
+        res = VR4300_OK;
+        break;
+    }
+    case 0x04: branch(cpu, a == cpu->gpr[rt], imm, 0); res = VR4300_OK; break; /* BEQ */
+    case 0x05: branch(cpu, a != cpu->gpr[rt], imm, 0); res = VR4300_OK; break; /* BNE */
+    /* BLEZ: (GPR[rs]63 = 1) or (GPR[rs] = 0). The manual's 64-bit line prints
+       "and", which can never be true; the 32-bit line and text say "or". */
+    case 0x06: branch(cpu, (a & SIGN64) || a == 0, imm, 0); res = VR4300_OK; break;
+    case 0x07: branch(cpu, !(a & SIGN64) && a != 0, imm, 0); res = VR4300_OK; break; /* BGTZ */
+    case 0x14: branch(cpu, a == cpu->gpr[rt], imm, 1); res = VR4300_OK; break; /* BEQL */
+    case 0x15: branch(cpu, a != cpu->gpr[rt], imm, 1); res = VR4300_OK; break; /* BNEL */
+    case 0x16: branch(cpu, (a & SIGN64) || a == 0, imm, 1); res = VR4300_OK; break; /* BLEZL */
+    case 0x17: branch(cpu, !(a & SIGN64) && a != 0, imm, 1); res = VR4300_OK; break; /* BGTZL */
     case 0x08: { /* ADDI */
         uint32_t a32 = (uint32_t)a, b32 = (uint32_t)sext16(imm);
         uint32_t r = a32 + b32;
@@ -365,6 +481,39 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
     default:
         res = VR4300_UNIMPLEMENTED;
         break;
+    }
+    return res;
+}
+
+Vr4300Result vr4300_step(Vr4300 *cpu, const Vr4300Bus *bus) {
+    uint64_t cur = cpu->pc, saved_next = cpu->next_pc;
+    int saved_next_ds = cpu->next_in_delay_slot;
+    uint64_t word;
+
+    cpu->in_delay_slot = saved_next_ds;
+
+    /* Instruction fetch: must be word aligned (16.3, 6.4.7). */
+    if (cur & 3) {
+        cpu->bad_vaddr = cur;
+        cpu->exc_code = VR4300_EXC_ADEL;
+        return VR4300_EXCEPTION;
+    }
+    if (bus->read(bus->ctx, cur, 4, &word) != 0) {
+        cpu->exc_code = VR4300_EXC_IBE;
+        return VR4300_EXCEPTION;
+    }
+
+    cpu->cur_pc = cur;
+    cpu->pc = saved_next;
+    cpu->next_pc = addr_wrap(cpu, saved_next + 4);
+    cpu->next_in_delay_slot = 0;
+
+    Vr4300Result res = vr4300_execute(cpu, (uint32_t)word);
+    if (res != VR4300_OK) {
+        /* Leave the faulting instruction as the current one. */
+        cpu->pc = cur;
+        cpu->next_pc = saved_next;
+        cpu->next_in_delay_slot = saved_next_ds;
     }
     return res;
 }
