@@ -51,5 +51,6 @@ void run_branch_tests(void);
 void run_ldst_tests(void);
 void run_system_tests(void);
 void run_cop0_tests(void);
+void run_fpu_tests(void);
 
 #endif

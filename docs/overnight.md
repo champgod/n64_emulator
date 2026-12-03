@@ -288,3 +288,82 @@ applies to them. They keep the old choices (`divide_by_zero()`).
 
 Note: I can't verify hardware. If you have hardware test results that
 disagree with Appendix B.1.6, the change is one `if` in the DIV case.
+
+## COP1 phase: floating point: DONE
+
+Built (Chapters 7, 8, 17; Figure 16-1 / 17-3 opcode maps, Appendix B.1.5):
+- **Registers**: 32 FGRs, FR = 0 (32 x 32-bit, doubles in even/odd pairs,
+  high word in the odd FGR) and FR = 1 (32 x 64-bit, odd numbers valid).
+  FCR0 read-only (Imp 0x0B); FCR31 with FS, C, Cause, Enables, Flags, RM
+  (writable mask 0x0183FFFF).
+- **Instructions**: MFC1, MTC1, DMFC1, DMTC1, CFC1, CTC1; LWC1, LDC1, SWC1,
+  SDC1; BC1F, BC1T, BC1FL, BC1TL; ADD, SUB, MUL, DIV, SQRT, ABS, MOV, NEG;
+  ROUND/TRUNC/CEIL/FLOOR .W and .L; CVT.S, CVT.D, CVT.W, CVT.L; C.cond (all
+  16 predicates) in S and D.
+- **Usability**: every COP1 instruction including the loads/stores needs
+  CU1 = 1 (Kernel mode does not override it); otherwise Coprocessor Unusable
+  with CE = 1.
+- **Exceptions** (Floating-Point, ExcCode 15): E (unimplemented: denormal or
+  Q-NaN source operand, NaN/infinity/out-of-range float->fixed, L source
+  outside bits 63:55 all equal, invalid format combinations of Table 17-1,
+  gamma codes, tiny results unless FS = 1 and U, I disabled), V, Z, O (with
+  I), U, I. Enabled exception -> trap with Cause set, fd and Flags unchanged;
+  disabled -> default result (Table 8-1) and Flags OR'ed in. E is reported on
+  its own (B.1.5). Underflow flushing per Table 7-2 for all four modes.
+  CTC1 raises the exception when a Cause bit is enabled or Cause E is set.
+- IEEE754 rounding itself (the four modes) is done by the host FPU via
+  `<fenv.h>`; all VR4300-specific handling is in vr4300.c.
+- MIPS III (eta) forms -- DMFC1/DMTC1, the .L conversions, fmt = L -- raise
+  RI in 32-bit User/Supervisor mode.
+
+Full run: 144,001 checks, 0 failures (earlier suites re-run unchanged:
+142,068; FPU suite: 1,933). `-Werror` and ASan/UBSan as before.
+
+Mutation check: 54 planted bugs. 50 caught by test failures, 2 by UBSan
+aborting the test run (float->int cast out of range), and 1 ("CVT.W range
+off by one, high side") survived at first: the tests had no value at the
+2^31 - 1 boundary. Added boundary tests (2^31 - 1 exact; 2^31 - 0.5 is E in
+RN because it rounds to 2^31, 0x7FFFFFFF in RZ/TRUNC), after which it is
+caught. 3 survivors judged equivalent, not test gaps:
+- dropping I from the overflow mapping: the host FPU always raises inexact
+  together with overflow, so the result is identical;
+- passing all causes instead of E alone in fp_commit's E path: every caller
+  already passes E alone there (a separate mutation in fp_arith, where the
+  combination can occur, is caught);
+- letting infinity through to float->fixed: the range check then rejects
+  it with E anyway.
+Five first-attempt mutations did not compile under -Werror (unused
+variables) and were rewritten into compiling equivalents; all caught.
+
+Test changes:
+- `test_unimplemented_groups` (test_alu.c) now checks COP2 0x48000000 and
+  LWC2 0xC8000000 instead of COP1/LWC1 (which are now implemented); the
+  history is in a comment. No check removed or weakened.
+- First test_fpu.c run had 20 failures, all from a test-helper bug:
+  `trap_s` loaded fmt L operands with the 32-bit setter, truncating
+  0x0080000000000000 to 0. Fixed the helper to load L like D; the
+  emulator was not changed.
+
+Uncertainties / not from the manual (COP1):
+1. **Default Q-NaN bit pattern** not given (Table 8-1 says only "Q-NaN").
+   Chose 0x7FBFFFFF / 0x7FF7FFFFFFFFFFFF (fraction MSB clear = quiet on the
+   VR4300, 7.3; rest ones). Tests check the class only, except one test
+   explicitly named `test_default_qnan_not_from_manual`.
+2. **eta in 32-bit User/Supervisor**: the opcode key on p.613 says the
+   unimplemented-operation exception, the instruction pages say Reserved
+   Instruction. Followed the instruction pages (RI).
+3. **BC1x condition timing**: the manual says the condition is sampled
+   from the C line of the instruction before (T - 1). This is not a pipeline
+   model; BC1x uses the current C bit, which matches a compare at least one
+   instruction earlier (tested). Back-to-back C.cond; BC1x is not modelled
+   cycle-accurately.
+4. **"Undefined" FPR halves** (upper 32 bits after a 32-bit write with
+   FR = 1; odd register with FR = 0 for D/L operands) are left as-is /
+   treated as the even register of the pair. Tests don't depend on them.
+5. **CFC1 / CTC1 for FCRs other than 0 and 31**: undefined; read as 0, write
+   ignored.
+6. **Tininess**: detected after rounding (result denormal, or zero produced
+   by an inexact operation). The manual doesn't say before/after rounding.
+7. **FCR0 Rev field**: not given; 0.
+8. **Overflow on CVT.S.D** follows Table 8-1 like arithmetic (O and I,
+   result by rounding mode). Underflow there follows the same E / flush rule.

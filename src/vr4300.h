@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 
-/* Cause.ExcCode values, Table 6-2 (p.172). FPE (15) comes with the FPU. */
+/* Cause.ExcCode values, Table 6-2 (p.172). */
 enum {
     VR4300_EXC_INT  = 0,  /* Interrupt */
     VR4300_EXC_MOD  = 1,  /* TLB Modification */
@@ -25,6 +25,7 @@ enum {
     VR4300_EXC_CPU  = 11, /* Coprocessor Unusable */
     VR4300_EXC_OV   = 12, /* Arithmetic (integer) Overflow */
     VR4300_EXC_TR   = 13, /* Trap */
+    VR4300_EXC_FPE  = 15, /* Floating-Point */
     VR4300_EXC_WATCH = 23 /* Watch */
 };
 
@@ -88,8 +89,10 @@ enum {
 #define VR4300_STATUS_TS        (1u << 21) /* read-only */
 #define VR4300_STATUS_BEV       (1u << 22)
 #define VR4300_STATUS_RE        (1u << 25)
+#define VR4300_STATUS_FR        (1u << 26) /* 32 x 64-bit FGRs when set (7.2.1) */
 #define VR4300_STATUS_RP        (1u << 27)
 #define VR4300_STATUS_CU0       (1u << 28)
+#define VR4300_STATUS_CU1       (1u << 29)
 #define VR4300_STATUS_RFU       ((1u << 23) | (1u << 19)) /* "must be written as zeroes" */
 
 typedef enum {
@@ -124,6 +127,19 @@ typedef struct {
 #define VR4300_CONFIG_FIXED    0x00066460u /* bits 23:16 = 00000110, 14:4 = 11001000110 */
 #define VR4300_CONFIG_WRITABLE 0x0F00800Fu /* EP 27:24, BE 15, CU 3, K0 2:0 */
 #define VR4300_CONFIG_BE       (1u << 15)
+
+/* FCR31 (Figure 7-2, 7-3). Cause 17:12, Enables 11:7, Flags 6:2; within
+   each field the bit order is (E) V Z O U I from high to low. */
+#define VR4300_FCR31_RM_MASK      3u
+#define VR4300_FCR31_FLAG_SHIFT   2
+#define VR4300_FCR31_ENABLE_SHIFT 7
+#define VR4300_FCR31_CAUSE_SHIFT  12
+#define VR4300_FCR31_C            (1u << 23)
+#define VR4300_FCR31_FS           (1u << 24)
+#define VR4300_FCR31_WRITABLE     0x0183FFFFu
+enum { VR4300_FPX_I = 1, VR4300_FPX_U = 2, VR4300_FPX_O = 4, VR4300_FPX_Z = 8,
+       VR4300_FPX_V = 16, VR4300_FPX_E = 32 };
+#define VR4300_FCR0 0x00000B00u /* Imp 0x0B (Figure 7-4); Rev not given, 0 */
 
 typedef struct {
     uint64_t gpr[32]; /* gpr[0] always reads as zero */
@@ -161,6 +177,11 @@ typedef struct {
      * 32-bit physical addresses. Set by vr4300_cold_reset().
      */
     int mmu;
+
+    /* FPU (CP1, Chapter 7). With FR = 0 the FGRs are 32 bits wide and use the
+       low half of each fgr[] entry. */
+    uint64_t fgr[32];
+    uint32_t fcr31; /* Control/Status (Figure 7-2) */
 
     /* Timer and interrupts (6.3.3, 6.3.4, Chapter 14). */
     uint32_t cp0_count, cp0_compare;

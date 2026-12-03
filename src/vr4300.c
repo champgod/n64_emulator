@@ -13,6 +13,10 @@
  */
 #include "vr4300.h"
 
+#include <fenv.h>
+#include <math.h>
+#include <string.h>
+
 #define SIGN64 0x8000000000000000ull
 
 /* ---- helpers ------------------------------------------------------------ */
@@ -982,6 +986,511 @@ static Vr4300Result exec_cop0(Vr4300 *cpu, uint32_t instr) {
     return raise(cpu, VR4300_EXC_RI); /* gamma: reserved rs codes */
 }
 
+/* ---- FPU: CP1 (Chapters 7, 8, 17) ----------------------------------------- */
+
+/*
+ * IEEE754 arithmetic itself (rounding of +, -, *, /, sqrt and conversions in
+ * the four rounding modes) is done by the host's IEEE754 hardware through
+ * <fenv.h>. Operands go through volatile objects so that the operation is
+ * performed after fesetround()/feclearexcept() and before fetestexcept().
+ * Everything VR4300-specific (unimplemented-operation cases, underflow
+ * handling, flush, Cause/Enable/Flag bookkeeping, NaN encoding) is done here.
+ */
+
+#define FX_I VR4300_FPX_I
+#define FX_U VR4300_FPX_U
+#define FX_O VR4300_FPX_O
+#define FX_Z VR4300_FPX_Z
+#define FX_V VR4300_FPX_V
+#define FX_E VR4300_FPX_E
+#define FCR31_CAUSE_MASK (0x3Fu << VR4300_FCR31_CAUSE_SHIFT)
+
+enum { FMT_S = 16, FMT_D = 17, FMT_W = 20, FMT_L = 21 };
+
+/*
+ * NOT FROM THE MANUAL: the bit pattern of the default Q-NaN. The manual says
+ * only "Supply a Quiet Not a Number" (Table 8-1) and that a NaN is quiet when
+ * the most-significant fraction bit is 0 (7.3). These are the patterns with
+ * that bit clear and every other fraction bit set.
+ */
+#define QNAN_S 0x7FBFFFFFull
+#define QNAN_D 0x7FF7FFFFFFFFFFFFull
+
+static int fp_fr(const Vr4300 *cpu) { return (cpu->cp0_status & VR4300_STATUS_FR) != 0; }
+static int fmt64(unsigned fmt) { return fmt == FMT_D || fmt == FMT_L; }
+
+/* ValueFPR / StoreFPR (p.557-558). With FR = 0 a 64-bit value uses the
+   even/odd FGR pair; odd register numbers are undefined there and are
+   treated as the even register of the pair. */
+static uint64_t fpr_read(const Vr4300 *cpu, unsigned r, unsigned fmt) {
+    if (!fmt64(fmt))
+        return (uint32_t)cpu->fgr[r];
+    if (fp_fr(cpu))
+        return cpu->fgr[r];
+    r &= ~1u;
+    return ((uint64_t)(uint32_t)cpu->fgr[r + 1] << 32) | (uint32_t)cpu->fgr[r];
+}
+
+static void fpr_write(Vr4300 *cpu, unsigned r, unsigned fmt, uint64_t v) {
+    if (!fmt64(fmt)) { /* upper 32 bits "undefined": left as they were */
+        cpu->fgr[r] = (cpu->fgr[r] & ~0xFFFFFFFFull) | (uint32_t)v;
+    } else if (fp_fr(cpu)) {
+        cpu->fgr[r] = v;
+    } else {
+        r &= ~1u;
+        cpu->fgr[r] = (cpu->fgr[r] & ~0xFFFFFFFFull) | (uint32_t)v;
+        cpu->fgr[r + 1] = (cpu->fgr[r + 1] & ~0xFFFFFFFFull) | (uint32_t)(v >> 32);
+    }
+}
+
+typedef struct {
+    int nan, snan, inf, zero, denorm, neg;
+} FpClass;
+
+/* Table 7-4; a NaN is signaling when the fraction MSB is set (7.3). */
+static FpClass fp_class(uint64_t b, int dbl) {
+    FpClass c;
+    uint64_t exp, frac, emax, qbit;
+    if (dbl) {
+        exp = (b >> 52) & 0x7FF; frac = b & 0xFFFFFFFFFFFFFull; emax = 0x7FF; qbit = 1ull << 51;
+        c.neg = (int)(b >> 63);
+    } else {
+        exp = (b >> 23) & 0xFF; frac = b & 0x7FFFFF; emax = 0xFF; qbit = 1ull << 22;
+        c.neg = (int)((b >> 31) & 1);
+    }
+    c.nan = exp == emax && frac != 0;
+    c.snan = c.nan && (frac & qbit) != 0;
+    c.inf = exp == emax && frac == 0;
+    c.zero = exp == 0 && frac == 0;
+    c.denorm = exp == 0 && frac != 0;
+    return c;
+}
+
+/* Source operand of an arithmetic operation (Table 8-2, 8.2.7): S-NaN -> V,
+   Q-NaN -> E, denormalized -> E. */
+static unsigned src_exc(uint64_t b, int dbl) {
+    FpClass c = fp_class(b, dbl);
+    if (c.nan)
+        return c.snan ? FX_V : FX_E;
+    return c.denorm ? FX_E : 0;
+}
+
+static int host_rounding(unsigned rm) {
+    switch (rm & 3u) {
+    case 0:  return FE_TONEAREST;  /* RN */
+    case 1:  return FE_TOWARDZERO; /* RZ */
+    case 2:  return FE_UPWARD;     /* RP */
+    default: return FE_DOWNWARD;   /* RM */
+    }
+}
+
+static unsigned host_exc(int fe) {
+    unsigned x = 0;
+    if (fe & FE_INEXACT)   x |= FX_I;
+    if (fe & FE_OVERFLOW)  x |= FX_O | FX_I; /* VR4300 sets O and I (Table 8-2 *1) */
+    if (fe & FE_DIVBYZERO) x |= FX_Z;
+    if (fe & FE_INVALID)   x |= FX_V;
+    return x; /* underflow is decided by fp_commit from the result */
+}
+
+enum { HOP_ADD, HOP_SUB, HOP_MUL, HOP_DIV, HOP_SQRT, HOP_TO_S, HOP_TO_D, HOP_RINT,
+       HOP_W_TO_S, HOP_L_TO_S, HOP_L_TO_D };
+
+/*
+ * Run one host IEEE operation in rounding mode rm. a/b are raw bit patterns
+ * of format dbl (for HOP_*_TO_* the source format is given by the op).
+ * Returns the raw result in the destination format.
+ */
+static uint64_t host_op(int op, uint64_t a, uint64_t b, int dbl, int rm, unsigned *exc) {
+    uint64_t out = 0;
+    int saved = fegetround();
+    feclearexcept(FE_ALL_EXCEPT);
+    fesetround(rm);
+    if (op == HOP_W_TO_S || op == HOP_L_TO_S) {
+        volatile int64_t vi = op == HOP_W_TO_S ? (int64_t)(int32_t)(uint32_t)a : (int64_t)a;
+        volatile float vr = (float)vi;
+        float r = vr;
+        uint32_t u;
+        memcpy(&u, &r, 4);
+        out = u;
+    } else if (op == HOP_L_TO_D) {
+        volatile int64_t vi = (int64_t)a;
+        volatile double vr = (double)vi;
+        double r = vr;
+        memcpy(&out, &r, 8);
+    } else if (dbl) {
+        double x, y;
+        memcpy(&x, &a, 8);
+        memcpy(&y, &b, 8);
+        volatile double vx = x, vy = y;
+        if (op == HOP_TO_S) {
+            volatile float vr = (float)vx;
+            float r = vr;
+            uint32_t u;
+            memcpy(&u, &r, 4);
+            out = u;
+        } else {
+            volatile double vr;
+            switch (op) {
+            case HOP_ADD:  vr = vx + vy; break;
+            case HOP_SUB:  vr = vx - vy; break;
+            case HOP_MUL:  vr = vx * vy; break;
+            case HOP_DIV:  vr = vx / vy; break;
+            case HOP_SQRT: vr = sqrt(vx); break;
+            default:       vr = rint(vx); break; /* HOP_RINT */
+            }
+            double r = vr;
+            memcpy(&out, &r, 8);
+        }
+    } else {
+        float x, y;
+        uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+        memcpy(&x, &ua, 4);
+        memcpy(&y, &ub, 4);
+        volatile float vx = x, vy = y;
+        if (op == HOP_TO_D) {
+            volatile double vr = (double)vx;
+            double r = vr;
+            memcpy(&out, &r, 8);
+        } else {
+            volatile float vr;
+            switch (op) {
+            case HOP_ADD:  vr = vx + vy; break;
+            case HOP_SUB:  vr = vx - vy; break;
+            case HOP_MUL:  vr = vx * vy; break;
+            case HOP_DIV:  vr = vx / vy; break;
+            case HOP_SQRT: vr = sqrtf(vx); break;
+            default:       vr = rintf(vx); break;
+            }
+            float r = vr;
+            uint32_t u;
+            memcpy(&u, &r, 4);
+            out = u;
+        }
+    }
+    *exc = host_exc(fetestexcept(FE_ALL_EXCEPT));
+    fesetround(saved);
+    return out;
+}
+
+/* Flushed value for a tiny result (Table 7-2). */
+static uint64_t flush_value(int neg, unsigned rm, int dbl) {
+    uint64_t sign = neg ? (dbl ? 1ull << 63 : 1ull << 31) : 0;
+    uint64_t min_normal = dbl ? 0x0010000000000000ull : 0x00800000ull; /* 2^Emin */
+    switch (rm & 3u) {
+    case 2:  return neg ? sign : min_normal;           /* RP: +2^Emin / -0 */
+    case 3:  return neg ? sign | min_normal : 0;       /* RM: +0 / -2^Emin */
+    default: return sign;                              /* RN, RZ: signed 0 */
+    }
+}
+
+static Vr4300Result fp_trap_cause(Vr4300 *cpu, unsigned cause) {
+    cpu->fcr31 = (cpu->fcr31 & ~FCR31_CAUSE_MASK) | (cause << VR4300_FCR31_CAUSE_SHIFT);
+    return raise(cpu, VR4300_EXC_FPE);
+}
+
+/*
+ * Finish an operation (8.2): tiny results become E unless FS = 1 and U, I are
+ * disabled, in which case they are flushed with U and I set; E alone is
+ * reported when it occurs (B.1.5); an enabled cause traps without changing
+ * fd or the Flags; otherwise fd is written and the Flags accumulate.
+ */
+static Vr4300Result fp_commit(Vr4300 *cpu, unsigned exc, int tiny, unsigned fd, unsigned fmt,
+                              uint64_t result) {
+    uint32_t f = cpu->fcr31;
+    unsigned enables = (f >> VR4300_FCR31_ENABLE_SHIFT) & 0x1Fu;
+    if (!(exc & FX_E) && tiny) {
+        if (!(f & VR4300_FCR31_FS) || (enables & (FX_U | FX_I))) {
+            exc = FX_E;
+        } else {
+            int dbl = fmt64(fmt);
+            result = flush_value(fp_class(result, dbl).neg, f & VR4300_FCR31_RM_MASK, dbl);
+            exc |= FX_U | FX_I;
+        }
+    }
+    if (exc & FX_E)
+        return fp_trap_cause(cpu, FX_E);
+    if (exc & enables)
+        return fp_trap_cause(cpu, exc);
+    cpu->fcr31 = (f & ~FCR31_CAUSE_MASK) | (exc << VR4300_FCR31_CAUSE_SHIFT) |
+                 ((exc & 0x1Fu) << VR4300_FCR31_FLAG_SHIFT);
+    fpr_write(cpu, fd, fmt, result);
+    return VR4300_OK;
+}
+
+/* A result is tiny when it is denormalized, or a zero produced by rounding a
+   nonzero value (inexact). */
+static int fp_tiny(uint64_t r, int dbl, unsigned exc) {
+    FpClass c = fp_class(r, dbl);
+    return c.denorm || (c.zero && (exc & FX_I));
+}
+
+static uint64_t qnan(int dbl) { return dbl ? QNAN_D : QNAN_S; }
+
+/* ADD, SUB, MUL, DIV, SQRT (pp.560, 581, 597, 605, 606). */
+static Vr4300Result fp_arith(Vr4300 *cpu, int op, unsigned fmt, unsigned fs, unsigned ft, unsigned fd) {
+    int dbl = fmt == FMT_D;
+    uint64_t a = fpr_read(cpu, fs, fmt), b = 0, r;
+    unsigned exc = src_exc(a, dbl);
+    if (op != HOP_SQRT) {
+        b = fpr_read(cpu, ft, fmt);
+        exc |= src_exc(b, dbl);
+    }
+    if (exc & FX_E)
+        return fp_commit(cpu, FX_E, 0, fd, fmt, 0);
+    if (exc & FX_V) /* S-NaN operand: Q-NaN result */
+        return fp_commit(cpu, FX_V, 0, fd, fmt, qnan(dbl));
+    r = host_op(op, a, b, dbl, host_rounding(cpu->fcr31), &exc);
+    if (exc & FX_V)
+        r = qnan(dbl);
+    return fp_commit(cpu, exc, !(exc & FX_V) && fp_tiny(r, dbl, exc), fd, fmt, r);
+}
+
+/* ABS, NEG (pp.559, 598): arithmetic, so NaN/denormal checks apply. */
+static Vr4300Result fp_sign_op(Vr4300 *cpu, int neg, unsigned fmt, unsigned fs, unsigned fd) {
+    int dbl = fmt == FMT_D;
+    uint64_t a = fpr_read(cpu, fs, fmt), sign = dbl ? 1ull << 63 : 1ull << 31;
+    unsigned exc = src_exc(a, dbl);
+    if (exc)
+        return fp_commit(cpu, exc, 0, fd, fmt, qnan(dbl));
+    return fp_commit(cpu, 0, 0, fd, fmt, neg ? a ^ sign : a & ~sign);
+}
+
+/* Float -> fixed (CVT.W/L, ROUND, TRUNC, CEIL, FLOOR): NaN, infinity or a
+   result out of range give E (8.2.7 Restrictions). For L the result must fit
+   in 53 bits plus sign ("bits 53 to 62"). */
+static Vr4300Result fp_to_fixed(Vr4300 *cpu, unsigned fmt, unsigned to, int rm, unsigned fs, unsigned fd) {
+    int dbl = fmt == FMT_D;
+    uint64_t a = fpr_read(cpu, fs, fmt);
+    FpClass c = fp_class(a, dbl);
+    unsigned exc;
+    if (c.nan || c.inf || c.denorm)
+        return fp_commit(cpu, FX_E, 0, fd, to, 0);
+    uint64_t rb = host_op(HOP_RINT, a, 0, dbl, rm, &exc);
+    double r;
+    if (dbl) {
+        memcpy(&r, &rb, 8);
+    } else {
+        float rf;
+        uint32_t u = (uint32_t)rb;
+        memcpy(&rf, &u, 4);
+        r = rf;
+    }
+    exc &= FX_I;
+    if (to == FMT_W) {
+        if (r < -2147483648.0 || r > 2147483647.0)
+            return fp_commit(cpu, FX_E, 0, fd, to, 0);
+        return fp_commit(cpu, exc, 0, fd, to, (uint32_t)(int32_t)r);
+    }
+    if (r <= -9007199254740992.0 || r >= 9007199254740992.0) /* |r| >= 2^53 */
+        return fp_commit(cpu, FX_E, 0, fd, to, 0);
+    return fp_commit(cpu, exc, 0, fd, to, (uint64_t)(int64_t)r);
+}
+
+/* CVT.S / CVT.D (pp.573-578). */
+static Vr4300Result fp_cvt_float(Vr4300 *cpu, unsigned fmt, unsigned to, unsigned fs, unsigned fd) {
+    uint64_t a = fpr_read(cpu, fs, fmt), r;
+    unsigned exc = 0;
+    int rm = host_rounding(cpu->fcr31);
+    if (fmt == FMT_S || fmt == FMT_D) {
+        FpClass c = fp_class(a, fmt == FMT_D);
+        if (c.nan || c.inf || c.denorm) /* 8.2.7 Restrictions */
+            return fp_commit(cpu, FX_E, 0, fd, to, 0);
+        r = host_op(to == FMT_S ? HOP_TO_S : HOP_TO_D, a, 0, fmt == FMT_D, rm, &exc);
+    } else if (fmt == FMT_W) {
+        if (to == FMT_S) {
+            r = host_op(HOP_W_TO_S, a, 0, 0, rm, &exc);
+        } else {
+            double d = (double)(int32_t)(uint32_t)a; /* exact */
+            memcpy(&r, &d, 8);
+        }
+    } else { /* FMT_L: bits 63:55 must be all zeroes or all ones (7.5.2) */
+        uint64_t top = a >> 55;
+        if (top != 0 && top != 0x1FF)
+            return fp_commit(cpu, FX_E, 0, fd, to, 0);
+        r = host_op(to == FMT_S ? HOP_L_TO_S : HOP_L_TO_D, a, 0, 0, rm, &exc);
+    }
+    return fp_commit(cpu, exc, fp_tiny(r, to == FMT_D, exc), fd, to, r);
+}
+
+/* C.cond.fmt (pp.565-566, Table 17-2). Q-NaN and denormalized operands are
+   compared normally; any NaN with cond3 set, or an S-NaN, signals V. */
+static Vr4300Result fp_compare(Vr4300 *cpu, unsigned cond, unsigned fmt, unsigned fs, unsigned ft) {
+    int dbl = fmt == FMT_D;
+    uint64_t a = fpr_read(cpu, fs, fmt), b = fpr_read(cpu, ft, fmt);
+    FpClass ca = fp_class(a, dbl), cb = fp_class(b, dbl);
+    int less = 0, equal = 0, unordered = 0;
+    unsigned exc = 0;
+    if (ca.nan || cb.nan) {
+        unordered = 1;
+        if ((cond & 8u) || ca.snan || cb.snan)
+            exc = FX_V;
+    } else {
+        double x, y;
+        if (dbl) {
+            memcpy(&x, &a, 8);
+            memcpy(&y, &b, 8);
+        } else {
+            float fx, fy;
+            uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+            memcpy(&fx, &ua, 4);
+            memcpy(&fy, &ub, 4);
+            x = fx;
+            y = fy;
+        }
+        less = x < y;
+        equal = x == y; /* +0 = -0 */
+    }
+    unsigned enables = (cpu->fcr31 >> VR4300_FCR31_ENABLE_SHIFT) & 0x1Fu;
+    if (exc & enables)
+        return fp_trap_cause(cpu, exc);
+    int condition = ((cond & 4u) && less) || ((cond & 2u) && equal) || ((cond & 1u) && unordered);
+    uint32_t f = (cpu->fcr31 & ~(FCR31_CAUSE_MASK | VR4300_FCR31_C)) |
+                 (exc << VR4300_FCR31_CAUSE_SHIFT) | (exc << VR4300_FCR31_FLAG_SHIFT);
+    cpu->fcr31 = condition ? f | VR4300_FCR31_C : f;
+    return VR4300_OK;
+}
+
+/* Instructions of the fmt sub-opcodes S, D, W, L (Figure 17-3, Table 17-1).
+   Combinations not marked valid, and gamma codes, are unimplemented (E). */
+static Vr4300Result exec_fp_op(Vr4300 *cpu, uint32_t instr) {
+    unsigned fmt = RS(instr), ft = RT(instr), fs = RD(instr), fd = SA(instr), funct = FUNCT(instr);
+    int is_float = fmt == FMT_S || fmt == FMT_D;
+    static const int to_fixed_rm[4] = { FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD };
+
+    if (funct >= 0x30) {
+        if (!is_float)
+            return fp_commit(cpu, FX_E, 0, 0, FMT_S, 0);
+        return fp_compare(cpu, funct & 15u, fmt, fs, ft);
+    }
+    switch (funct) {
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04:
+        if (!is_float)
+            break;
+        return fp_arith(cpu, (int)funct, fmt, fs, ft, fd); /* HOP_ADD..HOP_SQRT match funct */
+    case 0x05: /* ABS */
+    case 0x07: /* NEG */
+        if (!is_float)
+            break;
+        return fp_sign_op(cpu, funct == 0x07, fmt, fs, fd);
+    case 0x06: /* MOV: a transfer; no exceptions, FCR31 unchanged */
+        if (!is_float)
+            break;
+        fpr_write(cpu, fd, fmt, fpr_read(cpu, fs, fmt));
+        return VR4300_OK;
+    case 0x08: case 0x09: case 0x0A: case 0x0B: /* ROUND/TRUNC/CEIL/FLOOR.L (eta) */
+        REQUIRE_64BIT();
+        if (!is_float)
+            break;
+        return fp_to_fixed(cpu, fmt, FMT_L, to_fixed_rm[funct & 3u], fs, fd);
+    case 0x0C: case 0x0D: case 0x0E: case 0x0F: /* ROUND/TRUNC/CEIL/FLOOR.W */
+        if (!is_float)
+            break;
+        return fp_to_fixed(cpu, fmt, FMT_W, to_fixed_rm[funct & 3u], fs, fd);
+    case 0x20: /* CVT.S from D, W, L */
+        if (fmt == FMT_S)
+            break;
+        return fp_cvt_float(cpu, fmt, FMT_S, fs, fd);
+    case 0x21: /* CVT.D from S, W, L */
+        if (fmt == FMT_D)
+            break;
+        return fp_cvt_float(cpu, fmt, FMT_D, fs, fd);
+    case 0x24: /* CVT.W from S, D */
+        if (!is_float)
+            break;
+        return fp_to_fixed(cpu, fmt, FMT_W, host_rounding(cpu->fcr31), fs, fd);
+    case 0x25: /* CVT.L from S, D (eta) */
+        REQUIRE_64BIT();
+        if (!is_float)
+            break;
+        return fp_to_fixed(cpu, fmt, FMT_L, host_rounding(cpu->fcr31), fs, fd);
+    default:
+        break;
+    }
+    return fp_commit(cpu, FX_E, 0, 0, FMT_S, 0); /* unimplemented operation */
+}
+
+static int cp1_usable(Vr4300 *cpu) {
+    if (cpu->cp0_status & VR4300_STATUS_CU1)
+        return 1;
+    cpu->exc_ce = 1;
+    return 0;
+}
+
+static Vr4300Result exec_cop1(Vr4300 *cpu, uint32_t instr) {
+    unsigned rt = RT(instr), fs = RD(instr);
+    if (!cp1_usable(cpu))
+        return raise(cpu, VR4300_EXC_CPU);
+    switch (RS(instr)) {
+    case 0x00: /* MFC1: (data31)^32 || FGR[fs]31...0 */
+        set_gpr(cpu, rt, sext32((uint32_t)cpu->fgr[fs]));
+        return VR4300_OK;
+    case 0x01: /* DMFC1 */
+        REQUIRE_64BIT();
+        set_gpr(cpu, rt, fpr_read(cpu, fs, FMT_D));
+        return VR4300_OK;
+    case 0x02: /* CFC1: defined for fs = 0, 31 */
+        set_gpr(cpu, rt, sext32(fs == 31 ? cpu->fcr31 : fs == 0 ? VR4300_FCR0 : 0));
+        return VR4300_OK;
+    case 0x04: /* MTC1 */
+        fpr_write(cpu, fs, FMT_S, cpu->gpr[rt]);
+        return VR4300_OK;
+    case 0x05: /* DMTC1 */
+        REQUIRE_64BIT();
+        fpr_write(cpu, fs, FMT_D, cpu->gpr[rt]);
+        return VR4300_OK;
+    case 0x06: /* CTC1: FCR31 written, then FPE if a Cause bit is enabled (or E) */
+        if (fs == 31) {
+            cpu->fcr31 = (uint32_t)cpu->gpr[rt] & VR4300_FCR31_WRITABLE;
+            unsigned cause = (cpu->fcr31 >> VR4300_FCR31_CAUSE_SHIFT) & 0x3Fu;
+            unsigned enables = (cpu->fcr31 >> VR4300_FCR31_ENABLE_SHIFT) & 0x1Fu;
+            if ((cause & FX_E) || (cause & enables))
+                return raise(cpu, VR4300_EXC_FPE);
+        }
+        return VR4300_OK; /* FCR0 is read-only; other FCRs undefined */
+    case 0x08: { /* BC1F, BC1T, BC1FL, BC1TL (pp.561-564) */
+        if (rt > 3)
+            return raise(cpu, VR4300_EXC_RI); /* "*" in Figure 17-3 */
+        int c = (cpu->fcr31 & VR4300_FCR31_C) != 0;
+        branch(cpu, (rt & 1u) ? c : !c, IMM(instr), (rt & 2u) != 0);
+        return VR4300_OK;
+    }
+    case FMT_L:
+        REQUIRE_64BIT(); /* eta */
+        return exec_fp_op(cpu, instr);
+    case FMT_S: case FMT_D: case FMT_W:
+        return exec_fp_op(cpu, instr);
+    default: /* gamma: unimplemented operation */
+        return fp_commit(cpu, FX_E, 0, 0, FMT_S, 0);
+    }
+}
+
+/* LWC1, LDC1, SWC1, SDC1 (pp.590-592, 603, 607). */
+static Vr4300Result exec_cop1_mem(Vr4300 *cpu, uint32_t instr) {
+    unsigned op = OP(instr), ft = RT(instr);
+    if (!cp1_usable(cpu))
+        return raise(cpu, VR4300_EXC_CPU);
+    uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr))), m;
+    switch (op) {
+    case 0x31: /* LWC1 */
+        if (vaddr & 3) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, vaddr, 4, &m));
+        fpr_write(cpu, ft, FMT_S, m);
+        return VR4300_OK;
+    case 0x35: /* LDC1 */
+        if (vaddr & 7) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, vaddr, 8, &m));
+        fpr_write(cpu, ft, FMT_D, m);
+        return VR4300_OK;
+    case 0x39: /* SWC1 */
+        if (vaddr & 3) return addr_error(cpu, vaddr, 1);
+        return mem_write(cpu, vaddr, vaddr, 4, (uint32_t)cpu->fgr[ft]);
+    default: /* 0x3D SDC1 */
+        if (vaddr & 7) return addr_error(cpu, vaddr, 1);
+        return mem_write(cpu, vaddr, vaddr, 8, fpr_read(cpu, ft, FMT_D));
+    }
+}
+
 Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
     unsigned rs = RS(instr), rt = RT(instr);
     uint64_t a = cpu->gpr[rs];
@@ -1089,8 +1598,14 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
     case 0x13: case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x33: case 0x3B:
         res = raise(cpu, VR4300_EXC_RI);
         break;
+    case 0x11: /* COP1 */
+        res = exec_cop1(cpu, instr);
+        break;
+    case 0x31: case 0x35: case 0x39: case 0x3D: /* LWC1, LDC1, SWC1, SDC1 */
+        res = exec_cop1_mem(cpu, instr);
+        break;
     default:
-        /* COP1/COP2 and LWCz/SWCz/LDCz/SDCz: coprocessor (FPU) work, not integer. */
+        /* COP2 and LWC2/SWC2/LDC2/SDC2: the VR4300 has no CP2; not modelled. */
         res = VR4300_UNIMPLEMENTED;
         break;
     }
