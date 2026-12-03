@@ -457,3 +457,36 @@ CPU changes needed to get through the suite:
 
 First complete run: "Base: Failed 592 of 4637 tests (87% success rate)".
 Triage in the next section.
+
+## nemu64-test triage (2026-12-03)
+
+Run: `make systemtest ROM=...`, 200M instructions, 15 s.
+Result: "Base: Failed 592 of 4637 tests (87% success rate)". 576 failures
+parse as "Test '...' failed" lines; 16 are in other formats (not yet
+classified).
+
+A. Not modelled, expected (352): RSP 297, RDP 7, CPU caches 48 (cache
+   module 37, cache-related COP0 tests 9, unaligned CACHE 2).
+B. System layer, mine to fix, no manual involved (108): cart writes/PI
+   latch and PI DMA edge cases 91, PIF RAM sub-word writes 6, SP memory
+   sub-word writes 3, MI repeat mode 5, RDRAM registers 3.
+C. CPU, manual directly contradicted by hardware (57), need a decision:
+   - DIV by zero: hardware quotient -1 (dividend >= 0) / 1 (< 0);
+     Appendix B.1.6 (used since 12ce225) says 0x7FFFFFFF / 0x80000001. (3)
+   - MULT with operands that are not sign-extended 32-bit values: hardware
+     uses more than bits 31..0 (Operation uses GPR[rs]31..0). (18)
+   - LWL/LWR in 64-bit mode: hardware leaves the upper 32 bits alone for
+     partial loads (matches the Description); Operation sign-extends. (6)
+   - FCR0 Imp: hardware 0x0A, manual 0x0B (p.7697 of the text copy). (1)
+   - Reserved COP1 encodings ("*" in Figure 17-3, e.g. BC with rt > 3):
+     hardware raises FPE/unimplemented, manual key says RI. (28)
+   - TLBP: hardware compares the R bits; Operation compares VPN2 only. (1)
+D. CPU, manual silent or "undefined", hardware defined (48): Context and
+   EntryHi on address errors (manual: "undefined") 21; FR = 0 odd-register
+   and upper-half behaviour 11; tininess detected before rounding (DIV.S)
+   2; jumps in delay slots 4; Wired > 31 / invalid PageMask / EntryLo
+   readback 3; unused COP0 register latch 1; PRId Rev 1; CFC0/CTC0/BC0 3;
+   32-bit-mode address not sign-extended 2 (EntryLo and the last item to
+   be re-checked against the manual).
+E. CPU gaps against the manual, mine to fix (11): reverse-endian (RE) user
+   mode not implemented 7; TagLo/TagHi/PErr/CacheErr registers 4.
