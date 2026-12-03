@@ -39,7 +39,10 @@ static void test_memory_map(void) {
     /* Beyond 8 MiB: reads 0, writes ignored */
     wr(0x00800000, 4, 0xFFFFFFFF);
     CHECK_EQ(rd(0x00800000, 4), 0);
-    CHECK_EQ(rd(0x03F00000, 4), 0); /* RDRAM registers: not modelled */
+    /* RDRAM registers. Was CHECK_EQ(rd(0x03F00000, 4), 0) ("not modelled");
+       changed after nemu64-test rdram_regs.rs showed hardware returns fixed
+       values, see test_rdram_regs. */
+    CHECK_EQ(rd(0x03F00000, 4), 0xB4190010u);
     /* SP memory: DMEM, IMEM, mirrored every 8 KiB up to 0x0403FFFF */
     wr(0x04000010, 4, 0xCAFEBABE);
     wr(0x04001010, 4, 0x0BADF00D);
@@ -49,8 +52,13 @@ static void test_memory_map(void) {
     CHECK_EQ(rd(0x10000000, 1), rom[0]);
     CHECK_EQ(rd(0x10000004, 4), ((uint64_t)rom[4] << 24) | ((uint64_t)rom[5] << 16) |
                                     ((uint64_t)rom[6] << 8) | rom[7]);
-    wr(0x10000004, 4, 0); /* ROM is read-only */
-    CHECK_EQ(rd(0x10000004, 1), rom[4]);
+    /* ROM is read-only. History: the next read was expected to return
+       rom[4]; nemu64-test cart_memory/write.rs shows the first read after a
+       cart write returns the written value (latch, see test_cart_latch), and
+       only later reads see the unchanged ROM. */
+    wr(0x10000004, 4, 0);
+    CHECK_EQ(rd(0x10000004, 1), 0);      /* latched write, upper byte */
+    CHECK_EQ(rd(0x10000004, 1), rom[4]); /* ROM unchanged */
     /* Past the end of the ROM: open bus, low 16 bits of each halfword address */
     CHECK_EQ(rd(0x10002000, 4), 0x20002002u);
     CHECK_EQ(rd(0x1000ABCC, 2), 0xABCC);
@@ -191,11 +199,17 @@ static void test_pi_dma(void) {
     wr(0x04600000, 4, 0x00000401);  /* DRAM address: bit 0 dropped */
     CHECK_EQ(rd(0x04600000, 4), 0x400);
     wr(0x04600004, 4, 0x10000010);
-    wr(0x0460000C, 4, 4); /* 5 bytes -> rounded up to 6 */
-    for (unsigned i = 0; i < 6; i++)
+    /* 5 bytes. History: expected "rounded up to 6" bytes written and DRAM
+       address 0x406 (n64brew simplification). nemu64-test cart_memory/dma.rs
+       (small sizes) shows a request below 126 bytes writes exactly that many
+       bytes, the cart address advances by the size rounded up to 2 and the
+       DRAM address by the size rounded up to 8. */
+    wr(0x0460000C, 4, 4);
+    for (unsigned i = 0; i < 5; i++)
         CHECK_EQ(rd(0x400 + i, 1), rom[0x10 + i]);
+    CHECK_EQ(rd(0x405, 1), 0);
     CHECK_EQ(rd(0x406, 1), 0);
-    CHECK_EQ(rd(0x04600000, 4), 0x406);
+    CHECK_EQ(rd(0x04600000, 4), 0x408);
     CHECK_EQ(rd(0x04600004, 4), 0x10000016);
     CHECK_EQ(rd(0x04600010, 4), 8u); /* interrupt pending, not busy */
     wr(0x04600010, 4, 2);
@@ -205,6 +219,319 @@ static void test_pi_dma(void) {
     wr(0x04600004, 4, 0x10002000);
     wr(0x0460000C, 4, 3);
     CHECK_EQ(rd(0x500, 4), 0x20002002u);
+}
+
+
+/* ---- nemu64-test cart_memory/write.rs: the PI bus write latch ---------- */
+static uint32_t rom32(uint32_t off) {
+    return ((uint32_t)rom[off] << 24) | ((uint32_t)rom[off + 1] << 16) |
+           ((uint32_t)rom[off + 2] << 8) | rom[off + 3];
+}
+
+static void test_cart_latch(void) {
+    boot_sys();
+    /* First write is latched, the second ignored; one read returns it. */
+    wr(0x10000100, 4, 0xBADC0FFE);
+    CHECK_EQ(rd(0x04600010, 4) & 2u, 2u); /* PI_STATUS IO busy */
+    wr(0x10000000, 4, 0xDECAF);
+    CHECK_EQ(rd(0x10000000, 4), 0xBADC0FFE);
+    CHECK_EQ(rd(0x04600010, 4) & 2u, 0);
+    CHECK_EQ(rd(0x10000000, 4), rom32(0));
+    /* Narrow reads return the upper bits of the latch */
+    wr(0x10000000, 4, 0xBADC0FFE);
+    CHECK_EQ(rd(0x10000000, 1), 0xBA);
+    CHECK_EQ(rd(0x10000000, 1), rom[0]);
+    wr(0x10000000, 4, 0xBADC0FFE);
+    CHECK_EQ(rd(0x10000000, 2), 0xBADC);
+    CHECK_EQ(rd(0x10000000, 2), ((uint32_t)rom[0] << 8) | rom[1]);
+    /* Narrow writes: the register in its byte lane of a 32-bit word
+       (the bus gets the whole source register, see Vr4300Bus). */
+    wr(0x10000000, 1, 0x123456BA); /* SB at offset 0 */
+    CHECK_EQ(rd(0x10000000, 4), 0xBA000000u);
+    wr(0x10000001, 1, 0x123456BA); /* SB at offset 1 */
+    CHECK_EQ(rd(0x10000000, 4), 0x56BA0000u);
+    wr(0x10000000, 2, 0xBADC);
+    CHECK_EQ(rd(0x10000000, 4), 0xBADC0000u);
+    wr(0x10000000, 8, 0x987654321AF1231Aull); /* SD: upper word */
+    CHECK_EQ(rd(0x10000000, 4), 0x98765432u);
+    /* The ISViewer buffer is real memory: no latch */
+    wr(0x13FF0020, 4, 0x11223344);
+    CHECK_EQ(rd(0x10000000, 4), rom32(0));
+    /* Decay: still there one PClock before N64_CART_LATCH_PCLOCKS, gone at it */
+    wr(0x10000000, 4, 0xBADC0FFE);
+    n64sys_tick(&sys, N64_CART_LATCH_PCLOCKS - 1);
+    CHECK_EQ(rd(0x04600010, 4) & 2u, 2u);
+    CHECK_EQ(rd(0x10000000, 4), 0xBADC0FFE);
+    wr(0x10000000, 4, 0xBADC0FFE);
+    n64sys_tick(&sys, N64_CART_LATCH_PCLOCKS - 1);
+    n64sys_tick(&sys, 1);
+    CHECK_EQ(rd(0x04600010, 4) & 2u, 0);
+    CHECK_EQ(rd(0x10000000, 4), rom32(0));
+}
+
+/* nemu64-test cart_memory/mod.rs: 8/16-bit cart reads see the halfword at
+   ((a & ~1) + 2) & ~3, so every other word cannot be reached. */
+static void test_cart_narrow_reads(void) {
+    static const uint32_t h16[8] = { 0, 4, 4, 8, 8, 12, 12, 16 };
+    static const uint32_t b8[16] = { 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13, 16, 17 };
+    boot_sys();
+    for (uint32_t i = 0; i < 8; i++)
+        CHECK_EQ(rd(0x10000200 + 2 * i, 2),
+                 ((uint32_t)rom[0x200 + h16[i]] << 8) | rom[0x200 + h16[i] + 1]);
+    for (uint32_t i = 0; i < 16; i++)
+        CHECK_EQ(rd(0x10000200 + i, 1), rom[0x200 + b8[i]]);
+}
+
+/* nemu64-test sp_memory/mod.rs, pif_memory/mod.rs: sub-word writes to RCP
+   memories write the whole 32-bit word (register in its byte lane). */
+static void test_rcp_subword_writes(void) {
+    boot_sys();
+    const uint32_t bases[2] = { 0x04000000, 0x1FC007C0 };
+    for (unsigned b = 0; b < 2; b++) {
+        uint32_t m = bases[b];
+        for (unsigned i = 0; i < 6; i++)
+            wr(m + 4 * i, 4, 0xDEADBEEFu);
+        wr(m + 0, 1, 0x12345678);
+        wr(m + 5, 1, 0x12345678);
+        wr(m + 10, 1, 0x12345678);
+        wr(m + 15, 1, 0x12345678);
+        CHECK_EQ(rd(m + 0, 4), 0x78000000u);
+        CHECK_EQ(rd(m + 4, 4), 0x56780000u);
+        CHECK_EQ(rd(m + 8, 4), 0x34567800u);
+        CHECK_EQ(rd(m + 12, 4), 0x12345678u);
+        wr(m + 0, 2, 0x12345678);
+        wr(m + 6, 2, 0x12345678);
+        CHECK_EQ(rd(m + 0, 4), 0x56780000u);
+        CHECK_EQ(rd(m + 4, 4), 0x12345678u);
+        wr(m + 16, 4, 0xDEDEDEDEu);
+        wr(m + 20, 4, 0xEFEFEFEFu);
+        wr(m + 16, 8, 0xABCDEF9876543210ull); /* SD: upper word only */
+        CHECK_EQ(rd(m + 16, 4), 0xABCDEF98u);
+        CHECK_EQ(rd(m + 20, 4), 0xEFEFEFEFu);
+    }
+}
+
+/* nemu64-test rdram/rdram_regs.rs */
+static void test_rdram_regs(void) {
+    static const uint32_t exp[16] = { 0xb4190010, 0, 0x2b3b1a0b, 0, 0, 0, 0x101c0a04, 0,
+                                      0, 0, 0, 0, 0, 0, 0, 0 };
+    boot_sys();
+    CHECK_EQ(rd(0x03F00000, 8), 0xB419001000000000ull);
+    CHECK_EQ(rd(0x03F00000, 4), 0xB4190010u);
+    CHECK_EQ(rd(0x03F00000, 2), 0xB419u);
+    CHECK_EQ(rd(0x03F00000, 1), 0xB4u);
+    CHECK_EQ(rd(0x03F00001, 1), 0x19u);
+    for (uint32_t i = 0; i < 8 * 16; i++)
+        CHECK_EQ(rd(0x03F00000 + 4 * i, 4), exp[i % 16]);
+    wr(0x03F00000, 4, 0); /* writes have no effect here */
+    CHECK_EQ(rd(0x03F00000, 4), 0xB4190010u);
+    CHECK_EQ(rd(0x03EFFFFC, 4), 0); /* below: unmapped RDRAM space */
+}
+
+/* ---- nemu64-test mi/repeat.rs ----------------------------------------- */
+/* Expected word i of the buffer after an SB/SH/SW of 0x9ABCDEF1 at byte
+   `start` with repeat length `len` (the test's own formula, for SB/SH/SW). */
+static uint32_t repeat_expect(unsigned size, uint32_t start, uint32_t len, uint32_t i) {
+    uint32_t value = 0x9ABCDEF1u;
+    uint32_t ua = start & 3u;
+    if (size == 1)
+        value = value << (24u - ua * 8u);
+    else if (size == 2)
+        value = value << (16u - ua * 8u);
+    uint32_t sub = start & 7u;
+    uint32_t end = start + (len > sub ? len - sub : 0);
+    uint32_t unalignend = len & 3u;
+    if (start == end || i < start / 4 || i >= (end + 3) / 4)
+        return 0xFFFFFFFFu;
+    uint32_t check = value;
+    if (size != 4 && ua != 0 && i == start / 4) {
+        uint32_t sh = ua * 8u;
+        check = (check & (0xFFFFFFFFu >> sh)) | (0xFFFFFFFFu << (32u - sh));
+    }
+    if (unalignend != 0 && i == end / 4) {
+        uint32_t sh = unalignend * 8u;
+        check = (check & (0xFFFFFFFFu << (32u - sh))) | (0xFFFFFFFFu >> sh);
+    }
+    return check;
+}
+
+static void test_mi_repeat(void) {
+    static const unsigned sizes[3] = { 1, 2, 4 };
+    boot_sys();
+    unsigned bad = 0, runs = 0;
+    for (unsigned z = 0; z < 3; z++) {
+        unsigned size = sizes[z];
+        for (uint32_t len = 1; len <= 0x80; len++) {
+            for (uint32_t start = 0; start <= 16; start += size) {
+                for (uint32_t i = 0; i < 260; i++)
+                    sys.rdram[0x2000 + i] = 0xFF;
+                wr(0x04300000, 4, 0x100u | (len - 1u));
+                wr(0x2000 + start, size, 0x123456789ABCDEF1ull);
+                runs++;
+                for (uint32_t i = 0; i < 65; i++)
+                    if (rd(0x2000 + 4 * i, 4) != repeat_expect(size, start, len, i)) {
+                        if (bad++ < 4)
+                            printf("    repeat size %u start %u len %u word %u: %08llx want %08x\n",
+                                   size, start, len, i, (unsigned long long)rd(0x2000 + 4 * i, 4),
+                                   repeat_expect(size, start, len, i));
+                    }
+                CHECK_EQ(rd(0x04300000, 4) & 0x80u, 0); /* one write only */
+            }
+        }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(runs, 128u * (17u + 9u + 5u)); /* starts 0..16 step 1, 2, 4 */
+    /* SD (test's own formula: whole doublewords, the last one partial) */
+    for (uint32_t len = 1; len <= 0x80; len++)
+        for (uint32_t start = 0; start <= 16; start += 8) {
+            for (uint32_t i = 0; i < 1040; i++)
+                sys.rdram[0x2000 + i] = 0xFF;
+            wr(0x04300000, 4, 0x100u | (len - 1u));
+            wr(0x2000 + start, 8, 0x123456789ABCDEF1ull);
+            uint32_t end = start + len, un = len & 7u;
+            for (uint32_t i = 0; i < 130; i++) {
+                uint64_t want = ~0ull;
+                if (i >= start / 8 && i < (end + 7) / 8) {
+                    want = 0x123456789ABCDEF1ull;
+                    if (un != 0 && i == end / 8)
+                        want = (want & (~0ull << (64 - un * 8))) | (~0ull >> (un * 8));
+                }
+                if (rd(0x2000 + 8 * i, 8) != want)
+                    bad++;
+            }
+        }
+    CHECK_EQ(bad, 0);
+    /* Wrap2KiB: a repeat starting 8 bytes before the end of a 2 KiB page
+       wraps to the start of the same page */
+    for (uint32_t i = 0; i < 4096; i++)
+        sys.rdram[0x4000 + i] = 0xFF;
+    wr(0x04300000, 4, 0x100u | 127u);
+    wr(0x4000 + 255 * 8, 8, 0);
+    for (uint32_t i = 0; i < 512; i++)
+        CHECK_EQ(rd(0x4000 + 8 * i, 8), ((i >= 255 && i < 256) || i < 15) ? 0 : ~0ull);
+    /* The write after the repeated one is a plain write */
+    wr(0x04300000, 4, 0x100u | 15u);
+    wr(0x3000, 4, 0x11111111);
+    wr(0x3010, 4, 0x22222222);
+    CHECK_EQ(rd(0x3014, 4), 0);
+    CHECK_EQ(rd(0x300C, 4), 0x11111111u);
+    /* MI_MODE "clear repeat" (bit 7) cancels it */
+    wr(0x04300000, 4, 0x100u | 15u);
+    wr(0x04300000, 4, 0x080u | 15u);
+    wr(0x3100, 4, 0x33333333);
+    CHECK_EQ(rd(0x3104, 4), 0);
+}
+
+/* ---- nemu64-test cart_memory/dma.rs ------------------------------------ */
+/* Run one PI DMA of `req` bytes from cart offset 0x100 to dram_page_base +
+   page_off + misalign and check it with the test's own expected-value
+   formulas (hole and size rules), given as expected[]/n. */
+static void pi_dma_check(uint32_t dram, uint32_t req, const int *expect, int n, uint32_t cart_inc,
+                         uint32_t dram_inc) {
+    for (uint32_t i = 0; i < 4096; i++)
+        sys.rdram[dram - 0x400u + i] = 0xAA; /* around the destination */
+    wr(0x04600010, 4, 3);
+    wr(0x04600004, 4, 0x10000100);
+    wr(0x04600000, 4, dram);
+    wr(0x0460000C, 4, req - 1);
+    int bad = 0;
+    for (int i = -16; i < n + 16; i++) {
+        int want = (i < 0 || i >= n) ? 0xAA : expect[i];
+        if ((int)sys.rdram[(uint32_t)((int)dram + i)] != want && bad++ < 3)
+            printf("    pi dma dram %06x req %u byte %d: %02x want %02x\n", dram, req, i,
+                   sys.rdram[(uint32_t)((int)dram + i)], want);
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(rd(0x04600004, 4) - 0x10000100u, cart_inc);
+    CHECK_EQ(rd(0x04600000, 4) - dram, dram_inc);
+    CHECK_EQ(rd(0x04600010, 4), 8u);
+}
+
+static int imax(int a, int b) { return a > b ? a : b; }
+
+static void test_pi_dma_edges(void) {
+    static int expect[512];
+    boot_sys();
+    const uint32_t page = 0x10000; /* a 2 KiB-aligned RDRAM page */
+    /* small sizes, aligned, offset 16 into the page */
+    static const int small[] = { 1, 2, 3, 4, 5, 7, 124, 125, 126, 127, 128, 129, 131, 133 };
+    for (unsigned k = 0; k < sizeof small / sizeof small[0]; k++) {
+        int req = small[k], act = req >= 126 ? (req + 1) & ~1 : req;
+        for (int x = 0; x < act; x++)
+            expect[x] = rom[0x100 + x];
+        pi_dma_check(page + 16, (uint32_t)req, expect, act, (uint32_t)((act + 1) & ~1),
+                     (uint32_t)((act + 7) & ~7));
+    }
+    /* misaligned by 6, within the page (offset 16) and crossing it (2048 - 64) */
+    static const int mis[] = { 1, 2, 6, 7, 8, 16, 119, 120, 121, 122, 128, 284 };
+    static const int cross[] = { 1, 2, 6, 7, 8, 16, 50, 51, 52, 53, 66, 284 };
+    for (unsigned pass = 0; pass < 2; pass++) {
+        int lim = pass == 0 ? 128 : 64, m = 6;
+        uint32_t off = pass == 0 ? 16u : 2048u - 64u;
+        const int *list = pass == 0 ? mis : cross;
+        for (unsigned k = 0; k < 12; k++) {
+            int req = list[k];
+            /* sizes from lim - 2 - m up are rounded up to even */
+            int rom_sz = req >= lim - 2 - m ? (req + 1) & ~1 : req;
+            int act = imax(0, rom_sz < lim - m ? rom_sz - m : rom_sz);
+            for (int x = 0; x < act; x++)
+                expect[x] = (x >= lim - 2 * m && x < lim - m) ? 0xAA : rom[0x100 + x];
+            pi_dma_check(page + off + (uint32_t)m, (uint32_t)req, expect, act,
+                         (uint32_t)((rom_sz + 1) & ~1), (uint32_t)(((act + m + 7) & ~7) - m));
+        }
+    }
+    /* misaligned, end of page (page distance 8 - m) */
+    static const int eop[3][11] = { { 1, 2, 4, 6, 7, 8, 16, 131, 132, 133, 224 },
+                                    { 1, 2, 3, 4, 6, 7, 8, 16, 127, 128, 129 },
+                                    { 1, 2, 4, 6, 7, 8, 16, 123, 124, 125, 126 } };
+    for (int mi = 0; mi < 3; mi++) {
+        int m = 2 + 2 * mi, dist = 8 - m;
+        for (unsigned k = 0; k < 11; k++) {
+            int req = eop[mi][k];
+            int rom_sz = req >= dist ? (req + 1) & ~1 : req;
+            int act = imax(0, rom_sz < dist ? rom_sz - m : rom_sz);
+            int h1 = imax(0, dist - m), h2 = dist + 128 - m;
+            if (act > h2)
+                act += m;
+            for (int x = 0; x < act; x++) {
+                if ((x >= h1 && x < dist) || (x >= h2 && x < h2 + m))
+                    expect[x] = 0xAA;
+                else if (x >= h2)
+                    expect[x] = rom[0x100 + x - m];
+                else
+                    expect[x] = rom[0x100 + x];
+            }
+            pi_dma_check(page + 2048 - 8 + (uint32_t)m, (uint32_t)req, expect, act,
+                         (uint32_t)((rom_sz + 1) & ~1), (uint32_t)(((act + m + 7) & ~7) - m));
+        }
+    }
+}
+
+
+/* The CPU passes the whole source register of SB/SH/SD to the bus, so the
+   RCP lane behaviour above is what a program sees (sp_memory/mod.rs). */
+static void test_cpu_store_to_rcp(void) {
+    static const uint32_t prog[] = {
+        0x3C031234, /* LUI  v1, 0x1234          */
+        0x34635678, /* ORI  v1, v1, 0x5678      */
+        0x3C04A400, /* LUI  a0, 0xA400 (DMEM)   */
+        0xA0830105, /* SB   v1, 0x105(a0)       */
+        0xA4830102, /* SH   v1, 0x102(a0)       */
+        0x0003183C, /* DSLL32 v1, v1, 0         */
+        0xFC830108, /* SD   v1, 0x108(a0)       */
+    };
+    boot_sys();
+    n64sys_hle_boot(&sys);
+    for (unsigned i = 0; i < 7; i++)
+        wr(0x04000040 + 4 * i, 4, prog[i]);
+    for (unsigned i = 0; i < 4; i++)
+        wr(0x04000100 + 4 * i, 4, 0xDEADBEEFu);
+    for (unsigned i = 0; i < 7; i++)
+        CHECK_EQ(n64sys_step(&sys), VR4300_OK);
+    CHECK_EQ(rd(0x04000104, 4), 0x56780000u); /* SB at offset 1 */
+    CHECK_EQ(rd(0x04000100, 4), 0x12345678u); /* SH at offset 2 */
+    CHECK_EQ(rd(0x04000108, 4), 0x12345678u); /* SD: upper word */
+    CHECK_EQ(rd(0x0400010C, 4), 0xDEADBEEFu);
 }
 
 static char captured[600];
@@ -306,5 +633,12 @@ void run_n64sys_tests(void) {
     RUN(test_si);
     RUN(test_vi);
     RUN(test_hle_boot);
+    RUN(test_cart_latch);
+    RUN(test_cart_narrow_reads);
+    RUN(test_rcp_subword_writes);
+    RUN(test_rdram_regs);
+    RUN(test_mi_repeat);
+    RUN(test_pi_dma_edges);
+    RUN(test_cpu_store_to_rcp);
     n64sys_free(&sys);
 }

@@ -111,7 +111,11 @@ typedef enum {
 typedef struct {
     void *ctx;
     int (*read)(void *ctx, uint64_t addr, unsigned size, uint64_t *out);
-    /* Write the low `size` bytes (1..8) of val at addr, big-endian. 0 = ok. */
+    /* Write the low `size` bytes (1..8) of val at addr, big-endian. 0 = ok.
+       For SB/SH/SW/SD, bits above the low `size` bytes hold the rest of the
+       source register (not masked), because the RCP bus writes a whole word
+       built from the register (nemu64-test sp_memory/pif_memory/cart_memory;
+       NOT FROM THE MANUAL). Memory-like devices use only the low bytes. */
     int (*write)(void *ctx, uint64_t addr, unsigned size, uint64_t val);
 } Vr4300Bus;
 

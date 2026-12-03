@@ -490,3 +490,43 @@ D. CPU, manual silent or "undefined", hardware defined (48): Context and
    be re-checked against the manual).
 E. CPU gaps against the manual, mine to fix (11): reverse-endian (RE) user
    mode not implemented 7; TagLo/TagHi/PErr/CacheErr registers 4.
+
+## System-layer fixes from the nemu64-test triage (2026-12-03)
+
+All 108 bucket-B failures fixed. nemu64-test: **Failed 484 of 4637**
+(was 592), 223M steps. Dillon's ROMs: 26 of 26 still pass. Unit tests: 471,331
+checks, 0 failures (-Werror, ASan/UBSan). Every behavior below is taken from
+nemu64-test's expectations (hardware-verified); none of it is in the VR4300
+manual, which does not cover the RCP.
+
+- **Cart write latch** (cart_memory/write.rs):
+  - The first CPU write to the cart is latched, and further writes are ignored while it is held.
+  - The next cart read returns the latch (its upper bits for 8/16-bit reads), then drops it.
+  - PI_STATUS IO-busy (bit 1) is set while the latch is held.
+  - The latch decays after `N64_CART_LATCH_PCLOCKS` = 150 PClocks. UNCERTAIN: hardware shows only a window, roughly between the test's 10- and 110-iteration loops.
+- **8/16-bit cart reads** see the halfword at `((a & ~1) + 2) & ~3`.
+- **RCP sub-word writes** (sp_memory, pif_memory):
+  - SB/SH write the whole 32-bit word, with the register shifted into its byte lane.
+  - SD writes only the upper word.
+  - Applies to SP memory, PIF RAM, RCP registers and the cart latch.
+- **CPU change for the above:** `bus_write` no longer masks the store value. The `Vr4300Bus` contract now says bits above the low `size` bytes hold the rest of the source register (NOT FROM THE MANUAL). Memory-like devices still use only the low bytes. test_cpu_store_to_rcp fails with the old masking (checked).
+- **PI DMA cart→RDRAM:** ported the ares algorithm (pi/dma.cpp):
+  - 128-byte blocks that never cross a 2 KiB RDRAM page.
+  - Misalignment holes; a short first block is written bytewise.
+  - The DRAM address is rounded up to 8 after each block.
+  - Checked against nemu64-test's own expected-value formulas (small, misaligned, cross-page, end-of-page), re-implemented in test_pi_dma_edges.
+- **MI repeat mode** (MI_MODE bit 7): the next RDRAM write fills length + 1 bytes, wraps within its 2 KiB page, then the mode clears. Port of ares mi/bus.hpp; checked with mi/repeat.rs's formulas for SB/SH/SW/SD and Wrap2KiB.
+- **RDRAM registers** (0x03F00000–0x03FFFFFF): read-only fixed pattern `b4190010 0 2b3b1a0b 0 0 0 101c0a04 0 ...`, repeating every 0x40 bytes (rdram_regs.rs).
+
+**Changed expectations** (history comments are in tests/test_n64sys.c):
+- RDRAM register read: was 0 ("not modelled").
+- Read after a ROM write: now returns the latch first.
+- 5-byte PI DMA: was 6 bytes, DRAM +6. Now 5 bytes, DRAM +8.
+
+**Mutation check:** 24 mutations of the new code, all caught (3 needed rewriting to compile under -Werror).
+
+**What's left** (bucket names from the triage section):
+- RSP, RDP and caches (not modelled).
+- C (6 contradictions, approved: hardware).
+- D (48 silent cases, approved: hardware, marked NOT FROM THE MANUAL).
+- E (RE user mode; TagLo/TagHi/PErr/CacheErr).

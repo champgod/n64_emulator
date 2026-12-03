@@ -34,6 +34,10 @@ enum { N64_MI_SP = 0x01, N64_MI_SI = 0x02, N64_MI_AI = 0x04, N64_MI_VI = 0x08,
    clock, CPU at 93.75 MHz: about 1490). Approximate. */
 #define N64_PCLOCKS_PER_VI_LINE 1490u
 
+/* PClocks a cart write latch stays visible (hardware: between ~30 and ~330
+   instructions in nemu64-test's decay test). Approximate. */
+#define N64_CART_LATCH_PCLOCKS 150u
+
 typedef void (*N64TextOut)(void *ctx, const char *text, size_t len);
 
 typedef struct N64Sys {
@@ -60,6 +64,10 @@ typedef struct N64Sys {
     uint32_t ai[6];
     /* PI (0x04600000) */
     uint32_t pi_dram, pi_cart, pi_rd_len, pi_wr_len, pi_dom[8];
+    /* PI bus write latch: a CPU write to the cart is returned by the next
+       cart read, then decays (nemu64-test cart_memory/write.rs). */
+    uint32_t cart_latch, cart_latch_age;
+    int cart_latch_valid;
     /* RI (0x04700000) */
     uint32_t ri[8];
     /* SI (0x04800000) */

@@ -650,7 +650,7 @@ static Vr4300Result bus_read(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t *
 
 static Vr4300Result bus_write(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t val) {
     if (!cpu->bus || !cpu->bus->write ||
-        cpu->bus->write(cpu->bus->ctx, pa, size, val & low_mask(8 * size)) != 0)
+        cpu->bus->write(cpu->bus->ctx, pa, size, val) != 0) /* unmasked: see Vr4300Bus */
         return raise(cpu, VR4300_EXC_DBE);
     return VR4300_OK;
 }

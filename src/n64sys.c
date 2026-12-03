@@ -72,6 +72,27 @@ static void put_be(uint8_t *p, unsigned n, uint64_t v) {
     }
 }
 
+/*
+ * The RCP side of the CPU bus is 32 bits wide (nemu64-test sp_memory,
+ * pif_memory, cart_memory). A store of `size` bytes at a puts the source
+ * register shifted into its byte lane on the bus, and the whole 32-bit word
+ * is written: SB/SH write (rt << 8 * (4 - size - (a & 3))) truncated to 32
+ * bits; SD writes only the upper 32 bits. val is the full source register
+ * (see Vr4300Bus).
+ */
+static uint32_t rcp_bus_word(uint32_t a, unsigned size, uint64_t val) {
+    if (size == 8)
+        return (uint32_t)(val >> 32);
+    if (size == 4)
+        return (uint32_t)val;
+    return (uint32_t)(val << (8u * (4u - size - (a & 3u))));
+}
+
+/* RDRAM registers (0x03F00000..): read-only values seen on hardware after
+   boot, repeating every 0x40 bytes (nemu64-test rdram_regs.rs). */
+static const uint32_t rdram_regs[16] = { 0xB4190010u, 0, 0x2B3B1A0Bu, 0, 0, 0, 0x101C0A04u, 0,
+                                         0, 0, 0, 0, 0, 0, 0, 0 };
+
 /* One byte of RDRAM as seen by DMA: beyond 8 MiB reads 0, writes are lost. */
 static uint8_t rdram_get(const N64Sys *s, uint32_t a) {
     return a < N64_RDRAM_SIZE ? s->rdram[a] : 0;
@@ -198,20 +219,58 @@ static void sp_reg_write(N64Sys *s, uint32_t a, uint32_t v) {
 
 /* ---- PI ---------------------------------------------------------------------- */
 
-/* PI DMA cart -> RDRAM (WR_LEN) / RDRAM -> cart (RD_LEN): len + 1 bytes,
-   rounded up to even; completes at once and raises the PI interrupt. */
-static void pi_dma(N64Sys *s, uint32_t lenreg, int to_rdram) {
+/*
+ * PI DMA cart -> RDRAM (WR_LEN), following ares (pi/dma.cpp), which matches
+ * nemu64-test's DMA tests: the transfer is split into blocks of at most 128
+ * bytes that never cross a 2 KiB RDRAM page; the cart is read in halfwords;
+ * a misaligned DRAM address loses `misalign` bytes at the end of a block; a
+ * short first block is written bytewise. Completes at once.
+ */
+static void pi_dma_to_rdram(N64Sys *s, uint32_t lenreg) {
+    uint8_t mem[128];
+    int32_t length = (int32_t)(lenreg & 0xFFFFFFu) + 1;
+    int32_t max_block = 128;
+    int first = 1;
+    uint32_t dram = s->pi_dram, cart = s->pi_cart;
+    while (length > 0) {
+        int32_t misalign = (int32_t)(dram & 7u);
+        int32_t dist = 0x800 - (int32_t)(dram & 0x7FFu);
+        int32_t block = max_block - misalign < dist ? max_block - misalign : dist;
+        int32_t cur = length < block ? length : block;
+        for (int32_t i = 0; i < cur; i += 2) {
+            mem[i] = cart_get(s, cart);
+            mem[i + 1] = cart_get(s, cart + 1);
+            cart += 2;
+            length -= 2;
+        }
+        if (first && cur < 127 - misalign) {
+            for (int32_t i = 0; i < cur - misalign; i++)
+                rdram_set(s, (dram++) & 0xFFFFFFu, mem[i]);
+        } else {
+            for (int32_t i = 0; i < cur - misalign; i += 2) {
+                rdram_set(s, (dram++) & 0xFFFFFFu, mem[i]);
+                rdram_set(s, (dram++) & 0xFFFFFFu, mem[i + 1]);
+            }
+        }
+        dram = (dram + 7u) & ~7u;
+        s->pi_wr_len = cur <= 8 ? (uint32_t)(127 - misalign) : 127u;
+        first = 0;
+        max_block = dist < 8 ? 128 - misalign : 128;
+    }
+    s->pi_dram = dram & 0xFFFFFEu;
+    s->pi_cart = cart;
+    mi_raise(s, N64_MI_PI);
+}
+
+/* PI DMA RDRAM -> cart (RD_LEN): (len | 1) + 1 bytes. Only the ISViewer
+   buffer is writable. */
+static void pi_dma_to_cart(N64Sys *s, uint32_t lenreg) {
     uint32_t len = ((lenreg & 0xFFFFFFu) | 1u) + 1u;
     uint32_t dram = s->pi_dram, cart = s->pi_cart;
-    if (to_rdram) {
-        for (uint32_t i = 0; i < len; i++)
-            rdram_set(s, (dram + i) & 0xFFFFFFu, cart_get(s, cart + i));
-    } else {
-        for (uint32_t i = 0; i < len; i++) { /* only the ISViewer buffer is writable */
-            uint32_t c = cart + i;
-            if (c >= ISV_BUF_ADDR && c < ISV_BUF_ADDR + sizeof s->isv_buf)
-                s->isv_buf[c - ISV_BUF_ADDR] = rdram_get(s, (dram + i) & 0xFFFFFFu);
-        }
+    for (uint32_t i = 0; i < len; i++) {
+        uint32_t c = cart + i;
+        if (c >= ISV_BUF_ADDR && c < ISV_BUF_ADDR + sizeof s->isv_buf)
+            s->isv_buf[c - ISV_BUF_ADDR] = rdram_get(s, (dram + i) & 0xFFFFFFu);
     }
     s->pi_dram = (dram + len) & 0xFFFFFEu;
     s->pi_cart = cart + len;
@@ -225,7 +284,8 @@ static uint32_t pi_reg_read(N64Sys *s, uint32_t a) {
     case 1: return s->pi_cart;
     case 2: return s->pi_rd_len;
     case 3: return s->pi_wr_len;
-    case 4: return (s->mi_intr & N64_MI_PI) ? 8u : 0u; /* never busy */
+    case 4: /* DMA never busy; IO busy while a cart write is latched */
+        return ((s->mi_intr & N64_MI_PI) ? 8u : 0u) | (s->cart_latch_valid ? 2u : 0u);
     default: return r - 5 < 8 ? s->pi_dom[r - 5] : 0;
     }
 }
@@ -235,8 +295,8 @@ static void pi_reg_write(N64Sys *s, uint32_t a, uint32_t v) {
     switch (r) {
     case 0: s->pi_dram = v & 0xFFFFFEu; break;
     case 1: s->pi_cart = v & ~1u; break;
-    case 2: s->pi_rd_len = v; pi_dma(s, v, 0); break;
-    case 3: s->pi_wr_len = v; pi_dma(s, v, 1); break;
+    case 2: s->pi_rd_len = v; pi_dma_to_cart(s, v); break;
+    case 3: s->pi_wr_len = v; pi_dma_to_rdram(s, v); break;
     case 4: if (v & 2u) mi_clear(s, N64_MI_PI); break; /* bit 0 = reset: nothing in flight */
     default: if (r - 5 < 8) s->pi_dom[r - 5] = v & 0xFFu; break;
     }
@@ -392,6 +452,112 @@ static int is_mmio(uint32_t a) {
     return (a >= SP_REG_BASE && a < 0x04900000u);
 }
 
+static uint32_t reg_read32(N64Sys *s, uint32_t a) {
+    if (a >= 0x03F00000u && a < 0x04000000u)
+        return rdram_regs[(a & 0x3Fu) >> 2];
+    return mmio_read32(s, a);
+}
+
+/*
+ * CPU read from the cart (nemu64-test cart_memory). A latched write is
+ * returned once (its upper bits for narrow reads) and then dropped. 8- and
+ * 16-bit reads see the halfword at ((a & ~1) + 2) & ~3: "every other word
+ * can not be reached".
+ */
+static uint64_t cart_bus_read(N64Sys *s, uint32_t a, unsigned size) {
+    if (s->cart_latch_valid && !(a >= ISV_BUF_ADDR && a < ISV_BUF_ADDR + sizeof s->isv_buf)) {
+        uint32_t l = s->cart_latch;
+        s->cart_latch_valid = 0;
+        switch (size) {
+        case 1: return l >> 24;
+        case 2: return l >> 16;
+        case 4: return l;
+        default: { /* not covered by the tests: latch then the next ROM word */
+            uint64_t lo = 0;
+            for (unsigned i = 4; i < 8; i++)
+                lo = (lo << 8) | cart_get(s, a + i);
+            return ((uint64_t)l << 32) | lo;
+        }
+        }
+    }
+    if (size <= 2) {
+        uint32_t h = ((a & ~1u) + 2u) & ~3u;
+        uint32_t half = ((uint32_t)cart_get(s, h) << 8) | cart_get(s, h + 1);
+        if (size == 2)
+            return half;
+        return (a & 1u) ? (half & 0xFFu) : (half >> 8);
+    }
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++)
+        v = (v << 8) | cart_get(s, a + i);
+    return v;
+}
+
+/*
+ * MI repeat mode (MI_MODE bit 7): the next CPU write to RDRAM is repeated
+ * over repeat-length + 1 bytes, then the mode clears. Port of ares
+ * (mi/bus.hpp writeRdramRepeat), which matches nemu64-test mi/repeat.rs.
+ */
+static void rdram_write_repeat(N64Sys *s, uint32_t address, unsigned size, uint64_t value) {
+    uint32_t length = (s->mi_mode & 0x7Fu) + 1u;
+    if (size == 1) {
+        value &= 0xFFFFFFFFu >> (24u - (address & 3u) * 8u);
+        value = (uint32_t)((value << 24) | (value >> 8));
+    } else if (size == 2) {
+        value &= 0xFFFFFFFFu >> (16u - (address & 2u) * 8u);
+        value = (uint32_t)((value << 16) | (value >> 16));
+    } else if (size == 4) {
+        value = (uint32_t)value;
+    }
+    if (size != 8)
+        value = (value << 32) | (uint32_t)value;
+    uint32_t end = (address & ~7u) + length;
+    if (end > N64_RDRAM_SIZE)
+        end = N64_RDRAM_SIZE;
+    if (end <= address)
+        return;
+    length = end - address;
+#define NEXT(n) (address = (address & ~0x7FFu) | ((address + (n)) & 0x7FFu))
+    if (address & 1u) {
+        put_be(s->rdram + address, 1, value >> 56);
+        value = (value << 8) | (value >> 56);
+        NEXT(1u);
+        length -= 1;
+    }
+    if ((address & 2u) && length >= 2) {
+        put_be(s->rdram + address, 2, value >> 48);
+        value = (value << 16) | (value >> 48);
+        NEXT(2u);
+        length -= 2;
+    }
+    if ((address & 4u) && length >= 4) {
+        put_be(s->rdram + address, 4, value >> 32);
+        value = (value << 32) | (value >> 32);
+        NEXT(4u);
+        length -= 4;
+    }
+    while (length >= 8) {
+        put_be(s->rdram + address, 8, value);
+        NEXT(8u);
+        length -= 8;
+    }
+#undef NEXT
+    if (length >= 4) {
+        put_be(s->rdram + address, 4, value >> 32);
+        value <<= 32;
+        address += 4;
+        length -= 4;
+    }
+    if (length >= 2) {
+        put_be(s->rdram + address, 2, value >> 48);
+        value <<= 16;
+        address += 2;
+        length -= 2;
+    }
+    if (length == 1)
+        put_be(s->rdram + address, 1, value >> 56);
+}
+
 /* ---- CPU bus ------------------------------------------------------------------------- */
 
 static int bus_read(void *ctx, uint64_t addr64, unsigned size, uint64_t *out) {
@@ -399,26 +565,23 @@ static int bus_read(void *ctx, uint64_t addr64, unsigned size, uint64_t *out) {
     uint32_t a = (uint32_t)addr64;
     if (a < N64_RDRAM_SIZE) {
         *out = get_be(s->rdram + a, size);
-    } else if (a < 0x04000000u) {
-        *out = 0; /* unmapped RDRAM space and RDRAM registers */
-    } else if (a < SP_REG_BASE) {
-        *out = get_be(s->spmem + (a & 0x1FFFu), size);
-    } else if (is_mmio(a)) {
+    } else if (a < 0x03F00000u) {
+        *out = 0; /* unmapped RDRAM space */
+    } else if (a < 0x04000000u || is_mmio(a)) {
         /* 32-bit registers; narrower reads take their bytes of the word,
            64-bit reads two consecutive registers. */
         uint32_t w = a & ~3u;
         if (size == 8) {
-            *out = ((uint64_t)mmio_read32(s, w) << 32) | mmio_read32(s, w + 4);
+            *out = ((uint64_t)reg_read32(s, w) << 32) | reg_read32(s, w + 4);
         } else {
-            uint32_t v = mmio_read32(s, w);
+            uint32_t v = reg_read32(s, w);
             unsigned shift = 8u * (4u - size - (a & 3u));
             *out = (v >> shift) & (size == 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1u);
         }
+    } else if (a < SP_REG_BASE) {
+        *out = get_be(s->spmem + (a & 0x1FFFu), size);
     } else if (a >= CART_BASE && a < CART_END) {
-        uint64_t v = 0;
-        for (unsigned i = 0; i < size; i++)
-            v = (v << 8) | cart_get(s, a + i);
-        *out = v;
+        *out = cart_bus_read(s, a, size);
     } else if (a >= PIF_RAM_BASE && a < PIF_RAM_BASE + 64u) {
         *out = get_be(s->pif_ram + (a - PIF_RAM_BASE), size);
     } else if (a >= 0x1FC00000u && a < PIF_RAM_BASE) {
@@ -434,22 +597,17 @@ static int bus_read(void *ctx, uint64_t addr64, unsigned size, uint64_t *out) {
 static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
     N64Sys *s = ctx;
     uint32_t a = (uint32_t)addr64;
-    if (a < N64_RDRAM_SIZE) {
+    if (a < 0x03F00000u && (s->mi_mode & 0x80u)) {
+        s->mi_mode &= ~0x80u; /* repeat mode applies to one write */
+        rdram_write_repeat(s, a, size, val);
+    } else if (a < N64_RDRAM_SIZE) {
         put_be(s->rdram + a, size, val);
     } else if (a < 0x04000000u) {
-        /* ignored */
+        /* unmapped RDRAM space, RDRAM registers: ignored */
     } else if (a < SP_REG_BASE) {
-        put_be(s->spmem + (a & 0x1FFFu), size, val);
+        put_be(s->spmem + (a & 0x1FFCu), 4, rcp_bus_word(a, size, val));
     } else if (is_mmio(a)) {
-        uint32_t w = a & ~3u;
-        if (size == 8) {
-            mmio_write32(s, w, (uint32_t)(val >> 32));
-            mmio_write32(s, w + 4, (uint32_t)val);
-        } else {
-            /* Narrower writes: the value is placed in its byte lane of the
-               32-bit register write (simplification of the bus behaviour). */
-            mmio_write32(s, w, (uint32_t)(val << (8u * (4u - size - (a & 3u)))));
-        }
+        mmio_write32(s, a & ~3u, rcp_bus_word(a, size, val));
     } else if (a >= ISV_BUF_ADDR && a + size <= ISV_BUF_ADDR + sizeof s->isv_buf) {
         put_be(s->isv_buf + (a - ISV_BUF_ADDR), size, val);
     } else if (a == ISV_LEN_ADDR && size == 4) {
@@ -459,9 +617,14 @@ static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
         if (s->text_out)
             s->text_out(s->text_ctx, (const char *)s->isv_buf, n);
     } else if (a >= CART_BASE && a < CART_END) {
-        /* ROM: writes ignored */
+        /* ROM is not written; the first write is latched (see cart_bus_read) */
+        if (!s->cart_latch_valid) {
+            s->cart_latch = rcp_bus_word(a, size, val);
+            s->cart_latch_valid = 1;
+            s->cart_latch_age = 0;
+        }
     } else if (a >= PIF_RAM_BASE && a < PIF_RAM_BASE + 64u) {
-        put_be(s->pif_ram + (a - PIF_RAM_BASE), size, val);
+        put_be(s->pif_ram + ((a - PIF_RAM_BASE) & ~3u), 4, rcp_bus_word(a, size, val));
         mi_raise(s, N64_MI_SI); /* the SI write to the PIF completes with an interrupt */
     } else {
         if (a < 0x05000000u || a >= 0x1FC00800u)
@@ -473,6 +636,11 @@ static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
 /* ---- VI timing --------------------------------------------------------------------- */
 
 void n64sys_tick(N64Sys *s, uint32_t pclocks) {
+    if (s->cart_latch_valid) {
+        s->cart_latch_age += pclocks;
+        if (s->cart_latch_age >= N64_CART_LATCH_PCLOCKS)
+            s->cart_latch_valid = 0;
+    }
     s->vi_line_clock += pclocks;
     while (s->vi_line_clock >= N64_PCLOCKS_PER_VI_LINE) {
         s->vi_line_clock -= N64_PCLOCKS_PER_VI_LINE;
