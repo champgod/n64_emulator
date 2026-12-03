@@ -538,9 +538,9 @@ static uint32_t final_cvg(unsigned mode, int blend_en, uint32_t cvg, uint32_t me
     }
 }
 
-static void fb_read(Rdp *rdp, uint32_t px, uint32_t *memcvg) {
+static void fb_read(Rdp *rdp, uint32_t px, RdpColor *mem, uint32_t *memcvg) {
     if (!((rdp->other_modes >> 6) & 1u)) { /* image_read_en off */
-        *memcvg = 7; rdp->memory.a = 0xE0;
+        *memcvg = 7; mem->a = 0xE0;
         return;
     }
     if (rdp->ci_size == 2) {
@@ -548,19 +548,19 @@ static void fb_read(Rdp *rdp, uint32_t px, uint32_t *memcvg) {
         uint16_t w = rd16(rdp, a);
         uint32_t low;
         if (rdp->ci_format == 0) { /* RGBA 5551 */
-            rdp->memory.r = (w >> 8) & 0xF8; rdp->memory.g = (w & 0x7C0) >> 3; rdp->memory.b = (w & 0x3E) << 2;
+            mem->r = (w >> 8) & 0xF8; mem->g = (w & 0x7C0) >> 3; mem->b = (w & 0x3E) << 2;
             low = ((w & 1u) << 2) | hidden_rd(rdp, a, w);
         } else { /* intensity + coverage */
-            rdp->memory.r = rdp->memory.g = rdp->memory.b = w >> 8;
+            mem->r = mem->g = mem->b = w >> 8;
             low = (w >> 5) & 7u;
         }
-        *memcvg = low; rdp->memory.a = (int32_t)(low << 5);
+        *memcvg = low; mem->a = (int32_t)(low << 5);
     } else {
         uint32_t a = rdp->ci_addr + px * 4;
         uint32_t w = (uint32_t)rd16(rdp, a) << 16 | rd16(rdp, a + 2);
-        rdp->memory.r = (int32_t)(w >> 24); rdp->memory.g = (int32_t)((w >> 16) & 0xFF);
-        rdp->memory.b = (int32_t)((w >> 8) & 0xFF);
-        *memcvg = (w >> 5) & 7u; rdp->memory.a = (int32_t)(w & 0xE0u);
+        mem->r = (int32_t)(w >> 24); mem->g = (int32_t)((w >> 16) & 0xFF);
+        mem->b = (int32_t)((w >> 8) & 0xFF);
+        *memcvg = (w >> 5) & 7u; mem->a = (int32_t)(w & 0xE0u);
     }
 }
 static void fb_write(Rdp *rdp, uint32_t px, int32_t r, int32_t g, int32_t b, int blend_en, uint32_t cvg, uint32_t memcvg) {
@@ -587,145 +587,288 @@ static void fb_write(Rdp *rdp, uint32_t px, int32_t r, int32_t g, int32_t b, int
     }
 }
 
-/* Blender inputs (wiki tables), first-cycle configuration */
-static const RdpColor *bl_pm(const Rdp *rdp, unsigned code) {
+/* Other-mode flags the pixel pipeline uses (wiki "Set Other Modes") */
+typedef struct Px {
+    unsigned m1a[2], m1b[2], m2a[2], m2b[2]; /* blender P, A, M, B per cycle */
+    int key_en, force_blend, alpha_cvg_sel, cvg_x_alpha, color_on_cvg, aa_en;
+    int dither_alpha_en, alpha_compare_en;
+    unsigned rgb_dither, alpha_dither;
+    int32_t blshifta, blshiftb; /* memory-alpha weight shifts (Z disabled) */
+} Px;
+static Px px_modes(const Rdp *rdp, const Derivs *dv) {
+    uint64_t om = rdp->other_modes;
+    Px p;
+    p.m1a[0] = (unsigned)(om >> 30) & 3u; p.m1a[1] = (unsigned)(om >> 28) & 3u;
+    p.m1b[0] = (unsigned)(om >> 26) & 3u; p.m1b[1] = (unsigned)(om >> 24) & 3u;
+    p.m2a[0] = (unsigned)(om >> 22) & 3u; p.m2a[1] = (unsigned)(om >> 20) & 3u;
+    p.m2b[0] = (unsigned)(om >> 18) & 3u; p.m2b[1] = (unsigned)(om >> 16) & 3u;
+    p.key_en = (int)((om >> 40) & 1u); p.force_blend = (int)((om >> 14) & 1u);
+    p.alpha_cvg_sel = (int)((om >> 13) & 1u); p.cvg_x_alpha = (int)((om >> 12) & 1u);
+    p.color_on_cvg = (int)((om >> 7) & 1u); p.aa_en = (int)((om >> 3) & 1u);
+    p.dither_alpha_en = (int)((om >> 1) & 1u); p.alpha_compare_en = (int)(om & 1u);
+    p.rgb_dither = (unsigned)(om >> 38) & 3u; p.alpha_dither = (unsigned)(om >> 36) & 3u;
+    int32_t dzpixenc = dz_compress(((om >> 2) & 1u) ? (int32_t)rdp->prim_dz : dv->dzpix);
+    p.blshifta = 0;
+    p.blshiftb = dzpixenc < 0xB ? 4 : 0xF - dzpixenc;
+    return p;
+}
+
+/* Shade for one pixel, corrected towards the first covered sample on
+   partly covered pixels (angrylion rgba_correct) */
+static void shade_pixel(Rdp *rdp, const Derivs *dv, const int32_t rgba[4], uint32_t cvg, int32_t offx, int32_t offy) {
+    const int32_t cd[4] = { dv->cdr, dv->cdg, dv->cdb, dv->cda }, dy[4] = { dv->drdy, dv->dgdy, dv->dbdy, dv->dady };
+    int32_t v[4];
+    for (int c = 0; c < 4; c++) {
+        int32_t sv = rgba[c] >> 14;
+        v[c] = clamp9(cvg == 8 ? sv >> 2 : (sv * 4 + offx * cd[c] + offy * dy[c]) >> 4);
+    }
+    rdp->shade.r = v[0]; rdp->shade.g = v[1]; rdp->shade.b = v[2]; rdp->shade.a = v[3];
+}
+
+/* One combiner cycle's equations: color results (17 bits) in col, alpha
+   into combined.a. Inputs read the state before this cycle (COMBINED is the
+   previous result). */
+static void cc_eval(Rdp *rdp, CcFields f, int32_t col[3]) {
+    for (int c = 0; c < 3; c++)
+        col[c] = cc_eq(cc_rgb(rdp, 0, f.a, c), cc_rgb(rdp, 1, f.b, c), cc_rgb(rdp, 2, f.c, c), cc_rgb(rdp, 3, f.d, c));
+    int32_t ca = cc_alpha(rdp, 2, f.ac) & 0x1FF;
+    if (ca & 0x100) ca -= 0x200;
+    rdp->combined.a = (((ext9(cc_alpha(rdp, 0, f.aa)) - ext9(cc_alpha(rdp, 1, f.ab))) * ca +
+                        ext9(cc_alpha(rdp, 3, f.ad)) * 256 + 0x80) >> 8) & 0x1FF;
+}
+
+/* The final combiner cycle (1-cycle mode, or 2-cycle's second): pixel
+   color with clamping, chroma key, coverage as alpha, alpha dither
+   (angrylion combiner_1cycle / combiner_2cycle_cycle1) */
+static void cc_final(Rdp *rdp, CcFields f, const Px *p, int32_t adith, uint32_t *cvg) {
+    int32_t bypass[3], col[3], keyalpha = 0, temp = 0;
+    for (int c = 0; c < 3; c++) bypass[c] = cc_rgb(rdp, 0, f.a, c);
+    cc_eval(rdp, f, col);
+    rdp->pixel.a = clamp9(rdp->combined.a);
+    if (rdp->pixel.a == 0xFF) rdp->pixel.a = 0x100;
+    if (p->key_en) keyalpha = chroma_key_alpha(rdp, col);
+    rdp->combined.r = col[0] >> 8; rdp->combined.g = col[1] >> 8; rdp->combined.b = col[2] >> 8;
+    if (!p->key_en) {
+        rdp->pixel.r = clamp9(rdp->combined.r); rdp->pixel.g = clamp9(rdp->combined.g); rdp->pixel.b = clamp9(rdp->combined.b);
+    } else { /* keying passes input A through (angrylion) */
+        rdp->pixel.r = clamp9(bypass[0]); rdp->pixel.g = clamp9(bypass[1]); rdp->pixel.b = clamp9(bypass[2]);
+    }
+    if (p->cvg_x_alpha) {
+        temp = (rdp->pixel.a * (int32_t)*cvg + 4) >> 3;
+        *cvg = (uint32_t)(temp >> 5) & 0xFu;
+    }
+    if (!p->alpha_cvg_sel) {
+        if (!p->key_en) {
+            rdp->pixel.a += adith;
+            if (rdp->pixel.a & 0x100) rdp->pixel.a = 0xFF;
+        } else
+            rdp->pixel.a = keyalpha;
+    } else {
+        rdp->pixel.a = p->cvg_x_alpha ? temp : (int32_t)(*cvg << 5);
+        if (rdp->pixel.a > 0xFF) rdp->pixel.a = 0xFF;
+    }
+    rdp->blender_shade_alpha = rdp->shade.a + adith;
+    if (rdp->blender_shade_alpha & 0x100) rdp->blender_shade_alpha = 0xFF;
+}
+
+/* 2-cycle's first combiner cycle: no clamping (wiki: "no clamping occurring
+   between combiner cycles"); the alpha compare value is formed here
+   (angrylion combiner_2cycle_cycle0) */
+static void cc_cycle0(Rdp *rdp, CcFields f, const Px *p, int32_t adith, uint32_t cvg, int32_t *acalpha) {
+    int32_t col[3];
+    cc_eval(rdp, f, col);
+    if (p->alpha_compare_en) {
+        int32_t pre = clamp9(rdp->combined.a);
+        if (pre == 0xFF) pre = 0x100;
+        if (!p->alpha_cvg_sel) {
+            pre += adith;
+            if (pre & 0x100) pre = 0xFF;
+        } else {
+            pre = p->cvg_x_alpha ? (pre * (int32_t)cvg + 4) >> 3 : (int32_t)(cvg << 5);
+            if (pre > 0xFF) pre = 0xFF;
+        }
+        *acalpha = pre;
+    }
+    rdp->combined.r = col[0] >> 8; rdp->combined.g = col[1] >> 8; rdp->combined.b = col[2] >> 8;
+    rdp->blender_shade_alpha = rdp->shade.a + adith;
+    if (rdp->blender_shade_alpha & 0x100) rdp->blender_shade_alpha = 0xFF;
+}
+
+/* Blender inputs (wiki tables); code 0 of P/M is the combiner's pixel in
+   the first cycle and the first cycle's result in the second */
+static const RdpColor *bl_pm(const Rdp *rdp, unsigned code, const RdpColor *first) {
     switch (code & 3u) {
-    case 0: return &rdp->pixel;
+    case 0: return first;
     case 1: return &rdp->memory;
     case 2: return &rdp->blend;
     default: return &rdp->fog;
     }
 }
+static int32_t bl_a(const Rdp *rdp, unsigned code) {
+    return code == 0 ? rdp->pixel.a : code == 1 ? rdp->fog.a : code == 2 ? rdp->blender_shade_alpha : 0;
+}
+static int32_t bl_b(const Rdp *rdp, unsigned code, int32_t a) {
+    return code == 0 ? (~a & 0xFF) : code == 1 ? rdp->memory.a : code == 2 ? 0xFF : 0;
+}
+/* P*A + M*(B+1) with 5-bit weights, either >> 5 or through the divider */
+static void bl_eq(const RdpColor *P, const RdpColor *M, int32_t A, int32_t B, int mem_b, int32_t sha, int32_t shb,
+                  int divide, int32_t out[3]) {
+    int32_t b1 = A >> 3, b2 = B >> 3;
+    if (mem_b) { b1 = (b1 >> sha) & 0x3C; b2 = (b2 >> shb) | 3; }
+    int32_t mulb = b2 + 1;
+    const int32_t pc[3] = { P->r, P->g, P->b }, mc[3] = { M->r, M->g, M->b };
+    for (int c = 0; c < 3; c++) {
+        int32_t v = pc[c] * b1 + mc[c] * mulb;
+        if (divide) {
+            int32_t sum = ((b1 & ~3) + (b2 & ~3) + 4) << 9;
+            out[c] = bldiv[(sum | ((v >> 2) & 0x7FF)) & 0x7FFF];
+        } else
+            out[c] = (v >> 5) & 0xFF;
+    }
+}
+/* The final blender cycle: blend, pass P, or (color_on_cvg without
+   overflow) M; then RGB dither (angrylion blender_1cycle tail /
+   blender_2cycle_cycle1) */
+static void bl_final(Rdp *rdp, const Px *p, int cyc, const RdpColor *first, int blend_en, int overflow,
+                     int32_t cdith, int32_t out[3]) {
+    const RdpColor *P = bl_pm(rdp, p->m1a[cyc], first), *M = bl_pm(rdp, p->m2a[cyc], first);
+    int partial_reject = p->m2b[cyc] == 0 && p->m1b[cyc] == 0;
+    if (!p->color_on_cvg || overflow) {
+        if (!blend_en || (partial_reject && rdp->pixel.a >= 0xFF)) {
+            out[0] = P->r; out[1] = P->g; out[2] = P->b;
+        } else {
+            int32_t A = bl_a(rdp, p->m1b[cyc]);
+            bl_eq(P, M, A, bl_b(rdp, p->m2b[cyc], A), p->m2b[cyc] == 1, p->blshifta, p->blshiftb, !p->force_blend, out);
+        }
+    } else { /* color_on_cvg without overflow: M verbatim (wiki "2B input") */
+        out[0] = M->r; out[1] = M->g; out[2] = M->b;
+    }
+    if (p->rgb_dither != 3) {
+        int32_t dr = cdith, dg = cdith, db = cdith;
+        if (p->rgb_dither == 2) { dr = cdith & 7; dg = (cdith >> 3) & 7; db = (cdith >> 6) & 7; }
+        out[0] = dither1(out[0], dr); out[1] = dither1(out[1], dg); out[2] = dither1(out[2], db);
+    }
+}
+static int alpha_compare(Rdp *rdp, const Px *p, int32_t alpha) {
+    if (!p->alpha_compare_en) return 1;
+    int32_t th = p->dither_alpha_en ? (int32_t)(irand(&rdp->rseed) & 0xFFu) : rdp->blend.a;
+    return alpha >= th;
+}
 
 static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     if (!bldiv_ready) bldiv_init();
-    uint64_t om = rdp->other_modes;
     CcFields f = cc_fields(rdp->combine, 1);
-    unsigned m1a = (unsigned)(om >> 30) & 3u, m1b = (unsigned)(om >> 26) & 3u;
-    unsigned m2a = (unsigned)(om >> 22) & 3u, m2b = (unsigned)(om >> 18) & 3u;
-    int key_en = (int)((om >> 40) & 1u), force_blend = (int)((om >> 14) & 1u);
-    int alpha_cvg_sel = (int)((om >> 13) & 1u), cvg_x_alpha = (int)((om >> 12) & 1u);
-    int color_on_cvg = (int)((om >> 7) & 1u), aa_en = (int)((om >> 3) & 1u);
-    int dither_alpha_en = (int)((om >> 1) & 1u), alpha_compare_en = (int)(om & 1u);
-    unsigned rgb_dither = (unsigned)(om >> 38) & 3u, alpha_dither = (unsigned)(om >> 36) & 3u;
-    int noise_needed = f.a == 7 || alpha_dither == 2;
-    int dither_needed = noise_needed || ((rgb_dither << 2) | alpha_dither) != 0xF;
-    int partial_reject = m2b == 0 && m1b == 0;
-    int32_t dzpixenc = dz_compress(((om >> 2) & 1u) ? (int32_t)rdp->prim_dz : dv->dzpix);
-    int32_t blshifta = 0, blshiftb = dzpixenc < 0xB ? 4 : 0xF - dzpixenc;
+    Px p = px_modes(rdp, dv);
+    int noise_needed = f.a == 7 || p.alpha_dither == 2;
+    int dither_needed = noise_needed || ((p.rgb_dither << 2) | p.alpha_dither) != 0xF;
     int32_t xinc = flip ? 1 : -1;
-    int32_t drinc = flip ? dv->dr : -dv->dr, dginc = flip ? dv->dg : -dv->dg;
-    int32_t dbinc = flip ? dv->db : -dv->db, dainc = flip ? dv->da : -dv->da;
+    int32_t inc[4] = { flip ? dv->dr : -dv->dr, flip ? dv->dg : -dv->dg, flip ? dv->db : -dv->db, flip ? dv->da : -dv->da };
     int32_t cdith = 7, adith = 0;
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
         const RdpSpan *sp = &rdp->span[i];
-        int32_t r = sp->r, g = sp->g, b = sp->b, a = sp->a, x = sp->rx;
+        int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
         int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
         compute_cvg(rdp, i, flip);
         if (scdiff) {
             scdiff &= 0xFFF;
-            r += drinc * scdiff; g += dginc * scdiff; b += dbinc * scdiff; a += dainc * scdiff;
+            for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
         }
         /* shade steps every pixel, drawn or rejected */
-        for (int32_t j = 0; j <= length; j++, x += xinc, r += drinc, g += dginc, b += dbinc, a += dainc) {
+        for (int32_t j = 0; j <= length; j++, x += xinc) {
             uint32_t cvg, cvbit, memcvg;
-            int32_t offx, offy;
+            int32_t offx, offy, out[3];
             cvmask_info(rdp->cvgbuf[x & 1023], &cvg, &cvbit, &offx, &offy);
-            /* shade, corrected towards the first covered sample on partly
-               covered pixels */
-            {
-                int32_t v[4] = { r >> 14, g >> 14, b >> 14, a >> 14 };
-                const int32_t cd[4] = { dv->cdr, dv->cdg, dv->cdb, dv->cda }, dy[4] = { dv->drdy, dv->dgdy, dv->dbdy, dv->dady };
-                for (int c = 0; c < 4; c++)
-                    v[c] = clamp9(cvg == 8 ? v[c] >> 2 : (v[c] * 4 + offx * cd[c] + offy * dy[c]) >> 4);
-                rdp->shade.r = v[0]; rdp->shade.g = v[1]; rdp->shade.b = v[2]; rdp->shade.a = v[3];
-            }
+            shade_pixel(rdp, dv, rgba, cvg, offx, offy);
+            for (int c = 0; c < 4; c++) rgba[c] += inc[c];
             if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
-
-            /* color combiner (second-cycle configuration) */
-            int32_t bypass[3] = { 0, 0, 0 }, col[3], keyalpha = 0, temp = 0;
-            for (int c = 0; c < 3; c++) bypass[c] = cc_rgb(rdp, 0, f.a, c);
-            for (int c = 0; c < 3; c++)
-                col[c] = cc_eq(cc_rgb(rdp, 0, f.a, c), cc_rgb(rdp, 1, f.b, c), cc_rgb(rdp, 2, f.c, c), cc_rgb(rdp, 3, f.d, c));
-            {
-                int32_t ca = cc_alpha(rdp, 2, f.ac);
-                ca &= 0x1FF; if (ca & 0x100) ca -= 0x200;
-                rdp->combined.a = (((ext9(cc_alpha(rdp, 0, f.aa)) - ext9(cc_alpha(rdp, 1, f.ab))) * ca +
-                                    ext9(cc_alpha(rdp, 3, f.ad)) * 256 + 0x80) >> 8) & 0x1FF;
-            }
-            rdp->pixel.a = clamp9(rdp->combined.a);
-            if (rdp->pixel.a == 0xFF) rdp->pixel.a = 0x100;
-            if (key_en) keyalpha = chroma_key_alpha(rdp, col);
-            rdp->combined.r = col[0] >> 8; rdp->combined.g = col[1] >> 8; rdp->combined.b = col[2] >> 8;
-            if (!key_en) {
-                rdp->pixel.r = clamp9(rdp->combined.r); rdp->pixel.g = clamp9(rdp->combined.g); rdp->pixel.b = clamp9(rdp->combined.b);
-            } else { /* keying passes input A through (angrylion) */
-                rdp->pixel.r = clamp9(bypass[0]); rdp->pixel.g = clamp9(bypass[1]); rdp->pixel.b = clamp9(bypass[2]);
-            }
-            if (cvg_x_alpha) {
-                temp = (rdp->pixel.a * (int32_t)cvg + 4) >> 3;
-                cvg = (uint32_t)(temp >> 5) & 0xFu;
-            }
-            if (!alpha_cvg_sel) {
-                if (!key_en) {
-                    rdp->pixel.a += adith;
-                    if (rdp->pixel.a & 0x100) rdp->pixel.a = 0xFF;
-                } else
-                    rdp->pixel.a = keyalpha;
-            } else {
-                rdp->pixel.a = cvg_x_alpha ? temp : (int32_t)(cvg << 5);
-                if (rdp->pixel.a > 0xFF) rdp->pixel.a = 0xFF;
-            }
-            rdp->blender_shade_alpha = rdp->shade.a + adith;
-            if (rdp->blender_shade_alpha & 0x100) rdp->blender_shade_alpha = 0xFF;
-
+            cc_final(rdp, f, &p, adith, &cvg);
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
-            fb_read(rdp, px, &memcvg);
-
+            fb_read(rdp, px, &rdp->memory, &memcvg);
             /* Z disabled (angrylion z_compare): blend on edge pixels when
                anti-aliasing, or always with force_blend */
             int overflow = ((memcvg + cvg) & 8u) != 0;
-            int blend_en = force_blend || (!overflow && aa_en);
+            int blend_en = p.force_blend || (!overflow && p.aa_en);
+            if (!alpha_compare(rdp, &p, rdp->pixel.a)) continue;
+            if (!(p.aa_en ? cvg : cvbit)) continue;
+            bl_final(rdp, &p, 0, &rdp->pixel, blend_en, overflow, cdith, out);
+            fb_write(rdp, px, out[0], out[1], out[2], blend_en, cvg, memcvg);
+        }
+    }
+}
 
-            /* alpha compare (wiki: threshold blend alpha, or random) */
-            if (alpha_compare_en) {
-                int32_t th = dither_alpha_en ? (int32_t)(irand(&rdp->rseed) & 0xFFu) : rdp->blend.a;
-                if (rdp->pixel.a < th) continue;
+/*
+ * 2-cycle mode (angrylion render_spans_2cycle_notex). The pipeline overlaps
+ * pixels; the order below gives the wiki's 2-cycle hazards:
+ *  - the first blender cycle reads the previous pixel's memory color and
+ *    coverage (the memory read for this pixel lands after it);
+ *  - the next pixel's first combiner cycle runs before this pixel's second
+ *    blender cycle, so that cycle sees the next pixel's shade alpha, and
+ *    alpha compare the next pixel's first-cycle alpha.
+ */
+static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
+    if (!bldiv_ready) bldiv_init();
+    CcFields f0 = cc_fields(rdp->combine, 0), f1 = cc_fields(rdp->combine, 1);
+    Px p = px_modes(rdp, dv);
+    int noise_needed = f0.a == 7 || f1.a == 7 || p.alpha_dither == 2;
+    int dither_needed = noise_needed || ((p.rgb_dither << 2) | p.alpha_dither) != 0xF;
+    int32_t xinc = flip ? 1 : -1;
+    int32_t inc[4] = { flip ? dv->dr : -dv->dr, flip ? dv->dg : -dv->dg, flip ? dv->db : -dv->db, flip ? dv->da : -dv->da };
+    int32_t cdith = 7, adith = 0, acalpha = 0;
+    uint32_t cvg = 0, cvbit = 0, memcvg = 0;
+    int32_t offx = 0, offy = 0;
+
+    for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
+        if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
+        const RdpSpan *sp = &rdp->span[i];
+        int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
+        int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
+        int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
+        compute_cvg(rdp, i, flip);
+        if (scdiff) {
+            scdiff &= 0xFFF;
+            for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
+        }
+        for (int32_t j = 0; j <= length; j++) {
+            if (j == 0) { /* the first pixel's first cycle */
+                cvmask_info(rdp->cvgbuf[x & 1023], &cvg, &cvbit, &offx, &offy);
+                shade_pixel(rdp, dv, rgba, cvg, offx, offy);
+                if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
+                cc_cycle0(rdp, f0, &p, adith, cvg, &acalpha);
             }
-            if (!(aa_en ? cvg : cvbit)) continue;
-            const RdpColor *P = bl_pm(rdp, m1a), *M = bl_pm(rdp, m2a);
-            int32_t rr, gg, bb;
-            if (!color_on_cvg || overflow) {
-                if (!blend_en || (partial_reject && rdp->pixel.a >= 0xFF)) {
-                    rr = P->r; gg = P->g; bb = P->b;
-                } else {
-                    int32_t A = m1b == 0 ? rdp->pixel.a : m1b == 1 ? rdp->fog.a : m1b == 2 ? rdp->blender_shade_alpha : 0;
-                    int32_t B = m2b == 0 ? (~A & 0xFF) : m2b == 1 ? rdp->memory.a : m2b == 2 ? 0xFF : 0;
-                    int32_t b1 = A >> 3, b2 = B >> 3;
-                    if (m2b == 1) { b1 = (b1 >> blshifta) & 0x3C; b2 = (b2 >> blshiftb) | 3; }
-                    int32_t mulb = b2 + 1;
-                    int32_t br = P->r * b1 + M->r * mulb, bg = P->g * b1 + M->g * mulb, bb2 = P->b * b1 + M->b * mulb;
-                    if (!force_blend) {
-                        int32_t sum = ((b1 & ~3) + (b2 & ~3) + 4) << 9;
-                        rr = bldiv[(sum | ((br >> 2) & 0x7FF)) & 0x7FFF];
-                        gg = bldiv[(sum | ((bg >> 2) & 0x7FF)) & 0x7FFF];
-                        bb = bldiv[(sum | ((bb2 >> 2) & 0x7FF)) & 0x7FFF];
-                    } else {
-                        rr = (br >> 5) & 0xFF; gg = (bg >> 5) & 0xFF; bb = (bb2 >> 5) & 0xFF;
-                    }
-                }
-            } else { /* color_on_cvg without overflow: M verbatim (wiki "2B input") */
-                rr = M->r; gg = M->g; bb = M->b;
+            cc_final(rdp, f1, &p, adith, &cvg);
+            uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
+            RdpColor pre = rdp->memory;
+            fb_read(rdp, px, &pre, &memcvg);
+            int overflow = ((memcvg + cvg) & 8u) != 0;
+            int blend_en = p.force_blend || (!overflow && p.aa_en);
+            /* first blender cycle: memory is still the previous pixel's;
+               never divides (angrylion blender_equation_cycle0_2) */
+            int wen = (p.aa_en ? cvg : cvbit) != 0;
+            if (wen) {
+                int32_t A = bl_a(rdp, p.m1b[0]), o[3];
+                bl_eq(bl_pm(rdp, p.m1a[0], &rdp->pixel), bl_pm(rdp, p.m2a[0], &rdp->pixel), A, bl_b(rdp, p.m2b[0], A),
+                      p.m2b[0] == 1, p.blshifta, p.blshiftb, 0, o);
+                rdp->blended.r = o[0]; rdp->blended.g = o[1]; rdp->blended.b = o[2];
             }
-            if (rgb_dither != 3) {
-                int32_t dr = cdith, dg = cdith, db = cdith;
-                if (rgb_dither == 2) { dr = cdith & 7; dg = (cdith >> 3) & 7; db = (cdith >> 6) & 7; }
-                rr = dither1(rr, dr); gg = dither1(gg, dg); bb = dither1(bb, db);
+            rdp->memory = pre;
+            /* the next pixel's first cycle */
+            x += xinc;
+            for (int c = 0; c < 4; c++) rgba[c] += inc[c];
+            uint32_t ncvg;
+            cvmask_info(j < length ? rdp->cvgbuf[x & 1023] : 0, &ncvg, &cvbit, &offx, &offy);
+            shade_pixel(rdp, dv, rgba, ncvg, offx, offy);
+            cc_cycle0(rdp, f0, &p, adith, ncvg, &acalpha);
+            if (wen) wen = alpha_compare(rdp, &p, acalpha);
+            if (wen) {
+                int32_t out[3];
+                bl_final(rdp, &p, 1, &rdp->blended, blend_en, overflow, cdith, out);
+                fb_write(rdp, px, out[0], out[1], out[2], blend_en, cvg, memcvg);
             }
-            fb_write(rdp, px, rr, gg, bb, blend_en, cvg, memcvg);
+            if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
+            cvg = ncvg;
         }
     }
 }
@@ -744,11 +887,12 @@ static void render_fill(Rdp *rdp, int flip) {
 }
 
 /* What the 1-cycle pipeline cannot draw yet (later steps) */
-static int one_cycle_supported(const Rdp *rdp) {
+static int pipeline_supported(const Rdp *rdp, int two_cycle) {
     uint64_t om = rdp->other_modes;
     if (rdp->ci_size != 2 && rdp->ci_size != 3) return 0;          /* 4/8-bit images */
     if ((om >> 4) & 3u) return 0;                                   /* Z compare/update */
     if (cc_uses_texture(cc_fields(rdp->combine, 1))) return 0;      /* textures, LOD */
+    if (two_cycle && cc_uses_texture(cc_fields(rdp->combine, 0))) return 0;
     return 1;
 }
 
@@ -759,8 +903,10 @@ static void draw_primitive(Rdp *rdp, const int32_t *e) {
     int flip = (int)(((uint32_t)e[0] >> 23) & 1u);
     if (cycle == 3 && rdp->ci_size != 0)
         render_fill(rdp, flip);
-    else if (cycle == 0 && one_cycle_supported(rdp))
+    else if (cycle == 0 && pipeline_supported(rdp, 0))
         render_1cycle(rdp, &dv, flip);
+    else if (cycle == 1 && pipeline_supported(rdp, 1))
+        render_2cycle(rdp, &dv, flip);
     else
         rdp->not_drawn++;
 }

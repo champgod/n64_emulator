@@ -25,6 +25,7 @@ static void put64(uint8_t *m, uint32_t a, uint64_t v) {
 }
 static uint16_t ram16(uint32_t a) { return (uint16_t)(ram[a] << 8 | ram[a + 1]); }
 static uint32_t ram32(uint32_t a) { return (uint32_t)ram16(a) << 16 | ram16(a + 2); }
+static void put32(uint8_t *m, uint32_t a, uint32_t v) { for (int i = 0; i < 4; i++) m[a + (uint32_t)i] = (uint8_t)(v >> (24 - 8 * i)); }
 static void run_list(uint32_t start, uint32_t end) { rdp_write(&rdp, START, start); rdp_write(&rdp, END, end); }
 
 #define SYNC_FULL 0x2900000000000000ull
@@ -262,11 +263,12 @@ static void test_rdp_fill_rectangle(void) {
        cycle types: not drawn yet (counted).
        History: until step 3c-1 this also covered 1-cycle (cyc 0); 1-cycle
        rectangles are drawn from 3c-1 on (tests "test_rdp_1cycle_*"), so
-       only 2-cycle and COPY remain here. */
+       only 2-cycle and COPY remained here. From step 3c-2 2-cycle is drawn
+       too (tests "test_rdp_2cycle_*"): only COPY remains. */
     { uint32_t r[4] = { 0, 0, 15 << 2, 15 << 2 };
       fill(0, 0xFFFFFFFFu, full, r, 3);
       for (unsigned i = 0; i < 0x200; i++) CHECK_EQ(ram[0x4000 + i], 0);
-      for (unsigned cyc = 1; cyc < 3; cyc++) {
+      for (unsigned cyc = 2; cyc < 3; cyc++) {
           fill(2, 0xFFFFFFFFu, full, r, cyc);
           CHECK_EQ(rdp.not_drawn, 1);
           for (unsigned i = 0; i < 0x200; i++) CHECK_EQ(ram[0x4000 + i], 0);
@@ -597,7 +599,9 @@ static void test_rdp_triangle_extra_words(void) {
 static void test_rdp_triangle_not_fill_mode(void) {
     uint64_t w[4];
     tri_words(w, 0x08, 1, 32, 32, 0, PX(8), 0, 0, 0, 0, PX(1));
-    for (unsigned cyc = 1; cyc < 3; cyc++) {
+    /* History: covered cycles 1..2 until step 3c-2, which draws 2-cycle
+       (tests "test_rdp_2cycle_*"); now COPY only. */
+    for (unsigned cyc = 2; cyc < 3; cyc++) {
         tri_run(w, 4, full_sc, 0, 0, cyc);
         CHECK_EQ(rdp.not_drawn, 1);
         CHECK_EQ(rdp.span[5].valid, 1);
@@ -1329,6 +1333,285 @@ static void test_rdp_1cycle_mutation_gaps(void) {
     CHECK_EQ(hid[0x4002 / 2], 3);
 }
 
+/* ---- step 3c-2: 2-cycle pipeline ------------------------------------------ */
+
+/* SET_COMBINE_MODE with both cycles (wiki field layout): f0 = first cycle,
+   f1 = second, each { A, B, C, D, Aa, Ab, Ac, Ad } */
+static uint64_t c_combine2(const unsigned f0[8], const unsigned f1[8]) {
+    return 0x3Cull << 56 | (uint64_t)(f0[0] & 0xFu) << 52 | (uint64_t)(f0[2] & 0x1Fu) << 47 | (uint64_t)(f0[4] & 7u) << 44 |
+           (uint64_t)(f0[6] & 7u) << 41 | (uint64_t)(f1[0] & 0xFu) << 37 | (uint64_t)(f1[2] & 0x1Fu) << 32 |
+           (uint64_t)(f0[1] & 0xFu) << 28 | (uint64_t)(f1[1] & 0xFu) << 24 | (uint64_t)(f1[4] & 7u) << 21 |
+           (uint64_t)(f1[6] & 7u) << 18 | (uint64_t)(f0[3] & 7u) << 15 | (uint64_t)(f0[5] & 7u) << 12 |
+           (uint64_t)(f0[7] & 7u) << 9 | (uint64_t)(f1[3] & 7u) << 6 | (uint64_t)(f1[5] & 7u) << 3 | (uint64_t)(f1[7] & 7u);
+}
+/* SET_OTHER_MODES, 2-cycle (cycle_type 1): blender P/A/M/B for both cycles */
+static uint64_t c_om2(const unsigned b0[4], const unsigned b1[4], unsigned rgbd, unsigned ad, unsigned cvgd, uint64_t flags) {
+    return 0x2Full << 56 | 1ull << 52 | (uint64_t)rgbd << 38 | (uint64_t)ad << 36 |
+           (uint64_t)b0[0] << 30 | (uint64_t)b1[0] << 28 | (uint64_t)b0[1] << 26 | (uint64_t)b1[1] << 24 |
+           (uint64_t)b0[2] << 22 | (uint64_t)b1[2] << 20 | (uint64_t)b0[3] << 18 | (uint64_t)b1[3] << 16 |
+           (uint64_t)cvgd << 8 | flags;
+}
+/* A blender pass in 2-cycle mode: the first cycle can't pass P untouched
+   (P * A + M * (B + 1), 5-bit weights, >> 5), but A = 0, M = the
+   combiner's pixel, B = 1 (0xFF: weight 31 + 1) gives M * 32 >> 5 = M
+   exactly; the second cycle with blending off passes its P = the first
+   cycle's result (wiki: P/M code 0 in the second cycle). */
+static const unsigned BL0_PASS[4] = { 0, 3, 0, 2 }, BL1_PASS[4] = { 0, 0, 0, 0 };
+#define PASS_OM2 c_om2(BL0_PASS, BL1_PASS, 3, 3, 2, 0)
+
+/* Two combiner cycles against a model written from the wiki: the first
+   cycle's result feeds the second as COMBINED / COMBINED_ALPHA, with "no
+   clamping occurring between combiner cycles" (the 9-bit value goes on as
+   is: 256..383 stays above 255, 384..511 reads negative); the second cycle
+   clamps as in 1-cycle. The first cycle reads neither COMBINED (ill-defined
+   there, wiki RH#003) nor NOISE (test_rdp_1cycle_noise). Constant inputs,
+   so every pixel has the same result. */
+static void test_rdp_2cycle_combiner_vs_model(void) {
+    static const unsigned abd0[] = { 3, 5, 6, 8 }, d0[] = { 3, 5, 6, 7 } /* D: 7 is 0 */, cc0[] = { 3, 5, 6, 10, 12, 14, 15, 16, 31 };
+    static const unsigned abd1[] = { 0, 3, 5, 6, 8 }, cc1[] = { 0, 3, 5, 6, 7, 10, 12, 14, 15, 16, 31 };
+    static const unsigned aabd0[] = { 3, 5, 6, 7 }, aabd1[] = { 0, 3, 5, 6, 7 }, ac[] = { 3, 5, 6, 7 };
+    unsigned checked = 0, matters = 0;
+    for (unsigned t = 0; t < 600; t++) {
+        unsigned f0[8] = { abd0[rnd(4)], abd0[rnd(4)], cc0[rnd(9)], d0[rnd(4)], aabd0[rnd(4)], aabd0[rnd(4)], ac[rnd(4)], aabd0[rnd(4)] };
+        unsigned f1[8] = { abd1[rnd(5)], abd1[rnd(5)], cc1[rnd(11)], abd1[rnd(5)] & 7u, aabd1[rnd(5)], aabd1[rnd(5)], ac[rnd(4)], aabd1[rnd(5)] };
+        if (t % 3 == 0) { f1[0] = 0; f1[2] = 6; f1[1] = 8; f1[3] = 7; } /* (COMBINED - 0) * 1 + 0, often */
+        MState m;
+        memset(&m, 0, sizeof m);
+        uint32_t prim = rnd(0x10000) << 16 | rnd(0x10000), env = rnd(0x10000) << 16 | rnd(0x10000);
+        for (int i = 0; i < 4; i++) { m.prim[i] = (int32_t)((prim >> (24 - 8 * i)) & 0xFF); m.env[i] = (int32_t)((env >> (24 - 8 * i)) & 0xFF); }
+        for (int i = 0; i < 3; i++) { m.center[i] = (int32_t)rnd(256); m.scale[i] = (int32_t)rnd(256); }
+        m.k4 = (int32_t)rnd(512); m.k5 = (int32_t)rnd(512); m.lodf = (int32_t)rnd(256);
+        uint64_t cmds[8] = {
+            PASS_OM2, c_combine2(f0, f1), c_prim(prim, (unsigned)m.lodf), c_rgba(0x3B, env),
+            0x2Bull << 56 | (uint64_t)m.center[0] << 8 | (uint64_t)m.scale[0],
+            0x2Aull << 56 | (uint64_t)m.center[1] << 24 | (uint64_t)m.scale[1] << 16 | (uint64_t)m.center[2] << 8 | (uint64_t)m.scale[2],
+            0x2Cull << 56 | (uint64_t)m.k4 << 9 | (uint64_t)m.k5, SYNC_PIPE };
+        pipe_run(3, cmds, 8, 0, 0, 4 << 2, 2 << 2, 0);
+        int32_t out[3], clamped_between[3];
+        /* cycle 1 */
+        int32_t c0[4];
+        for (int ch = 0; ch < 3; ch++)
+            c0[ch] = (((m_ext(m_in(&m, 0, f0[0], ch)) - m_ext(m_in(&m, 1, f0[1], ch))) * m_sc(m_in(&m, 2, f0[2], ch)) +
+                       m_ext(m_in(&m, 3, f0[3], ch)) * 256 + 0x80) & 0x1FFFF) >> 8;
+        c0[3] = (((m_ext(m_ain(&m, 0, f0[4])) - m_ext(m_ain(&m, 1, f0[5]))) * m_sc(m_ain(&m, 2, f0[6])) +
+                  m_ext(m_ain(&m, 3, f0[7])) * 256 + 0x80) >> 8) & 0x1FF;
+        /* cycle 2, once with the unclamped value (the wiki's rule) and once
+           with it clamped (to count cases where the rule decides) */
+        for (int pass = 0; pass < 2; pass++) {
+            for (int ch = 0; ch < 4; ch++) m.comb[ch] = pass ? m_clamp(c0[ch]) : c0[ch];
+            for (int ch = 0; ch < 3; ch++) {
+                int32_t v = ((m_ext(m_in(&m, 0, f1[0], ch)) - m_ext(m_in(&m, 1, f1[1], ch))) * m_sc(m_in(&m, 2, f1[2], ch)) +
+                             m_ext(m_in(&m, 3, f1[3], ch)) * 256 + 0x80) & 0x1FFFF;
+                (pass ? clamped_between : out)[ch] = m_clamp(v >> 8);
+            }
+        }
+        matters += out[0] != clamped_between[0] || out[1] != clamped_between[1] || out[2] != clamped_between[2];
+        uint32_t want = (uint32_t)out[0] << 24 | (uint32_t)out[1] << 16 | (uint32_t)out[2] << 8 | 0xE0u;
+        unsigned bad = 0;
+        for (unsigned y = 0; y < 2; y++)
+            for (unsigned x = 0; x < 5; x++, checked++)
+                bad += px32(x, y) != (x == 4 ? 0 : want);
+        if (bad) { printf("    combine2 %u: f0 %u %u %u %u %u %u %u %u f1 %u %u %u %u %u %u %u %u want %08x:", t, f0[0], f0[1], f0[2], f0[3], f0[4], f0[5], f0[6], f0[7], f1[0], f1[1], f1[2], f1[3], f1[4], f1[5], f1[6], f1[7], want); for (unsigned y = 0; y < 2; y++) for (unsigned x = 0; x < 5; x++) printf(" %08x", px32(x, y)); printf("\n"); }
+        CHECK_EQ(bad, 0);
+    }
+    CHECK_EQ(checked, 6000);
+    CHECK_EQ(matters > 30, 1);
+}
+
+/* Both blender cycles (wiki: the second cycle's P/M code 0 is the first
+   cycle's output), force_blend: c0 = P * A + M * B, c1 the same over c0, in
+   angrylion's integer form (5-bit weights, M weight + 1, >> 5) as in the
+   1-cycle tests. P = combiner (PRIM), A = fog alpha, M = fog, B = 1 - A in
+   the first cycle; P = c0, A = fog alpha, M = blend color, B = 1 - A in the
+   second. */
+static void test_rdp_2cycle_blender(void) {
+    for (unsigned t = 0; t < 200; t++) {
+        uint32_t prim = rnd(0x10000) << 16 | rnd(0x10000), fog = rnd(0x10000) << 16 | rnd(0x10000), blend = rnd(0x10000) << 16 | rnd(0x10000);
+        static const unsigned b0[4] = { 0, 1, 3, 0 }, b1[4] = { 0, 1, 2, 0 };
+        unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 3 };
+        uint64_t c[5] = { c_om2(b0, b1, 3, 3, 2, OM_FORCE_BLEND), c_combine2(f, f), c_prim(prim, 0), c_rgba(0x38, fog), c_rgba(0x39, blend) };
+        pipe_run(3, c, 5, 0, 0, 1 << 2, 1 << 2, 0);
+        int32_t a = (int32_t)(fog & 0xFF), wa = a >> 3, wb = ((~a & 0xFF) >> 3) + 1;
+        uint32_t want = 0xE0;
+        for (int ch = 0; ch < 3; ch++) {
+            int32_t P = (int32_t)((prim >> (24 - 8 * ch)) & 0xFF), F = (int32_t)((fog >> (24 - 8 * ch)) & 0xFF), B = (int32_t)((blend >> (24 - 8 * ch)) & 0xFF);
+            int32_t c0 = ((P * wa + F * wb) >> 5) & 0xFF;
+            int32_t c1 = ((c0 * wa + B * wb) >> 5) & 0xFF;
+            want |= (uint32_t)c1 << (24 - 8 * ch);
+        }
+        CHECK_EQ(px32(0, 0), want);
+    }
+    /* the first cycle never divides (angrylion, NOT FROM THE WIKI: the
+       wiki's divide is described for the blender as a whole): an AA edge
+       pixel with A = 0x80 (16), B = 1 (31 + 1): (0x40 * 16 + 0x60 * 32) >> 5
+       = 128, where dividing would give 4096 / 48 = 85. The second cycle
+       then passes P by partial reject (A = pixel alpha 0xFF, B = 1 - A). */
+    static const unsigned b0[4] = { 0, 1, 2, 2 }, b1[4] = { 0, 0, 0, 0 };
+    unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+    uint64_t c[5] = { c_om2(b0, b1, 3, 3, 0, OM_AA | OM_IMAGE_READ), c_combine2(f, f), c_prim(0x404040FFu, 0),
+                      c_rgba(0x38, 0x00000080u), c_rgba(0x39, 0x60606000u) };
+    pipe_run(3, c, 5, 0, 0, (1 << 2) | 2, 1 << 2, 0);
+    CHECK_EQ(px32(1, 0) >> 8, 0x808080u);
+}
+
+/* Wiki pipeline bug: "In the first cycle of 2-cycle mode, memory color is
+   read from the previous pixel." Memory holds a distinct color per pixel;
+   the first blender cycle outputs M = memory (A = 0, B = 1), the second
+   passes it. 1-cycle with the same blender reads each pixel's own memory
+   (the baseline); 2-cycle gives pixel x the memory of x - 1, and the first
+   pixel of a line the last pixel the previous line processed (the span's
+   uncovered pixel under the exclusive right edge, x = 4). */
+static void test_rdp_2cycle_memory_previous_pixel(void) {
+    static const unsigned b0[4] = { 0, 3, 1, 2 };
+    unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+    for (int two = 0; two < 2; two++) {
+        reset();
+        for (unsigned y = 0; y < 3; y++)
+            for (unsigned x = 0; x < 6; x++)
+                put32(ram, TIMG + (y * TW + x) * 4, (0x10u + y * 0x40u + x * 8u) << 24 | (0x80u + x) << 16 | (0x20u * y) << 8);
+        uint64_t c[3] = { two ? c_om2(b0, BL1_PASS, 3, 3, 2, OM_IMAGE_READ) : c_om1(1, 3, 1, 2, 3, 3, 2, OM_IMAGE_READ),
+                          two ? c_combine2(f, f) : c_combine(15, 15, 31, 3, 7, 7, 7, 6), c_prim(0x11111100u, 0) };
+        pipe_run(3, c, 3, 0, 0, 4 << 2, 3 << 2, 1);
+        for (unsigned y = 0; y < 3; y++)
+            for (unsigned x = 0; x < 4; x++) {
+                unsigned sx = x, sy = y;
+                if (two) { if (x > 0) sx = x - 1; else { sx = 4; sy = y - 1; } }
+                if (two && x == 0 && y == 0) continue; /* the state before the primitive */
+                uint32_t mem = (0x10u + sy * 0x40u + sx * 8u) << 24 | (0x80u + sx) << 16 | (0x20u * sy) << 8;
+                CHECK_EQ(px32(x, y), mem | 0xE0u);
+            }
+    }
+}
+
+/* A triangle (lines 1..5, x 2..9, as test_rdp_1cycle_shade) with shade alpha
+   a0 + 24 * (x - 2) and the given modes; the 1-cycle runs are the baseline
+   (each pixel its own shade alpha). */
+static void shade_alpha_tri(const uint64_t *modes, unsigned n) {
+    int32_t v[4] = { 0, 0, 0, 20 << 16 }, dx[4] = { 0, 0, 0, 24 << 16 }, de[4] = { 0, 0, 0, 0 };
+    uint64_t w[12];
+    tri_words(w, 0x0C, 1, 6 << 2, 6 << 2, 1 << 2, PX(10), 0, PX(2), 0, PX(10), 0);
+    shade_words(w + 4, v, dx, de, de);
+    reset();
+    uint32_t a = 0x100;
+    put64(ram, a, c_image(0, 3, TW, TIMG)); a += 8;
+    put64(ram, a, c_scissor(0, 0, (TW - 1) << 2, TH << 2)); a += 8;
+    for (unsigned i = 0; i < n; i++, a += 8) put64(ram, a, modes[i]);
+    for (unsigned i = 0; i < 12; i++, a += 8) put64(ram, a, w[i]);
+    put64(ram, a, SYNC_FULL); a += 8;
+    run_list(0x100, a);
+}
+
+/* Wiki pipeline bug: "In the second cycle of 2-cycle mode, shade alpha is
+   read from the next pixel." Blender P = blend color (white), A = shade
+   alpha, M = fog (0), B = 1 - A, force_blend: the output is 255 * (A >> 3)
+   >> 5. 2-cycle (that blender in the second cycle) at x equals 1-cycle at
+   x + 1, and differs from 1-cycle at x (shade alpha steps 24 per pixel). */
+static void test_rdp_2cycle_shade_alpha_next_pixel(void) {
+    static const unsigned bl[4] = { 2, 2, 3, 0 };
+    unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+    uint64_t one[4] = { c_om1(2, 2, 3, 0, 3, 3, 2, OM_FORCE_BLEND), c_combine(15, 15, 31, 3, 7, 7, 7, 6),
+                        c_rgba(0x39, 0xFFFFFFFFu), c_rgba(0x38, 0) };
+    shade_alpha_tri(one, 4);
+    uint32_t base[8];
+    for (unsigned x = 2; x < 10; x++) {
+        base[x - 2] = px32(x, 3);
+        CHECK_EQ(base[x - 2] >> 24, (255u * ((20u + 24u * (x - 2)) >> 3)) >> 5);
+    }
+    uint64_t two[4] = { c_om2(BL0_PASS, bl, 3, 3, 2, OM_FORCE_BLEND), c_combine2(f, f), c_rgba(0x39, 0xFFFFFFFFu), c_rgba(0x38, 0) };
+    shade_alpha_tri(two, 4);
+    for (unsigned x = 2; x < 9; x++) {
+        CHECK_EQ(px32(x, 3), base[x - 1]);
+        CHECK_EQ(px32(x, 3) != base[x - 2], 1);
+    }
+}
+
+/* Wiki pipeline bug: "Alpha compare uses the output of the first combiner
+   cycle of the next pixel as the value to compare to the threshold." The
+   first cycle's alpha = shade alpha (20 + 24 * (x - 2)), the second's = 0,
+   threshold (blend alpha) 100: 1-cycle with alpha = shade alpha draws
+   x >= 6 (alpha 116); 2-cycle draws x >= 5 - and with the second cycle's
+   alpha 0 it would draw nothing if compared. */
+static void test_rdp_2cycle_alpha_compare_next_pixel(void) {
+    uint64_t one[3] = { c_om1(0, 0, 0, 0, 3, 3, 2, OM_ALPHA_COMPARE), c_combine(15, 15, 31, 3, 7, 7, 7, 4), c_rgba(0x39, 100) };
+    shade_alpha_tri(one, 3);
+    for (unsigned x = 2; x < 10; x++) CHECK_EQ(px32(x, 3) != 0, x >= 6);
+    unsigned f0[8] = { 15, 15, 31, 3, 7, 7, 7, 4 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 7 };
+    uint64_t two[3] = { c_om2(BL0_PASS, BL1_PASS, 3, 3, 2, OM_ALPHA_COMPARE), c_combine2(f0, f1), c_rgba(0x39, 100) };
+    shade_alpha_tri(two, 3);
+    for (unsigned x = 2; x < 10; x++) CHECK_EQ(px32(x, 3) != 0, x >= 5);
+}
+
+/* 2-cycle combiner inputs not emulated yet: TEX0/TEX1 (or LOD fraction) in
+   either cycle's equations count the primitive in not_drawn and draw
+   nothing; the same input where it can't affect the result (C with A = B)
+   draws. */
+static void test_rdp_2cycle_not_yet(void) {
+    unsigned plain[8] = { 15, 15, 31, 3, 7, 7, 7, 6 }, tex0[8] = { 1, 15, 3, 3, 7, 7, 7, 6 } /* (TEX0 - 0) * PRIM + PRIM */;
+    unsigned tex1a[8] = { 15, 15, 31, 7, 7, 7, 7, 2 }, harmless[8] = { 3, 3, 1, 3, 7, 7, 7, 6 };
+    const unsigned *cases[4][2] = { { tex0, plain }, { plain, tex0 }, { plain, tex1a }, { harmless, harmless } };
+    for (unsigned i = 0; i < 4; i++) {
+        uint64_t c[3] = { PASS_OM2, c_combine2(cases[i][0], cases[i][1]), c_prim(0x123456FFu, 0) };
+        pipe_run(3, c, 3, 0, 0, 2 << 2, 1 << 2, 0);
+        CHECK_EQ(rdp.not_drawn, i == 3 ? 0u : 1u);
+        CHECK_EQ(px32(0, 0) != 0, i == 3);
+    }
+}
+
+/* Gaps found by mutation testing (3c-2), one rule each (all from
+   angrylion's 2-cycle order; NOT FROM THE WIKI beyond the wiki's "next
+   pixel" rule):
+   - the alpha compare value treats a first-cycle alpha of 0xFF as 256 (as
+     the 1-cycle pixel alpha): coverage x alpha with the next pixel's
+     coverage 6 (right edge at 1.75): (256 * 6 + 4) >> 3 = 192, which passes
+     threshold 192 (255 would give 191);
+   - past the span's end the "next pixel" has no coverage: the span's last
+     pixel compares 0 and is dropped, even with coverage left in the
+     coverage buffer by an earlier primitive at that x;
+   - the alpha compare value gets the alpha dither of the pixel being drawn
+     (the next pixel's first cycle runs before the dither steps on):
+     100 + d >= 104 iff the magic-square value d >= 4;
+   - with AA a pixel needs any coverage, not the single sample (as 1-cycle):
+     a left edge at 3.25 still draws pixel 3 in both blender cycles;
+   - NOISE in the first cycle makes the noise generator run. */
+static void test_rdp_2cycle_mutation_gaps(void) {
+    /* 0xFF as 256, and the span's end */
+    unsigned fa[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+    uint64_t c1[6] = { PASS_OM, c_combine(15, 15, 31, 3, 7, 7, 7, 6), c_fillrect(0, 1 << 2, 8 << 2, 2 << 2), /* coverage at x 0..7 */
+                       c_om2(BL0_PASS, BL1_PASS, 3, 3, 2, OM_ALPHA_COMPARE | OM_ALPHA_CVG_SEL | OM_CVG_X_ALPHA),
+                       c_combine2(fa, fa), c_rgba(0x39, 192) };
+    uint64_t c1p[7] = { c1[0], c1[1], c_prim(0x123456FFu, 0), c1[2], c1[3], c1[4], c1[5] };
+    pipe_run(3, c1p, 7, 0, 0, (1 << 2) | 3, 1 << 2, 0);
+    CHECK_EQ(px32(0, 1) != 0, 1); /* the earlier rectangle */
+    CHECK_EQ(px32(0, 0) != 0, 1);
+    CHECK_EQ(px32(1, 0), 0);
+    /* alpha dither in the compare value */
+    static const uint8_t magic[16] = { 0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0 };
+    unsigned fd[8] = { 15, 15, 31, 3, 7, 7, 7, 3 };
+    uint64_t c2[4] = { c_om2(BL0_PASS, BL1_PASS, 0, 0, 2, OM_ALPHA_COMPARE), c_combine2(fd, fd), c_prim(0x80808064u, 0), c_rgba(0x39, 104) };
+    pipe_run(3, c2, 4, 0, 0, 4 << 2, 4 << 2, 0);
+    for (unsigned y = 0; y < 4; y++)
+        for (unsigned x = 0; x < 4; x++) CHECK_EQ(px32(x, y) != 0, magic[y * 4 + x] >= 4);
+    /* AA: any coverage */
+    uint64_t w[4];
+    tri_words(w, 0x08, 1, 1 << 2, 1 << 2, 0, PX(7), 0, PX(3) + 0x4000, 0, PX(7), 0);
+    reset();
+    uint32_t a = 0x100;
+    uint64_t pre[5] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2), c_om2(BL0_PASS, BL1_PASS, 3, 3, 2, OM_AA),
+                        c_combine2(fa, fa), c_prim(0x123456FFu, 0) };
+    for (unsigned i = 0; i < 5; i++, a += 8) put64(ram, a, pre[i]);
+    for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, w[i]);
+    put64(ram, a, SYNC_FULL); a += 8;
+    run_list(0x100, a);
+    CHECK_EQ(px32(3, 0) >> 8, 0x123456u);
+    /* NOISE in the first cycle */
+    unsigned fn0[8] = { 7, 8, 3, 7, 7, 7, 7, 6 }, fn1[8] = { 15, 15, 31, 0, 7, 7, 7, 6 };
+    uint64_t c3[3] = { PASS_OM2, c_combine2(fn0, fn1), c_prim(0xFFFFFFFFu, 0) };
+    pipe_run(3, c3, 3, 0, 0, 4 << 2, 4 << 2, 0);
+    unsigned distinct = 0;
+    for (unsigned i = 1; i < 16; i++) distinct += px32(i & 3, i >> 2) >> 24 != px32(0, 0) >> 24;
+    CHECK_EQ(distinct > 4, 1);
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -1371,4 +1654,11 @@ void run_rdp_tests(void) {
     RUN(test_rdp_1cycle_chroma_key);
     RUN(test_rdp_1cycle_not_yet);
     RUN(test_rdp_1cycle_mutation_gaps);
+    RUN(test_rdp_2cycle_combiner_vs_model);
+    RUN(test_rdp_2cycle_blender);
+    RUN(test_rdp_2cycle_memory_previous_pixel);
+    RUN(test_rdp_2cycle_shade_alpha_next_pixel);
+    RUN(test_rdp_2cycle_alpha_compare_next_pixel);
+    RUN(test_rdp_2cycle_not_yet);
+    RUN(test_rdp_2cycle_mutation_gaps);
 }

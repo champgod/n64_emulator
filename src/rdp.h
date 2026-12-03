@@ -12,8 +12,12 @@
  * (second-cycle configuration, chroma key), the blender (first-cycle
  * configuration), alpha compare, dithering, and 16/32-bit color image reads
  * and writes with coverage (including RDRAM's hidden bits).
- * Every other drawing command, cycle type and feature (textures, Z, 2-cycle,
- * COPY, 4/8-bit color images in 1-cycle) is parsed and counted in
+ * Step 3c-2: 2-cycle mode on the same stages (both combiner and blender
+ * cycles, no clamping between combiner cycles), with the pipeline overlap
+ * behind the wiki's 2-cycle bugs (memory color from the previous pixel;
+ * shade alpha and the alpha compare value from the next pixel).
+ * Every other drawing command, cycle type and feature (textures, Z, COPY,
+ * 4/8-bit color images in 1/2-cycle) is parsed and counted in
  * not_drawn, not drawn yet (later steps); for triangles the edge walker still
  * runs, so its spans can be inspected.
  *
@@ -101,6 +105,7 @@ typedef struct Rdp {
     /* Pipeline state that carries from pixel to pixel (hardware: COMBINED
        in 1-cycle mode reads the previous pixel's output, wiki RH#003) */
     RdpColor combined, pixel, shade, memory;
+    RdpColor blended;                 /* 2-cycle: the first blender cycle's result */
     int32_t noise, blender_shade_alpha;
     uint32_t rseed;                   /* noise generator (NOT FROM HARDWARE) */
     uint8_t cvgbuf[1024];             /* coverage masks of the current line */

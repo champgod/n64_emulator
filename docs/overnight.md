@@ -1011,3 +1011,53 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,429,211 checks, 0 failures.
 - nemu64-test: 46, unchanged (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3c-2: 2-cycle mode, no textures, no Z (2026-12-03)
+
+**Structure:**
+- The 1-cycle renderer was split into shared stages:
+  - shade_pixel;
+  - cc_eval, cc_final and cc_cycle0;
+  - bl_eq and bl_final;
+  - alpha_compare.
+- 1-cycle and 2-cycle are two orders of the same stages.
+- The 1-cycle suites pass unchanged. All 58 1-cycle mutants were re-targeted at the refactored code and rerun; results are below.
+
+**From the wiki:**
+- In 2-cycle the first cycle's combiner config feeds the second as COMBINED/COMBINED_ALPHA, with "no clamping occurring between combiner cycles".
+- Code 0 of the second blender cycle's P and M is the first cycle's output.
+- The field layouts of SET_COMBINE_MODE and SET_OTHER_MODES.
+- The four 2-cycle pipeline bugs (RDP_Commands, "Set Other Modes"). Three are tested directly:
+  - **Memory color from the previous pixel:** the first blender cycle outputs memory, and 2-cycle pixel x shows memory of x−1, where 1-cycle shows x.
+  - **Shade alpha in the second cycle from the next pixel:** 2-cycle at x equals 1-cycle at x+1, and differs from 1-cycle at x.
+  - **Alpha compare uses the next pixel's first-cycle alpha:** the drawn set shifts by one pixel against 1-cycle. The second cycle's alpha (0) is ignored.
+- **Fourth bug, untested:** memory coverage from the previous pixel isn't observable without Z. Memory coverage only reaches the blender as memory alpha in B, and with Z off blshiftb = 4 forces that weight to 3. To revisit with Z.
+
+**From angrylion (render_spans_2cycle_notex), NOT FROM THE WIKI:**
+- The first blender cycle never divides: it is P·A + M·(B+1) >> 5, even on AA edge pixels.
+- The first blender cycle can't pass P untouched. The tests' pass setting is A = 0, M = pixel, B = 1, giving M·32 >> 5 = M.
+- The alpha compare value treats 0xFF as 256, as 1-cycle's pixel alpha does.
+- The alpha compare value gets the dither of the pixel being drawn, not the next pixel's.
+- Past the span's end the "next pixel" has no coverage. With coverage-as-alpha, the span's last pixel then compares 0.
+- The first pixel of a line's memory color is the last pixel the previous line processed: the uncovered pixel under an exclusive right edge.
+
+**Not modelled:** rejected-pixel hidden-bit writes (as in 3c-1).
+
+**Test history:** the 3a FILL-rectangle and 3b "not fill mode" tests covered 2-cycle and COPY as not drawn. Now that 2-cycle draws, they cover COPY only, with history comments. The check count fell 521 from that.
+
+**Tests (7 new suites):**
+- The combiner against the wiki model: 600 random both-cycle configurations. In at least 30, clamping between cycles would change the result.
+- The blender: both cycles exact, and the first cycle not dividing.
+- The three pipeline bugs.
+- The texture "not yet" cases for either cycle.
+- Gaps found by mutation.
+
+**Test mistakes caught along the way** (mine, none in the implementation):
+- RGB D in cycle 0 drew 8 & 7 = 0, which is COMBINED (D's zero is 7).
+- The texture case had C = 0, so the texture couldn't affect the result.
+
+**Mutation check:** 21 2-cycle mutants. 5 survived the first run; tests were added for each, and all 21 are now caught.
+- The 1-cycle mutants were re-targeted at the refactored code: 58 of 58 caught.
+- Unit tests: 4,430,393 checks, 0 failures.
+- nemu64-test: 46, unchanged (cache only).
+- Dillon's: 26 of 26.
