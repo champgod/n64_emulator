@@ -369,3 +369,26 @@ Uncertainties / not from the manual (COP1):
 7. **FCR0 Rev field**: not given; 0.
 8. **Overflow on CVT.S.D** follows Table 8-1 like arithmetic (O and I,
    result by rounding mode). Underflow there follows the same E / flush rule.
+
+## Community test ROMs: Dillon's n64-tests (2026-12-03)
+
+Harness: `tools/romtest.c`, run with `make romtest ROMS="dir/*.z64"`. Minimal
+bus (8 MiB RDRAM, cart, instant PI DMA, PIF RAM, other MMIO ignored); boot
+skipped as the suite's README describes for young emulators (copy cart
+0x1000..+1 MiB to RDRAM 0x1000, start at the header entry). Pass = r30
+becomes -1. ROMs from github.com/Dillonb/n64-tests releases ("latest"),
+kept outside the repo.
+
+Result: 24 of 26 pass (addiu, addu, and, andi, basic, daddiu, dsll, dsll32,
+dsllv, dsra32, nor, or, ori, sll, sllv, slt, slti, sltiu, sltu, srl, srlv,
+subu, xor, xori). **sra and srav fail.**
+
+Cause (checked against all case data of the suite: 96,000 SRA and 160,000
+SRAV cases): the expected values match `sext32(low32((int64)rt >> s))` in
+every case, i.e. the 64-bit register is shifted, so bits 63:32 of rt reach
+the result. The manual (pp.509-510) says `temp <- (GPR[rt]31)^s ||
+GPR[rt]31...s`, which is what the core does. The two agree whenever rt is a
+sign-extended 32-bit value and differ otherwise (Group 1 uncertainty #3).
+Existing test `test_alu.c:310` (SRAV by 31 of 0x0000000080000000 -> all
+ones) encodes the manual's result; hardware per the suite gives 1.
+Not changed: waiting for a decision (manual vs hardware).
