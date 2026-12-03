@@ -894,3 +894,43 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,417,249 checks, 0 failures.
 - Dillon's: 26 of 26.
 - nemu64-test: **Failed 46 of 4637**, down from 53. All 6 RDP tests and "RSP STATUS: start-valid" (both values) fixed, no new failures. The remaining 46 are all CPU cache tests: CACHE ops and cache-line behavior, never in scope so far.
+
+## RDP step 3b: triangle edge walker, FILL-mode triangles (2026-12-03)
+
+**Sources:**
+- Encoding: wiki "Fill Triangle". All 8 commands; the shade, texture and depth words are parsed and skipped.
+- The wiki doesn't give the edge walker's exact pixel rules, and nemu64-test's triangle tests are behind its `experimental_rdp` feature (not in the ROM). So the walker follows **angrylion-rdp-plus** (`rdp/rasterizer.c`, `edgewalker_for_prims` and `render_spans_fill`), the hardware-derived reference, as ares was for the vector unit.
+
+**Implemented:**
+- Edges are walked in quarter-scanline steps from floor(yh). The minor edge switches to xl/dxldy at ym (wiki).
+- x is clamped to the scissor in 1/8 pixels, with the sticky bit and the over/under flags. Crossing is tested at quarter-pixel precision.
+- Subscanlines are valid in [max(yh, scissor top), min(yl, scissor bottom)), using bits 13/12 of yl/yh.
+- A line is drawn if any subscanline is valid, the edges are not all over or all under the scissor, and the line has the field/keep-odd parity. Its pixels run from the major edge's extreme to the minor edge's.
+- In FILL mode spans are filled with the fill color through the same pixel writer as rectangles. Angrylion also picks the 16-bit half by address, matching my 3a choice.
+- In other cycle types the walker runs (spans are kept in `rdp.span` for later steps) and the triangle is counted in `not_drawn`.
+
+**NOT FROM THE WIKI / uncertainties:**
+- Not modelled: the FILL-mode "crash" cases (image read, Z enabled) and the wiki's hazard that right-major triangles in FILL mode may deadlock. They are drawn like any other triangle.
+- **Source disagreement, rectangle vs triangle:**
+  - The wiki says FILL_RECTANGLE is internally a left-major triangle. Through the walker:
+    - a rectangle whose left edge, clamped to the scissor, is at or right of the scissor's right edge (the rectangle lies only in the last, inclusive, column, or the scissor has zero width) draws nothing;
+    - by angrylion's handling of a fractional lower-right corner, it is rounded down.
+  - The wiki's own rectangle description instead says lower-right is rounded up and the column is drawn.
+  - FILL_RECTANGLE keeps following the wiki's description (3a). Test `test_rdp_rect_vs_triangle_last_column_not_from_wiki` documents the difference. No hardware evidence either way.
+
+**Tests (tests/test_rdp.c, 12 new suites):**
+- Hand-derived pixel grids: left- and right-major staircases, the ym switch, crossed edges (including crossing inside one pixel at quarter precision), and far edges (x < 0, x > 1024 px, yl beyond line 1024, a slope of 5000 px/line).
+- The wiki's rectangle ≡ triangle equivalence, on 300 random integer rectangles and scissors.
+- An independent plain-arithmetic model of the walker's rules against the implementation, on 3000 random triangles: random scissor, field mode, flat tops and bottoms, far vertices. 1319 of them draw something and 331 are clipped.
+- Field mode, the extra words (0x08–0x0F identical), non-FILL modes, subscanline samples and the sticky bit.
+
+**A test-harness bug I made and fixed before committing:** the model test's failure diagnostic reset its mismatch counter before the CHECK, so for a while that test could not fail. Mutation testing exposed it. Fixed; the real code passes the working test.
+
+**Mutation check:** 33 mutants in total (28 in a first run, the survivors and uncompilable ones rewritten into a second run of 15, plus 2 new); all caught but one.
+- First run: 6 survived (field widths, crossing, sign, last line, ylfar). The new tests above now catch all of them except ylfar.
+- That survivor, "ylfar no extension", is equivalent: the extra line it walks is past the clipped bottom, all its subscanlines are invalid, and spans are reset before each walk.
+
+**Results:**
+- Unit tests: 4,425,262 checks, 0 failures.
+- nemu64-test: 46 failures, unchanged and all CPU cache tests.
+- Dillon's: 26 of 26.

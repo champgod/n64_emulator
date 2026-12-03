@@ -4,14 +4,20 @@
  *
  * Step 3a: the interface, command parsing for every command (lengths per the
  * wiki), SYNC_FULL, and FILL-mode rectangles (SET_COLOR_IMAGE, SET_SCISSOR,
- * SET_OTHER_MODES cycle type, SET_FILL_COLOR, FILL_RECTANGLE). Every other
- * drawing command and every other cycle type is parsed and counted in
- * not_drawn, not drawn yet (later steps).
+ * SET_OTHER_MODES cycle type, SET_FILL_COLOR, FILL_RECTANGLE).
+ * Step 3b: the triangle edge walker (all eight triangle commands; the
+ * shade/texture/depth words are parsed but not used yet), drawn in FILL mode.
+ * Every other drawing command and every other cycle type is parsed and
+ * counted in not_drawn, not drawn yet (later steps); for triangles the edge
+ * walker still runs, so its spans can be inspected.
  *
  * Sources, in order: n64brew wiki "Reality Display Processor/Interface" and
  * "Reality Display Processor/Commands"; nemu64-test's RDP tests (hardware)
- * where the wiki is silent. Choices the sources do not settle are marked
- * NOT FROM THE WIKI and listed in docs/overnight.md ("RDP").
+ * where the wiki is silent. The wiki gives the triangle encoding but not the
+ * edge walker's exact rules: those follow angrylion-rdp-plus
+ * (rdp/rasterizer.c, edgewalker_for_prims), the hardware-derived reference,
+ * as ares was for the RSP vector unit. Choices the sources do not settle are
+ * marked NOT FROM THE WIKI and listed in docs/overnight.md ("RDP").
  */
 #ifndef RDP_H
 #define RDP_H
@@ -34,6 +40,20 @@ typedef struct RdpBus {
     void (*interrupt)(void *ctx); /* SYNC_FULL: raise the MI DP interrupt */
 } RdpBus;
 
+/* One scanline as produced by the edge walker (angrylion's span): the pixel
+   range lx..rx (left-major: rx..lx), whether the line is drawn, and per
+   subscanline the major/minor edge in 1/8 pixels (bit 0 sticky: the edge
+   has a fraction below 1/8) and whether the subscanline is outside the
+   primitive. */
+typedef struct RdpSpan {
+    int32_t lx, rx;
+    int valid;
+    int32_t majorx[4], minorx[4];
+    int invalid[4];
+} RdpSpan;
+
+#define RDP_SPANS 1025 /* scanlines 0..1023, plus one the walker may touch */
+
 typedef struct Rdp {
     const RdpBus *bus;
     /* Interface */
@@ -53,6 +73,8 @@ typedef struct Rdp {
     uint64_t other_modes;
     uint32_t fill_color;
     uint64_t not_drawn;   /* drawing commands not emulated yet */
+    RdpSpan span[RDP_SPANS]; /* spans of the last triangle */
+    int32_t span_y0, span_y1; /* scanlines handed to the span renderer */
     uint64_t commands;    /* commands executed */
 } Rdp;
 
