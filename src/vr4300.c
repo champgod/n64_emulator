@@ -87,7 +87,9 @@ static void div_signed(uint64_t a, uint64_t b, uint64_t mask, uint64_t sign,
 }
 
 /*
- * NOT FROM THE MANUAL. The manual states only that the result is undefined when
+ * DIV by zero follows Appendix B.1.6 (see the DIV case). For DIVU, DDIV and
+ * DDIVU that table gives nothing, so the following is NOT FROM THE MANUAL.
+ * The instruction pages state only that the result is undefined when
  * the divisor is zero, and that no exception occurs. C division by zero is
  * undefined behaviour, so a value must be chosen. This uses the result of the
  * divide algorithm with a zero divisor (every quotient bit set, remainder =
@@ -305,10 +307,14 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     }
     case 0x1A: { /* DIV (32-bit, signed) */
         uint64_t q, r;
-        if (b32 == 0)
-            divide_by_zero(a32, 1, 0xFFFFFFFFu, 0x80000000u, &q, &r);
-        else
+        if (b32 == 0) {
+            /* Appendix B.1.6 (p.631), VR4300 row: Lo = 0x7FFFFFFF if the
+               dividend >= 0, 0x80000001 if < 0; Hi = dividend. */
+            q = (a32 & 0x80000000u) ? 0x80000001u : 0x7FFFFFFFu;
+            r = a32;
+        } else {
             div_signed(a32, b32, 0xFFFFFFFFu, 0x80000000u, &q, &r);
+        }
         cpu->lo = sext32((uint32_t)q);
         cpu->hi = sext32((uint32_t)r);
         return VR4300_OK;

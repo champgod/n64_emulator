@@ -24,7 +24,8 @@ explicit request, before the "never push" instruction arrived. Nothing pushed
 since.
 
 Uncertainties:
-1. Divide by zero: manual says result undefined, no exception. Chosen values
+1. Divide by zero: [UPDATED later: DIV now uses Appendix B.1.6, see the
+   "Group 1 correction" section] manual says result undefined, no exception. Chosen values
    (quotient -1 / +1 for negative signed dividend, remainder = dividend) are
    NOT from the manual and not hardware-verified. Isolated in
    `divide_by_zero()`; tests in `test_div_by_zero_not_from_manual`.
@@ -256,3 +257,34 @@ Uncertainties / choices:
     signal described for them. CP0 hazards (Chapter 19) not modelled.
 12. Watch: only WatchLo.PAddr0 (PA 31:3) is compared; WatchHi.PAddr1 is
     stored but "invalid" on the VR4300 (32-bit PA).
+
+---
+
+## Group 1 correction: DIV by zero now from the manual (Appendix B.1.6)
+
+While reading for the FPU phase I found Appendix B.1.6 "Integer Zero
+Division" (p.631). It gives the VR4300's results:
+
+| Dividend | Lo         | Hi       |
+|----------|------------|----------|
+| >= 0     | 0x7FFFFFFF | Dividend |
+| < 0      | 0x80000001 | Dividend |
+
+(The same table's VR4400 row is 0xFFFFFFFF / 0x00000001, which is what my
+group 1 guess had produced.) DIV now follows the VR4300 row (values held
+sign-extended: Lo = 0x000000007FFFFFFF or 0xFFFFFFFF80000001).
+
+Test change, recorded in full because it changes committed assertions:
+the three DIV lines in `test_div_by_zero_not_from_manual` asserted the old
+guessed Lo values (-1, +1, -1). They moved to a new
+`test_div_by_zero_appendix_b` with the manual's values, plus four more
+boundary cases (dividend 0, 0x7FFFFFFF, 0x80000000, -1). Nothing was removed
+or loosened: every case still checks HI, LO and all GPRs exactly. Mutation
+check: putting back the old -1/+1 values fails 7 checks.
+
+Still NOT from the manual: DIVU, DDIV, DDIVU by zero. The table is
+labelled by signed dividend with 32-bit values, and it is not clear it
+applies to them. They keep the old choices (`divide_by_zero()`).
+
+Note: I can't verify hardware. If you have hardware test results that
+disagree with Appendix B.1.6, the change is one `if` in the DIV case.

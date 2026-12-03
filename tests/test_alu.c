@@ -431,13 +431,25 @@ static void test_ddivu(void) { /* p.414 */
     muldiv(F_DDIVU, 0x8000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0);
 }
 
+/* DIV by zero: Appendix B.1.6 (p.631), VR4300 row: Lo = 0x7FFFFFFF for a
+   dividend >= 0, 0x80000001 for a dividend < 0, Hi = dividend (each held
+   sign-extended). History: until the FPU phase these three DIV cases lived in
+   test_div_by_zero_not_from_manual with guessed Lo values -1 / +1 (which are
+   the table's VR4400 row); found the appendix and replaced them. */
+static void test_div_by_zero_appendix_b(void) {
+    muldiv(F_DIV, 5, 0, 5, 0x7FFFFFFF);
+    muldiv(F_DIV, 0xFFFFFFFFFFFFFFFBull, 0, 0xFFFFFFFFFFFFFFFBull, 0xFFFFFFFF80000001ull);
+    muldiv(F_DIV, 7, 0xFFFFFFFF00000000ull, 7, 0x7FFFFFFF); /* rt31..0 == 0 */
+    muldiv(F_DIV, 0, 0, 0, 0x7FFFFFFF);                      /* 0 is ">= 0" */
+    muldiv(F_DIV, 0x7FFFFFFF, 0, 0x7FFFFFFF, 0x7FFFFFFF);
+    muldiv(F_DIV, 0xFFFFFFFF80000000ull, 0, 0xFFFFFFFF80000000ull, 0xFFFFFFFF80000001ull);
+    muldiv(F_DIV, 0xFFFFFFFFFFFFFFFFull, 0, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFF80000001ull);
+}
+
 /* Manual: result undefined, no exception. Only the "no exception, no GPR
    change, no crash" part is from the manual; the HI/LO values pin the chosen
    behaviour in vr4300.c:divide_by_zero() so any change is deliberate. */
 static void test_div_by_zero_not_from_manual(void) {
-    muldiv(F_DIV, 5, 0, 5, 0xFFFFFFFFFFFFFFFFull);
-    muldiv(F_DIV, 0xFFFFFFFFFFFFFFFBull, 0, 0xFFFFFFFFFFFFFFFBull, 1);
-    muldiv(F_DIV, 7, 0xFFFFFFFF00000000ull, 7, 0xFFFFFFFFFFFFFFFFull); /* rt31..0 == 0 */
     muldiv(F_DIVU, 0xFFFFFFFF80000000ull, 0, 0xFFFFFFFF80000000ull, 0xFFFFFFFFFFFFFFFFull);
     muldiv(F_DDIV, 5, 0, 5, 0xFFFFFFFFFFFFFFFFull);
     muldiv(F_DDIV, 0x8000000000000000ull, 0, 0x8000000000000000ull, 1);
@@ -593,6 +605,7 @@ void run_alu_tests(void) {
     RUN(test_divu);
     RUN(test_ddiv);
     RUN(test_ddivu);
+    RUN(test_div_by_zero_appendix_b);
     RUN(test_div_by_zero_not_from_manual);
     RUN(test_hilo_moves);
     RUN(test_r0_is_zero);
