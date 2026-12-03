@@ -1405,6 +1405,29 @@ static Vr4300Result exec_fp_op(Vr4300 *cpu, uint32_t instr) {
     return fp_commit(cpu, FX_E, 0, 0, FMT_S, 0); /* unimplemented operation */
 }
 
+/*
+ * NOT FROM THE MANUAL. COP2 instructions with CU2 = 1 (the manual describes
+ * only CU2 = 0). Behaviour from nemu64-test (cop_unusable: COP2Usable*,
+ * COP2MFCBehavior, run on hardware) and the ares emulator: one 64-bit latch;
+ * MTC2/DMTC2/CTC2 store GPR[rt] (all 64 bits), MFC2/CFC2 return it
+ * sign-extended from bit 31, DMFC2 returns all 64 bits; every other COP2
+ * encoding raises Reserved Instruction with Cause.CE = 2. LWC2/LDC2/SWC2/SDC2
+ * with CU2 = 1 are poorly understood on hardware: left unimplemented.
+ */
+static Vr4300Result exec_cop2_usable(Vr4300 *cpu, uint32_t instr) {
+    unsigned rt = RT(instr);
+    if (OP(instr) != 0x12)
+        return VR4300_UNIMPLEMENTED;
+    switch (RS(instr)) {
+    case 0x00: case 0x02: set_gpr(cpu, rt, sext32((uint32_t)cpu->cop2_latch)); return VR4300_OK;
+    case 0x01: set_gpr(cpu, rt, cpu->cop2_latch); return VR4300_OK;
+    case 0x04: case 0x05: case 0x06: cpu->cop2_latch = cpu->gpr[rt]; return VR4300_OK;
+    default:
+        cpu->exc_ce = 2;
+        return raise(cpu, VR4300_EXC_RI);
+    }
+}
+
 static int cp1_usable(Vr4300 *cpu) {
     if (cpu->cp0_status & VR4300_STATUS_CU1)
         return 1;
@@ -1491,6 +1514,8 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
     uint64_t a = cpu->gpr[rs];
     uint16_t imm = IMM(instr);
     Vr4300Result res;
+
+    cpu->exc_ce = 0; /* see take_exception: CE is written on every exception */
 
     switch (OP(instr)) {
     case 0x00:
@@ -1599,9 +1624,18 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
     case 0x31: case 0x35: case 0x39: case 0x3D: /* LWC1, LDC1, SWC1, SDC1 */
         res = exec_cop1_mem(cpu, instr);
         break;
+    case 0x12: case 0x32: case 0x36: case 0x3A: case 0x3E: /* COP2, LWC2, LDC2, SWC2, SDC2 */
+        /* 6.4.12: CU2 = 0 -> Coprocessor Unusable, CE = 2. The VR4300 has no
+           CP2; what these do with CU2 = 1 is not described: not modelled. */
+        if (!(cpu->cp0_status & VR4300_STATUS_CU2)) {
+            cpu->exc_ce = 2;
+            res = raise(cpu, VR4300_EXC_CPU);
+        } else {
+            res = exec_cop2_usable(cpu, instr);
+        }
+        break;
     default:
-        /* COP2 and LWC2/SWC2/LDC2/SDC2: the VR4300 has no CP2; not modelled. */
-        res = VR4300_UNIMPLEMENTED;
+        res = VR4300_UNIMPLEMENTED; /* every primary opcode is handled above */
         break;
     }
     return res;
@@ -1614,6 +1648,7 @@ static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {
 
     cpu->in_delay_slot = saved_next_ds;
     cpu->bus = bus;
+    cpu->exc_ce = 0; /* interrupts and fetch errors: CE = 0 */
 
     /* Interrupts are sampled at the instruction boundary (6.4.18): the
        instruction at pc is not executed and EPC will point at it. */
@@ -1664,8 +1699,11 @@ void vr4300_take_exception(Vr4300 *cpu) {
     uint64_t offset = 0x180;
 
     cause |= (uint32_t)cpu->exc_code << VR4300_CAUSE_EXC_SHIFT;
-    if (cpu->exc_code == VR4300_EXC_CPU)
-        cause = (cause & ~VR4300_CAUSE_CE_MASK) | ((uint32_t)cpu->exc_ce << VR4300_CAUSE_CE_SHIFT);
+    /* CE: the manual defines it only for Coprocessor Unusable ("undefined"
+       otherwise). NOT FROM THE MANUAL: hardware writes it on every exception,
+       0 unless a coprocessor is involved (nemu64-test exception tests expect
+       CE = 0; ares does the same). */
+    cause = (cause & ~VR4300_CAUSE_CE_MASK) | ((uint32_t)cpu->exc_ce << VR4300_CAUSE_CE_SHIFT);
 
     if (!exl_was_set) {
         /* cpu->pc is the faulting instruction (see vr4300_step). */

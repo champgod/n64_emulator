@@ -52,5 +52,6 @@ void run_ldst_tests(void);
 void run_system_tests(void);
 void run_cop0_tests(void);
 void run_fpu_tests(void);
+void run_n64sys_tests(void);
 
 #endif

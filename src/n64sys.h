@@ -1,0 +1,92 @@
+/*
+ * Minimal N64 system around the VR4300: memory map, RCP interface registers,
+ * DMA engines, MI interrupts and an HLE of the PIF boot step.
+ *
+ * Reference for everything here is the n64brew wiki (memory map, RCP
+ * register descriptions) and libdragon's IPL3 sources, not the NEC VR4300
+ * manual, which does not cover the RCP. Behaviour that is simplified or
+ * uncertain is listed in docs/overnight.md ("System layer").
+ *
+ * Not emulated: RSP execution, RDP, audio, joybus/controllers, caches,
+ * cycle-accurate DMA timing (all DMAs complete instantly).
+ */
+#ifndef N64SYS_H
+#define N64SYS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "vr4300.h"
+
+#define N64_RDRAM_SIZE 0x800000u /* 8 MiB (expansion pak fitted) */
+
+/* MI_INTERRUPT / MI_MASK bits */
+enum { N64_MI_SP = 0x01, N64_MI_SI = 0x02, N64_MI_AI = 0x04, N64_MI_VI = 0x08,
+       N64_MI_PI = 0x10, N64_MI_DP = 0x20 };
+
+/* SP_STATUS read bits */
+#define N64_SP_HALTED   0x001u
+#define N64_SP_BROKE    0x002u
+#define N64_SP_SSTEP    0x020u
+#define N64_SP_INTBREAK 0x040u
+
+/* PCLOCKs per VI line (NTSC, H_SYNC 3093 quarter pixels at 48.68 MHz VI
+   clock, CPU at 93.75 MHz: about 1490). Approximate. */
+#define N64_PCLOCKS_PER_VI_LINE 1490u
+
+typedef void (*N64TextOut)(void *ctx, const char *text, size_t len);
+
+typedef struct N64Sys {
+    Vr4300 cpu;
+    Vr4300Bus bus;
+
+    uint8_t *rdram;      /* N64_RDRAM_SIZE bytes */
+    uint8_t spmem[0x2000]; /* DMEM 0x0000-0x0FFF, IMEM 0x1000-0x1FFF */
+    const uint8_t *rom;
+    size_t rom_size;
+    uint8_t pif_ram[64];
+    uint8_t isv_buf[0x200]; /* ISViewer buffer at cart 0x03FF0020 */
+
+    /* SP interface (0x04040000) */
+    uint32_t sp_mem_addr, sp_dram_addr, sp_rd_len, sp_wr_len, sp_status, sp_semaphore, sp_pc;
+    /* DP command (0x04100000) */
+    uint32_t dpc_start, dpc_end, dpc_current, dpc_status;
+    /* MI (0x04300000) */
+    uint32_t mi_mode, mi_intr, mi_mask;
+    /* VI (0x04400000), 14 registers; vi[4] is V_CURRENT */
+    uint32_t vi[14];
+    uint32_t vi_line_clock;
+    /* AI (0x04500000) */
+    uint32_t ai[6];
+    /* PI (0x04600000) */
+    uint32_t pi_dram, pi_cart, pi_rd_len, pi_wr_len, pi_dom[8];
+    /* RI (0x04700000) */
+    uint32_t ri[8];
+    /* SI (0x04800000) */
+    uint32_t si_dram;
+
+    N64TextOut text_out; /* ISViewer output; may be NULL */
+    void *text_ctx;
+    uint64_t unmapped_accesses; /* reads/writes to addresses nothing answers */
+} N64Sys;
+
+/* Set up the system with a cartridge image (big-endian .z64, kept by
+   reference). Returns 0 on success, -1 if RDRAM cannot be allocated. */
+int n64sys_init(N64Sys *sys, const uint8_t *rom, size_t rom_size);
+void n64sys_free(N64Sys *sys);
+
+/*
+ * HLE of the PIF boot ROM (IPL1/IPL2) for a cold boot of an NTSC cartridge:
+ * copy cart 0x40..0xFFF to DMEM 0x40, CPU register and CP0 state as IPL2
+ * leaves it, PC = 0xA4000040. RI_SELECT is set nonzero so that IPL3 skips
+ * RDRAM initialisation (as the libdragon/nemu64-test READMEs suggest).
+ */
+void n64sys_hle_boot(N64Sys *sys);
+
+/* Execute one CPU instruction (taking any exception) and advance the VI. */
+Vr4300Result n64sys_step(N64Sys *sys);
+
+/* Advance the VI line counter by n PClocks (VI interrupt on V_INTR). */
+void n64sys_tick(N64Sys *sys, uint32_t pclocks);
+
+#endif

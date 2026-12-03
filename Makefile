@@ -4,14 +4,14 @@ CFLAGS  := -std=c11 -g -O1 \
            -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 LDFLAGS := -fsanitize=address,undefined
 
-SRC   := src/vr4300.c
-TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c tests/test_ldst.c tests/test_system.c tests/test_cop0.c tests/test_fpu.c
+SRC   := src/vr4300.c src/n64sys.c
+TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c tests/test_ldst.c tests/test_system.c tests/test_cop0.c tests/test_fpu.c tests/test_n64sys.c
 
-.PHONY: test clean romtest
+.PHONY: test clean romtest systemtest
 test: build/tests
 	./build/tests
 
-build/tests: $(SRC) $(TESTS) src/vr4300.h tests/test.h tests/testmem.h
+build/tests: $(SRC) $(TESTS) src/vr4300.h src/n64sys.h tests/test.h tests/testmem.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) $(TESTS) $(LDFLAGS) -o $@
 
@@ -19,9 +19,17 @@ build/tests: $(SRC) $(TESTS) src/vr4300.h tests/test.h tests/testmem.h
 romtest: build/romtest
 	./build/romtest $(ROMS)
 
-build/romtest: $(SRC) tools/romtest.c src/vr4300.h
+build/romtest: $(SRC) tools/romtest.c src/vr4300.h src/n64sys.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) tools/romtest.c $(LDFLAGS) -o $@
+
+# nemu64-test (not in the repo): make systemtest ROM=path/n64-systemtest.z64
+systemtest: build/systemtest
+	./build/systemtest $(ROM)
+
+build/systemtest: $(SRC) tools/systemtest.c src/vr4300.h src/n64sys.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(SRC) tools/systemtest.c $(LDFLAGS) -o $@
 
 clean:
 	rm -rf build

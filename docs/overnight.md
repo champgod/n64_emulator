@@ -400,3 +400,60 @@ comment giving the history; 8 new SRA/SRAV checks added, each failing under
 the manual's formula (restoring the manual formula: SRA 4 failures, SRAV 3).
 Re-run: unit tests 144,025 checks, 0 failures; ROMs 26 of 26 pass.
 Group 1 uncertainty #3 is resolved by this.
+
+## System layer and nemu64-test bring-up (2026-12-03)
+
+User approved running nemu64-test (successor of n64-systemtest, MIT,
+github.com/thelemmy/nemu64-test). ROM: CI artifact "n64-systemtest-base-z64"
+of commit b50495d (2026-11-16), kept outside the repo.
+
+Built:
+- `src/n64sys.c/.h`: memory map (8 MiB RDRAM; >8 MiB reads 0, no mirroring;
+  SP DMEM/IMEM mirrored every 8 KiB), MI (mode, version 0x02020102,
+  interrupt/mask -> CPU Int0), SP registers and DMA (length rounding,
+  count/skip, wrap within the 4 KiB bank, length reads back 0xFF8),
+  semaphore, SP_STATUS bit pairs, PI DMA (instant, PI interrupt), PI open
+  bus past the ROM, RI/AI/DP stubs, SI DMA and PIF RAM, VI line counter
+  with V_INTR interrupt, ISViewer port, HLE of the PIF boot (IPL2 end state
+  from libdragon's boot sources; Status 0x34000000, Config 0x7006E463).
+- `tools/systemtest.c` (`make systemtest ROM=...`): boots the ROM, lets its
+  own exception handlers run, prints the ISViewer output.
+- `tests/test_n64sys.c`: 416 checks. Mutation check: 17 planted bugs; 15
+  caught at first, 2 survived because of weak test data (RDRAM >8 MiB read
+  of an all-zero area; MI_MASK set+clear on an already-set bit). Test data
+  strengthened; both caught now, plus 2 more variants.
+Sources: n64brew wiki register descriptions, libdragon IPL3 sources,
+nemu64-test README. NOT the NEC manual (it does not cover the RCP).
+
+Simplifications / uncertainties (system layer):
+1. All DMAs complete instantly; no busy/full states.
+2. RSP not emulated: starting it (clearing halt) acts as an immediate
+   BREAK (halted + broke, SP interrupt if interrupt-on-break). RSP tests
+   therefore fail instead of hanging.
+3. RDP not emulated: writing DPC_END sets CURRENT = END and raises the DP
+   interrupt.
+4. No joybus processing in PIF RAM (no controllers).
+5. A CPU write to PIF RAM raises the SI interrupt (libdragon's si_wait
+   comment implies it); CPU reads do not.
+6. Sub-word writes to RCP registers put the value in its byte lane of a
+   32-bit write (hardware bus behaviour not modelled exactly).
+7. VI timing is approximate (1490 PClocks per line, progressive count).
+8. MI_MASK / SP_STATUS with both set and clear bits of a pair: no change.
+
+CPU changes needed to get through the suite:
+- COP2 / LWC2 / LDC2 / SWC2 / SDC2 with CU2 = 0 now raise Coprocessor
+  Unusable with CE = 2 (manual 6.4.12). Before, the core returned
+  "unimplemented". `test_unimplemented_groups` placeholder moved to LDC2
+  with CU2 = 1 (history in a comment); new `test_cop2_unusable`.
+- NOT FROM THE MANUAL (manual silent): COP2 with CU2 = 1 uses a 64-bit
+  latch (MTC2/DMTC2/CTC2 write, MFC2/CFC2 read sign-extended, DMFC2 read
+  64 bits); other COP2 encodings raise RI with CE = 2. From nemu64-test's
+  hardware expectations and the ares emulator. LWC2-family with CU2 = 1
+  still unimplemented (poorly understood on hardware).
+- NOT FROM THE MANUAL (manual: CE "undefined" except for CpU): Cause.CE is
+  now written on every exception, 0 unless a coprocessor is involved
+  (nemu64-test expects CE = 0; ares does the same). Before, it kept its
+  old value.
+
+First complete run: "Base: Failed 592 of 4637 tests (87% success rate)".
+Triage in the next section.

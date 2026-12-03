@@ -15,6 +15,8 @@ int main(void) {
     run_cop0_tests();
     printf("COP1: floating point\n");
     run_fpu_tests();
+    printf("System layer: memory map, MI, SP/PI/SI DMA, VI, ISViewer, HLE boot\n");
+    run_n64sys_tests();
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

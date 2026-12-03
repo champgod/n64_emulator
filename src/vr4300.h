@@ -93,6 +93,7 @@ enum {
 #define VR4300_STATUS_RP        (1u << 27)
 #define VR4300_STATUS_CU0       (1u << 28)
 #define VR4300_STATUS_CU1       (1u << 29)
+#define VR4300_STATUS_CU2       (1u << 30)
 #define VR4300_STATUS_RFU       ((1u << 23) | (1u << 19)) /* "must be written as zeroes" */
 
 typedef enum {
@@ -153,7 +154,8 @@ typedef struct {
     int next_in_delay_slot; /* next instruction will be in a branch delay slot */
 
     int exc_code;       /* valid when the last execute/step returned VR4300_EXCEPTION */
-    int exc_ce;         /* coprocessor number for Coprocessor Unusable */
+    int exc_ce;         /* Cause.CE for the exception being raised (0 unless set) */
+    uint64_t cop2_latch; /* NOT FROM THE MANUAL: COP2 transfer latch (CU2 = 1), see vr4300.c */
     uint64_t bad_vaddr; /* CP0 BadVAddr: faulting address for address errors */
 
     /* CP0 registers used by exception processing (others in cp0_other). */

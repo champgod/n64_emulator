@@ -579,9 +579,82 @@ static void test_unimplemented_groups(void) {
        History: was J (until group 2), then LW and SYSCALL (until group 3),
        then COP1 and TLBWI 0x42000002 (until the COP0 phase), then COP1
        0x44000000 and LWC1 0xC4000000 (until the FPU phase). */
-    fresh(ST_KERNEL);
-    CHECK_EQ(vr4300_execute(&cpu, 0x48000000u), VR4300_UNIMPLEMENTED);
+    /* Since the system-layer step these need CU2 = 1: with CU2 = 0 they raise
+       Coprocessor Unusable (6.4.12), tested in test_cop2_unusable below.
+       MFC2 0x48000000 was checked here until the COP2 latch was added; now
+       LDC2 0xD8000000 (still unimplemented with CU2 = 1). */
+    fresh(ST_KERNEL | VR4300_STATUS_CU2);
+    CHECK_EQ(vr4300_execute(&cpu, 0xD8000000u), VR4300_UNIMPLEMENTED);
     CHECK_EQ(vr4300_execute(&cpu, 0xC8000000u), VR4300_UNIMPLEMENTED);
+}
+
+/* NOT FROM THE MANUAL: COP2 with CU2 = 1 (manual silent). Expected values
+   are those of nemu64-test COP2MFCBehavior (hardware). */
+static void test_cop2_latch_not_from_manual(void) {
+    const uint64_t v = 0x0123456789ABCDEFull;
+    const uint32_t MTC2 = 0x48800000u, DMTC2 = 0x48A00000u, CTC2 = 0x48C00000u;
+    const uint32_t MFC2 = 0x48000000u, DMFC2 = 0x48200000u, CFC2 = 0x48400000u;
+    const uint32_t writers[3] = { MTC2, DMTC2, CTC2 };
+    for (unsigned w = 0; w < 3; w++) {
+        fresh(ST_KERNEL | VR4300_STATUS_CU2);
+        cpu.gpr[2] = v;
+        /* writer: rt = 2, rd = 5 */
+        CHECK_EQ(vr4300_execute(&cpu, writers[w] | (2u << 16) | (5u << 11)), VR4300_OK);
+        /* MFC2 r4, $6 (different rd) */
+        CHECK_EQ(vr4300_execute(&cpu, MFC2 | (4u << 16) | (6u << 11)), VR4300_OK);
+        CHECK_EQ(cpu.gpr[4], 0xFFFFFFFF89ABCDEFull); /* "MFC2 after MTC2" */
+        CHECK_EQ(vr4300_execute(&cpu, DMFC2 | (5u << 16) | (31u << 11)), VR4300_OK);
+        CHECK_EQ(cpu.gpr[5], v);                     /* "DMFC2 after MTC2" */
+        CHECK_EQ(vr4300_execute(&cpu, CFC2 | (6u << 16) | (5u << 11)), VR4300_OK);
+        CHECK_EQ(cpu.gpr[6], 0xFFFFFFFF89ABCDEFull);
+    }
+    /* Other COP2 encodings: RI with CE = 2 (DCFC2 = rs 3, DCTC2 = rs 7, BC2, CO) */
+    const uint32_t ri_ops[] = { 0x48600000u, 0x48E00000u, 0x49000000u, 0x4A000000u };
+    for (unsigned i = 0; i < 4; i++) {
+        fresh(ST_KERNEL | VR4300_STATUS_CU2);
+        CHECK_EQ(vr4300_execute(&cpu, ri_ops[i]), VR4300_EXCEPTION);
+        CHECK_EQ(cpu.exc_code, VR4300_EXC_RI);
+        CHECK_EQ(cpu.exc_ce, 2);
+    }
+    /* MFC2 into r0 has no effect */
+    fresh(ST_KERNEL | VR4300_STATUS_CU2);
+    cpu.cop2_latch = v;
+    CHECK_EQ(vr4300_execute(&cpu, MFC2), VR4300_OK);
+    CHECK_EQ(cpu.gpr[0], 0);
+}
+
+/* NOT FROM THE MANUAL (CE "undefined" except for CpU): CE is cleared on
+   other exceptions (nemu64-test expects Cause.CE = 0 there). */
+static void test_ce_cleared_not_from_manual(void) {
+    fresh(ST_KERNEL);
+    CHECK_EQ(vr4300_execute(&cpu, 0x44000000u), VR4300_EXCEPTION); /* MFC1, CU1 = 0 */
+    CHECK_EQ(cpu.exc_ce, 1);
+    CHECK_EQ(vr4300_execute(&cpu, 0x0000000Du), VR4300_EXCEPTION); /* BREAK */
+    CHECK_EQ(cpu.exc_ce, 0);
+    CHECK_EQ(vr4300_execute(&cpu, 0x4C000000u), VR4300_EXCEPTION); /* COP3: RI */
+    CHECK_EQ(cpu.exc_ce, 0);
+}
+
+static void test_cop2_unusable(void) { /* 6.4.12: CU2 = 0 -> CpU, CE = 2 */
+    const uint32_t ops[] = { 0x48000000u, /* MFC2 */ 0x48800000u, /* MTC2 */
+                             0x4A000000u, /* COP2 CO */ 0xC8000000u, /* LWC2 */
+                             0xD8000000u, /* LDC2 */ 0xE8000000u, /* SWC2 */
+                             0xF8000000u /* SDC2 */ };
+    const uint32_t modes[] = { ST_KERNEL, ST_SUPERVISOR, ST_USER,
+                               ST_KERNEL | VR4300_STATUS_CU0 | VR4300_STATUS_CU1 };
+    for (unsigned m = 0; m < 4; m++) {
+        for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+            fresh(modes[m]);
+            cpu.gpr[0] = 0;
+            CHECK_EQ(vr4300_execute(&cpu, ops[i]), VR4300_EXCEPTION);
+            CHECK_EQ(cpu.exc_code, VR4300_EXC_CPU);
+            CHECK_EQ(cpu.exc_ce, 2);
+        }
+    }
+    /* COP3 / LWC3 / SWC3 stay Reserved Instruction (Figure 16-1 "*") */
+    fresh(ST_KERNEL);
+    CHECK_EQ(vr4300_execute(&cpu, 0x4C000000u), VR4300_EXCEPTION);
+    CHECK_EQ(cpu.exc_code, VR4300_EXC_RI);
 }
 
 void run_alu_tests(void) {
@@ -629,4 +702,7 @@ void run_alu_tests(void) {
     RUN(test_register_aliasing);
     RUN(test_64bit_mode_gating);
     RUN(test_unimplemented_groups);
+    RUN(test_cop2_unusable);
+    RUN(test_cop2_latch_not_from_manual);
+    RUN(test_ce_cleared_not_from_manual);
 }
