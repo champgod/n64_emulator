@@ -319,12 +319,13 @@ Built (Chapters 7, 8, 17; Figure 16-1 / 17-3 opcode maps, Appendix B.1.5):
 Full run: 144,001 checks, 0 failures (earlier suites re-run unchanged:
 142,068; FPU suite: 1,933). `-Werror` and ASan/UBSan as before.
 
-Mutation check: 54 planted bugs. 50 caught by test failures, 2 by UBSan
-aborting the test run (float->int cast out of range), and 1 ("CVT.W range
-off by one, high side") survived at first: the tests had no value at the
+Mutation check: 48 distinct planted bugs. 43 caught by test failures, 2 by
+UBSan aborting the test run (float->int cast out of range), 3 survivors
+judged equivalent (below). Of the 43, one ("CVT.W range off by one, high
+side") survived at first: the tests had no value at the
 2^31 - 1 boundary. Added boundary tests (2^31 - 1 exact; 2^31 - 0.5 is E in
 RN because it rounds to 2^31, 0x7FFFFFFF in RZ/TRUNC), after which it is
-caught. 3 survivors judged equivalent, not test gaps:
+caught. The 3 equivalent survivors, not test gaps:
 - dropping I from the overflow mapping: the host FPU always raises inexact
   together with overflow, so the result is identical;
 - passing all causes instead of E alone in fp_commit's E path: every caller
@@ -332,8 +333,9 @@ caught. 3 survivors judged equivalent, not test gaps:
   combination can occur, is caught);
 - letting infinity through to float->fixed: the range check then rejects
   it with E anyway.
-Five first-attempt mutations did not compile under -Werror (unused
-variables) and were rewritten into compiling equivalents; all caught.
+Four first-attempt mutations did not compile under -Werror (unused
+variables) and one pattern was not unique; those five were rewritten and
+rerun, all caught (counted in the 43).
 
 Test changes:
 - `test_unimplemented_groups` (test_alu.c) now checks COP2 0x48000000 and
