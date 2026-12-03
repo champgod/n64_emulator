@@ -169,6 +169,23 @@ static int kernel_mode(const Vr4300 *cpu) {
            (st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)) != 0;
 }
 
+/*
+ * ReverseEndian (16.1, 6.3.5 "Inverting Endian", 9.3.4): 1 only in User mode
+ * (KSU = 10, EXL = ERL = 0) with Status.RE set. Loads and stores then use
+ * pAddr2..0 xor ReverseEndian^3 (byte, and LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR,
+ * whose byte = vAddr xor BigEndianCPU becomes a little-endian access),
+ * xor (ReverseEndian^2 || 0) (halfword), xor (ReverseEndian || 0^2) (word);
+ * doublewords are unchanged. re_xor returns that mask for an access of
+ * `size` bytes (1 for the unaligned group): 7, 6, 4 or 0.
+ */
+static unsigned re_xor(const Vr4300 *cpu, unsigned size) {
+    uint32_t st = cpu->cp0_status;
+    if (!(st & VR4300_STATUS_RE) || (st & VR4300_STATUS_KSU_MASK) != (2u << 3) ||
+        (st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)))
+        return 0;
+    return 7u & (8u - size);
+}
+
 /* ---- jumps and branches (section 16.3, pp.385-400, 435-438) -------------- */
 
 /*
@@ -746,37 +763,37 @@ static Vr4300Result addr_error(Vr4300 *cpu, uint64_t vaddr, int store) {
 static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
     unsigned op = OP(instr), rt = RT(instr);
     uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr)));
-    uint64_t old = cpu->gpr[rt], m, pa;
+    uint64_t old = cpu->gpr[rt], m, pa, ra;
     unsigned k;
 
     switch (op) {
     case 0x20: /* LB */
-        TRY(mem_read(cpu, vaddr, vaddr, 1, &m));
+        TRY(mem_read(cpu, vaddr, vaddr ^ re_xor(cpu, 1), 1, &m));
         set_gpr(cpu, rt, ((m & 0xFF) ^ 0x80) - 0x80);
         return VR4300_OK;
     case 0x24: /* LBU */
-        TRY(mem_read(cpu, vaddr, vaddr, 1, &m));
+        TRY(mem_read(cpu, vaddr, vaddr ^ re_xor(cpu, 1), 1, &m));
         set_gpr(cpu, rt, m & 0xFF);
         return VR4300_OK;
     case 0x21: /* LH */
         if (vaddr & 1) return addr_error(cpu, vaddr, 0);
-        TRY(mem_read(cpu, vaddr, vaddr, 2, &m));
+        TRY(mem_read(cpu, vaddr, vaddr ^ re_xor(cpu, 2), 2, &m));
         set_gpr(cpu, rt, sext16((uint16_t)m));
         return VR4300_OK;
     case 0x25: /* LHU */
         if (vaddr & 1) return addr_error(cpu, vaddr, 0);
-        TRY(mem_read(cpu, vaddr, vaddr, 2, &m));
+        TRY(mem_read(cpu, vaddr, vaddr ^ re_xor(cpu, 2), 2, &m));
         set_gpr(cpu, rt, m & 0xFFFF);
         return VR4300_OK;
     case 0x23: /* LW */
         if (vaddr & 3) return addr_error(cpu, vaddr, 0);
-        TRY(mem_read(cpu, vaddr, vaddr, 4, &m));
+        TRY(mem_read(cpu, vaddr, vaddr ^ re_xor(cpu, 4), 4, &m));
         set_gpr(cpu, rt, sext32((uint32_t)m));
         return VR4300_OK;
     case 0x27: /* LWU */
         REQUIRE_64BIT();
         if (vaddr & 3) return addr_error(cpu, vaddr, 0);
-        TRY(mem_read(cpu, vaddr, vaddr, 4, &m));
+        TRY(mem_read(cpu, vaddr, vaddr ^ re_xor(cpu, 4), 4, &m));
         set_gpr(cpu, rt, m & 0xFFFFFFFFu);
         return VR4300_OK;
     case 0x37: /* LD */
@@ -788,7 +805,7 @@ static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
     case 0x30: /* LL */
         if (vaddr & 3) return addr_error(cpu, vaddr, 0);
         TRY(data_translate(cpu, vaddr, 0, &pa));
-        TRY(bus_read(cpu, pa, 4, &m));
+        TRY(bus_read(cpu, pa ^ re_xor(cpu, 4), 4, &m));
         set_gpr(cpu, rt, sext32((uint32_t)m));
         cpu->ll_bit = 1;
         cpu->ll_addr = vaddr;
@@ -805,15 +822,17 @@ static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
         cpu->cp0_lladdr = (uint32_t)(pa >> 4) & 0x0FFFFFFFu; /* PA(31:4), Figure 5-17 */
         return VR4300_OK;
     case 0x22: { /* LWL: bytes vAddr..end of word -> high-order bytes of rt */
-        k = (unsigned)(vaddr & 3);
-        TRY(mem_read(cpu, vaddr, vaddr, 4 - k, &m));
+        ra = vaddr ^ re_xor(cpu, 1);
+        k = (unsigned)(ra & 3);
+        TRY(mem_read(cpu, vaddr, ra, 4 - k, &m));
         uint32_t w = (uint32_t)(m << (8 * k)) | ((uint32_t)old & (uint32_t)low_mask(8 * k));
         set_gpr(cpu, rt, sext32(w));
         return VR4300_OK;
     }
     case 0x26: { /* LWR: start of word..vAddr -> low-order bytes of rt */
-        k = (unsigned)(vaddr & 3);
-        TRY(mem_read(cpu, vaddr, vaddr - k, k + 1, &m));
+        ra = vaddr ^ re_xor(cpu, 1);
+        k = (unsigned)(ra & 3);
+        TRY(mem_read(cpu, vaddr, ra - k, k + 1, &m));
         uint32_t w = ((uint32_t)old & ~(uint32_t)low_mask(8 * (k + 1))) | (uint32_t)m;
         /* CONTRADICTS THE MANUAL (user-approved: follow hardware). The
            manual's 64-bit Operation sign-extends: (temp31)^32 || temp.
@@ -828,14 +847,16 @@ static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
     }
     case 0x1A: /* LDL */
         REQUIRE_64BIT();
-        k = (unsigned)(vaddr & 7);
-        TRY(mem_read(cpu, vaddr, vaddr, 8 - k, &m));
+        ra = vaddr ^ re_xor(cpu, 1);
+        k = (unsigned)(ra & 7);
+        TRY(mem_read(cpu, vaddr, ra, 8 - k, &m));
         set_gpr(cpu, rt, (m << (8 * k)) | (old & low_mask(8 * k)));
         return VR4300_OK;
     case 0x1B: /* LDR */
         REQUIRE_64BIT();
-        k = (unsigned)(vaddr & 7);
-        TRY(mem_read(cpu, vaddr, vaddr - k, k + 1, &m));
+        ra = vaddr ^ re_xor(cpu, 1);
+        k = (unsigned)(ra & 7);
+        TRY(mem_read(cpu, vaddr, ra - k, k + 1, &m));
         set_gpr(cpu, rt, (old & ~low_mask(8 * (k + 1))) | m);
         return VR4300_OK;
     default:
@@ -846,17 +867,17 @@ static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
 static Vr4300Result exec_store(Vr4300 *cpu, uint32_t instr) {
     unsigned op = OP(instr), rt = RT(instr);
     uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr)));
-    uint64_t v = cpu->gpr[rt], pa;
+    uint64_t v = cpu->gpr[rt], pa, ra = vaddr ^ re_xor(cpu, 1);
     unsigned k;
 
     switch (op) {
-    case 0x28: return mem_write(cpu, vaddr, vaddr, 1, v); /* SB */
+    case 0x28: return mem_write(cpu, vaddr, vaddr ^ re_xor(cpu, 1), 1, v); /* SB */
     case 0x29: /* SH */
         if (vaddr & 1) return addr_error(cpu, vaddr, 1);
-        return mem_write(cpu, vaddr, vaddr, 2, v);
+        return mem_write(cpu, vaddr, vaddr ^ re_xor(cpu, 2), 2, v);
     case 0x2B: /* SW */
         if (vaddr & 3) return addr_error(cpu, vaddr, 1);
-        return mem_write(cpu, vaddr, vaddr, 4, v);
+        return mem_write(cpu, vaddr, vaddr ^ re_xor(cpu, 4), 4, v);
     case 0x3F: /* SD */
         REQUIRE_64BIT();
         if (vaddr & 7) return addr_error(cpu, vaddr, 1);
@@ -865,7 +886,7 @@ static Vr4300Result exec_store(Vr4300 *cpu, uint32_t instr) {
         if (vaddr & 3) return addr_error(cpu, vaddr, 1); /* exception takes precedence */
         TRY(data_translate(cpu, vaddr, 1, &pa)); /* AddressTranslation precedes "if LLbit" */
         if (cpu->ll_bit)
-            TRY(bus_write(cpu, pa, 4, v));
+            TRY(bus_write(cpu, pa ^ re_xor(cpu, 4), 4, v));
         set_gpr(cpu, rt, (uint64_t)(cpu->ll_bit != 0));
         return VR4300_OK;
     case 0x3C: /* SCD */
@@ -877,19 +898,19 @@ static Vr4300Result exec_store(Vr4300 *cpu, uint32_t instr) {
         set_gpr(cpu, rt, (uint64_t)(cpu->ll_bit != 0));
         return VR4300_OK;
     case 0x2A: /* SWL: high-order bytes of rt -> vAddr..end of word */
-        k = (unsigned)(vaddr & 3);
-        return mem_write(cpu, vaddr, vaddr, 4 - k, (uint32_t)v >> (8 * k));
+        k = (unsigned)(ra & 3);
+        return mem_write(cpu, vaddr, ra, 4 - k, (uint32_t)v >> (8 * k));
     case 0x2E: /* SWR: low-order bytes of rt -> start of word..vAddr */
-        k = (unsigned)(vaddr & 3);
-        return mem_write(cpu, vaddr, vaddr - k, k + 1, v);
+        k = (unsigned)(ra & 3);
+        return mem_write(cpu, vaddr, ra - k, k + 1, v);
     case 0x2C: /* SDL */
         REQUIRE_64BIT();
-        k = (unsigned)(vaddr & 7);
-        return mem_write(cpu, vaddr, vaddr, 8 - k, v >> (8 * k));
+        k = (unsigned)(ra & 7);
+        return mem_write(cpu, vaddr, ra, 8 - k, v >> (8 * k));
     case 0x2D: /* SDR */
         REQUIRE_64BIT();
-        k = (unsigned)(vaddr & 7);
-        return mem_write(cpu, vaddr, vaddr - k, k + 1, v);
+        k = (unsigned)(ra & 7);
+        return mem_write(cpu, vaddr, ra - k, k + 1, v);
     default:
         return VR4300_UNIMPLEMENTED;
     }
@@ -1645,7 +1666,7 @@ static Vr4300Result exec_cop1_mem(Vr4300 *cpu, uint32_t instr) {
     switch (op) {
     case 0x31: /* LWC1 */
         if (vaddr & 3) return addr_error(cpu, vaddr, 0);
-        TRY(mem_read(cpu, vaddr, vaddr, 4, &m));
+        TRY(mem_read(cpu, vaddr, vaddr ^ re_xor(cpu, 4), 4, &m));
         fgr32_set(cpu, ft, (uint32_t)m);
         return VR4300_OK;
     case 0x35: /* LDC1 */
@@ -1655,7 +1676,7 @@ static Vr4300Result exec_cop1_mem(Vr4300 *cpu, uint32_t instr) {
         return VR4300_OK;
     case 0x39: /* SWC1 */
         if (vaddr & 3) return addr_error(cpu, vaddr, 1);
-        return mem_write(cpu, vaddr, vaddr, 4, fgr32_get(cpu, ft));
+        return mem_write(cpu, vaddr, vaddr ^ re_xor(cpu, 4), 4, fgr32_get(cpu, ft));
     default: /* 0x3D SDC1 */
         if (vaddr & 7) return addr_error(cpu, vaddr, 1);
         return mem_write(cpu, vaddr, vaddr, 8, fgr64_get(cpu, ft));
@@ -1817,7 +1838,11 @@ static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {
         return address_error(cpu, cur, 0);
     if (vr4300_translate(cpu, cur, VR4300_ACCESS_FETCH, &pa) != VR4300_OK)
         return VR4300_EXCEPTION;
-    if (bus->read(bus->ctx, pa, 4, &word) != 0)
+    /* Reverse endian in User mode (9.3.4) also applies to fetches: a word
+       access, pAddr xor (ReverseEndian || 0^2). The manual states it for
+       "the User mode" in general; nemu64-test "RE user mode execute"
+       confirms instructions are fetched swapped. */
+    if (bus->read(bus->ctx, pa ^ re_xor(cpu, 4), 4, &word) != 0)
         return raise(cpu, VR4300_EXC_IBE);
 
     cpu->cur_pc = cur;

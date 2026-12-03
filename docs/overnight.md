@@ -627,5 +627,12 @@ They are outside the six approved, so per the standing rule they are batched her
    - Figure 5-18: bits 31:28 and 5:0 are RFU and read 0. This is what the code does now.
    - Hardware: all 32 bits read back (0x89ABCDEF).
 
-**Still open (not decisions):**
-- RE (reverse-endian user mode): 7 cases, a manual-defined feature not implemented yet.
+**Reverse endian (RE): done (2026-12-03).** It was a manual feature that hadn't been implemented.
+- ReverseEndian = Status.RE in User mode with EXL = ERL = 0 (16.1).
+- Loads and stores use the manual's Operation transforms: pAddr xor 7 for bytes and the LWL/LWR/LDL/LDR/SWL/SWR/SDL/SDR group, xor 6 for halfwords, xor 4 for words (also LL/SC, LWC1/SWC1). Doublewords are unchanged.
+- Instruction fetch is reversed too (a word access, xor 4). The manual says only "the endian in the User mode is reversed" (9.3.4); nemu64 confirms it for fetch.
+- Tests: test_reverse_endian and test_reverse_endian_fetch. Every expected value was checked two ways: the manual's xor formula and a little-endian reading of the bytes.
+- Revert check: all 8 removals are caught.
+- nemu64-test: **Failed 365 of 4637** (all 7 RE tests pass). Dillon's: 26 of 26. Unit tests: 472,765 checks, 0 failures.
+
+**Still open:** the three contradictions above (user decision). The rest of the nemu64 failures are RSP/RDP/cache/system features outside the CPU.

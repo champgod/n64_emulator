@@ -526,6 +526,117 @@ static void test_load_in_program(void) {
     CHECK_EQ(tmem_peek64(D), 0xDEADBEEFDEADBEEFull);
 }
 
+
+/*
+ * Reverse endian (6.3.5 "Inverting Endian", 9.3.4, 16.1 ReverseEndian):
+ * User mode with Status.RE = 1. Operation sections: pAddr2..0 xor
+ * ReverseEndian^3 (byte, LWL/LWR/LDL/LDR, SWL/SWR/SDL/SDR), xor
+ * (ReverseEndian^2 || 0) (halfword), xor (ReverseEndian || 0^2) (word),
+ * doubleword unchanged. Expected values are also those of a little-endian
+ * CPU reading the same bytes (little byte a is memory byte a xor 7).
+ * Memory at D: '0' '1' ... '7' (0x30..0x37) '8' ... '?'.
+ */
+#define ST_RE (ST_USER | VR4300_STATUS_RE | VR4300_STATUS_UX) /* UX: LD/SD/LDL... are RI in 32-bit User mode */
+static void test_reverse_endian(void) {
+    setup(ST_RE);
+    for (unsigned i = 0; i < 8; i++)
+        CHECK_EQ(load(OP_LBU, D + i, RT_INIT), 0x30u + (i ^ 7u));
+    CHECK_EQ(load(OP_LB, D + 8, RT_INIT), 0x3F);             /* '?' */
+    CHECK_EQ(load(OP_LH, D, RT_INIT), 0x3637);                /* bytes 6, 7 */
+    CHECK_EQ(load(OP_LHU, D + 2, RT_INIT), 0x3435);
+    CHECK_EQ(load(OP_LH, D + 6, RT_INIT), 0x3031);
+    CHECK_EQ(load(OP_LW, D, RT_INIT), 0x34353637);            /* word at +4 */
+    CHECK_EQ(load(OP_LW, D + 4, RT_INIT), 0x30313233);
+    CHECK_EQ(load(OP_LD, D, RT_INIT), 0x3031323334353637ull); /* unchanged */
+    /* Unaligned group: little-endian semantics. LWL at D+1: little bytes D+1,
+       D+0 ('6', '7') to the top of the word, byte D+1 most significant. */
+    CHECK_EQ(load(OP_LWL, D + 1, RT_INIT), 0x36375A5Aull);
+    CHECK_EQ(load(OP_LWL, D + 3, RT_INIT), 0x34353637ull);    /* whole word */
+    /* LWR at D+1: little bytes D+1..D+3 ('6' '5' '4') to the bottom, byte
+       D+1 least significant; partial, so the upper half is kept (hardware
+       rule, test_lwr_keeps_upper_hardware) */
+    CHECK_EQ(load(OP_LWR, D + 1, RT_INIT), 0x5A5A5A5A5A343536ull);
+    CHECK_EQ(load(OP_LWR, D + 0, RT_INIT), 0x34353637ull);    /* whole word */
+    /* LDL at D+2: little bytes D+2, D+1, D+0 ('5' '6' '7') to the top */
+    CHECK_EQ(load(OP_LDL, D + 2, RT_INIT), 0x3536375A5A5A5A5Aull);
+    /* LDR at D+5: little bytes D+5..D+7 ('2' '1' '0') to the bottom */
+    CHECK_EQ(load(OP_LDR, D + 5, RT_INIT), 0x5A5A5A5A5A303132ull);
+    /* Stores */
+    setup(ST_RE);
+    CHECK_EQ(mem_op(OP_SB, D, 0, 0xAB), VR4300_OK);
+    CHECK_EQ(tmem_byte(D + 7), 0xAB);
+    CHECK_EQ(tmem_byte(D), 0x30);
+    CHECK_EQ(mem_op(OP_SH, D, 0, 0xBEEF), VR4300_OK);
+    CHECK_EQ(tmem_byte(D + 6), 0xBE);
+    CHECK_EQ(tmem_byte(D + 7), 0xEF);
+    CHECK_EQ(mem_op(OP_SW, D + 4, 0, 0x41424344), VR4300_OK);
+    CHECK_EQ(tmem_peek64(D), 0x414243443435BEEFull);            /* SW to +0 */
+    setup(ST_RE);
+    CHECK_EQ(mem_op(OP_SD, D, 0, ABCDEFGH), VR4300_OK);
+    CHECK_EQ(tmem_peek64(D), ABCDEFGH);                       /* unchanged */
+    setup(ST_RE); /* SWL at D+1: top two bytes 'A' 'B' to little D+1, D+0 */
+    CHECK_EQ(mem_op(OP_SWL, D + 1, 0, ABCD), VR4300_OK);
+    CHECK_EQ(tmem_peek64(D), 0x3031323334354142ull);
+    setup(ST_RE); /* SWR at D+1: bottom three bytes 'D' 'C' 'B' to little D+1..D+3 */
+    CHECK_EQ(mem_op(OP_SWR, D + 1, 0, ABCD), VR4300_OK);
+    CHECK_EQ(tmem_peek64(D), 0x3031323342434437ull);
+    setup(ST_RE); /* SDL at D+2: top three bytes 'A' 'B' 'C' to little D+2..D+0 */
+    CHECK_EQ(mem_op(OP_SDL, D + 2, 0, ABCDEFGH), VR4300_OK);
+    CHECK_EQ(tmem_peek64(D), 0x3031323334414243ull);
+    setup(ST_RE); /* SDR at D+5: bottom three bytes 'H' 'G' 'F' to little D+5..D+7 */
+    CHECK_EQ(mem_op(OP_SDR, D + 5, 0, ABCDEFGH), VR4300_OK);
+    CHECK_EQ(tmem_peek64(D), 0x4647483334353637ull);
+    /* LL / SC: word accesses */
+    setup(ST_RE);
+    CHECK_EQ(load(OP_LL, D, RT_INIT), 0x34353637);
+    CHECK_EQ(mem_op(OP_SC, D, 0, ABCD), VR4300_OK);
+    CHECK_EQ(cpu.gpr[2], 1);
+    CHECK_EQ(tmem_peek64(D), 0x3031323341424344ull);
+    /* LWC1 / SWC1: word accesses (FR = 1: FGR n is the low half of fgr[n]) */
+    setup(ST_RE | VR4300_STATUS_CU1 | VR4300_STATUS_FR);
+    cpu.gpr[1] = D;
+    CHECK_EQ(vr4300_execute(&cpu, enc_i(0x31, 1, 4, 0)), VR4300_OK); /* LWC1 f4, 0(r1) */
+    CHECK_EQ((uint32_t)cpu.fgr[4], 0x34353637u);
+    cpu.fgr[5] = 0x41424344u;
+    CHECK_EQ(vr4300_execute(&cpu, enc_i(0x39, 1, 5, 4)), VR4300_OK); /* SWC1 f5, 4(r1) */
+    CHECK_EQ(tmem_peek64(D), 0x4142434434353637ull);
+    /* Only in User mode with EXL = ERL = 0 (16.1: "ReverseEndian is set to 1
+       only when the RE bit is set and in User mode"); RE = 0 is normal. */
+    static const uint32_t normal[] = { ST_USER, ST_KERNEL | VR4300_STATUS_RE,
+        ST_SUPERVISOR | VR4300_STATUS_RE, ST_RE | VR4300_STATUS_EXL, ST_RE | VR4300_STATUS_ERL };
+    for (size_t i = 0; i < sizeof normal / sizeof *normal; i++) {
+        setup(normal[i]);
+        CHECK_EQ(load(OP_LBU, D, RT_INIT), 0x30);
+        CHECK_EQ(load(OP_LW, D, RT_INIT), 0x30313233);
+        CHECK_EQ(load(OP_LWL, D + 1, RT_INIT), 0x3132335Aull);
+    }
+    /* Alignment is checked on the address as given */
+    setup(ST_RE);
+    load_exc(OP_LW, D + 2, VR4300_EXC_ADEL);
+    load_exc(OP_LH, D + 1, VR4300_EXC_ADEL);
+}
+
+/* Instruction fetch is a word access too: in User mode with RE, the word at
+   PC is fetched from PC xor 4 (9.3.4 "the endian in the User mode is
+   reversed"; nemu64-test "RE user mode execute" runs pair-swapped code). */
+static void test_reverse_endian_fetch(void) {
+    setup(ST_RE);
+    tmem_put32(KSEG0 + 0x100, enc_i(0x09, 0, 3, 2)); /* ADDIU r3, r0, 2 */
+    tmem_put32(KSEG0 + 0x104, enc_i(0x09, 0, 3, 1)); /* ADDIU r3, r0, 1 */
+    vr4300_set_pc(&cpu, KSEG0 + 0x100);
+    CHECK_EQ(vr4300_step(&cpu, &tbus), VR4300_OK);
+    CHECK_EQ(cpu.gpr[3], 1);
+    CHECK_EQ(vr4300_step(&cpu, &tbus), VR4300_OK);
+    CHECK_EQ(cpu.gpr[3], 2);
+    /* Kernel mode with RE: normal order */
+    setup(ST_KERNEL | VR4300_STATUS_RE);
+    tmem_put32(KSEG0 + 0x100, enc_i(0x09, 0, 3, 2));
+    tmem_put32(KSEG0 + 0x104, enc_i(0x09, 0, 3, 1));
+    vr4300_set_pc(&cpu, KSEG0 + 0x100);
+    CHECK_EQ(vr4300_step(&cpu, &tbus), VR4300_OK);
+    CHECK_EQ(cpu.gpr[3], 2);
+}
+
 void run_ldst_tests(void) {
     RUN(test_lb_lbu);
     RUN(test_lh_lhu);
@@ -559,4 +670,6 @@ void run_ldst_tests(void) {
     RUN(test_lld_scd);
     RUN(test_64bit_ldst_gating);
     RUN(test_load_in_program);
+    RUN(test_reverse_endian);
+    RUN(test_reverse_endian_fetch);
 }
