@@ -114,8 +114,20 @@ static void test_mi(void) {
     CHECK_EQ(rd(0x04300000, 4), 0xFF);
     wr(0x04300000, 4, 0x2400); /* set ebus, set upper */
     CHECK_EQ(rd(0x04300000, 4) & 0x380, 0x380);
-    wr(0x04100004, 4, 0x1000); /* DPC_END: DP "done" */
+    /* History: until step 3a any DPC_END write raised the DP interrupt
+       (placeholder). Now it comes from a real SYNC_FULL command (wiki), so
+       one is placed at RDRAM 0x1000 and run; the END write alone must not
+       raise it. */
+    wr(0x00001000, 4, 0x29000000u); wr(0x00001004, 4, 0);
+    wr(0x04100000, 4, 0x1000);       /* DPC_START */
+    wr(0x04100004, 4, 0x1000);       /* DPC_END = START: 0-byte transfer */
+    CHECK_EQ(rd(0x04300008, 4), 0);
+    wr(0x04100004, 4, 0x1008);       /* incremental: the SYNC_FULL */
     CHECK_EQ(rd(0x04300008, 4), N64_MI_DP);
+    /* DP registers mirror every 0x20 across 0x04100000-0x041FFFFF (wiki) */
+    CHECK_EQ(rd(0x04100024, 4), 0x1008);
+    CHECK_EQ(rd(0x041FFFE8, 4), 0x1008);       /* CURRENT */
+    CHECK_EQ(rd(0x041FFFEC, 4) & 0x80u, 0x80u); /* STATUS: CBUF_READY */
     wr(0x04300000, 4, 0x0800);
     CHECK_EQ(rd(0x04300008, 4), 0);
 }
@@ -786,6 +798,21 @@ static void test_rsp_cop0_registers(void) {
     until_halted(50);
     CHECK_EQ(rd(0x04100000, 4), 0x2348u);
     CHECK_EQ(rd(0x04000900, 4), 0x2348u);
+    /* The RSP runs an RDP list from DMEM (XBUS) through COP0 c11, c9: a
+       SYNC_FULL at DMEM 0x800 raises the DP interrupt (Interface page).
+       c8 cannot be written here: START is still pending from the write
+       above, so (hardware) the RSP only writes END to start it, then
+       sets START/END again for the list. */
+    wr(0x04000800, 4, 0x29000000u); wr(0x04000804, 4, 0);
+    wr(0x04300000, 4, 0x0800); /* clear any DP interrupt */
+    static const uint32_t xl[] = { R_ORI(8, 0, 0x2348), R_MTC0(8, 9), R_ORI(8, 0, 2), R_MTC0(8, 11),
+                                   R_ORI(8, 0, 0x800), R_MTC0(8, 8), R_MTC0(8, 9), R_ORI(8, 0, 0x808),
+                                   R_MTC0(8, 9), R_BREAK };
+    rsp_start(xl, 10);
+    until_halted(100);
+    CHECK_EQ(rd(0x04300008, 4) & N64_MI_DP, N64_MI_DP);
+    CHECK_EQ(rd(0x04100008, 4), 0x808u);
+    CHECK_EQ(rd(0x0410000C, 4) & 1u, 1u); /* XBUS */
 }
 
 /* NOT FROM THE WIKI: 2 RSP instructions per 3 CPU steps (RCP 62.5 MHz vs

@@ -839,3 +839,58 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,414,204 checks, 0 failures.
 - Dillon's: 26 of 26.
 - nemu64-test: **Failed 53 of 4637**, down from 73. All 20 reciprocal-group tests fixed, no new failures. The only RSP failure left is "STATUS: start-valid" (RDP, later step).
+
+## RDP step 3a: command interface, command parsing, FILL-mode rectangles (2026-12-03)
+
+**New module:** src/rdp.c/.h. n64sys maps the DP registers to it; they mirror every 0x20 bytes (wiki). The RSP reaches the same registers through COP0 c8–c15, as before.
+
+**Sources:**
+- n64brew wiki "Reality Display Processor/Interface" and "/Commands".
+- nemu64-test rdp/mod.rs (hardware) where the wiki is silent.
+
+**Implemented:**
+- START/END masked to 0xFFFFF8. END is exclusive.
+- START latches and sets START_PENDING. END starts the transfer, extends the running one (incremental), or, while a transfer is running, sets END_PENDING (double buffering). START/END read back the pending values; CURRENT reads the running transfer.
+- FREEZE pauses. FLUSH terminates.
+- XBUS fetches from DMEM: the address wraps at 4 KiB while CURRENT doesn't (hardware: the "overflowing dmem" test).
+- Commands are fetched into a FIFO and executed once all their words have arrived, using the wiki's lengths: triangles 4/+8/+8/+2 words, texture rectangles 2, everything else 1.
+- SYNC_FULL clears PIPE_BUSY/GCLK and raises the MI DP interrupt (wiki).
+- FILL mode, per the wiki:
+  - SET_COLOR_IMAGE, SET_SCISSOR, SET_OTHER_MODES (cycle type), SET_FILL_COLOR, FILL_RECTANGLE.
+  - Upper-left rounded down, lower-right rounded up, both edges inclusive.
+  - The scissor is inclusive on the right and exclusive on the bottom.
+  - The color repeats as 32/16/8-bit.
+- Every other drawing command is parsed and counted (`not_drawn`) for later steps.
+- **History:** before 3a, any DPC_END write raised the DP interrupt (placeholder). `test_mi` now runs a real SYNC_FULL and also checks that END alone doesn't raise it (comment).
+
+**Hardware where the wiki is silent (NOT FROM THE WIKI):**
+- CBUF_READY reads 1 (the wiki says "?").
+- GCLK is set alongside PIPE_BUSY when a transfer starts.
+- CMD/TMEM/DMA_BUSY read 0 because the RDP is untimed; commands run as soon as they are fetched.
+- The CLOCK and busy counters read 0 (not modelled yet).
+
+**My choices (NOT FROM THE WIKI; no hardware evidence):**
+- FLUSH moves CURRENT to the end of the transfer and drops partially fetched words.
+- Setting and clearing a STATUS bit in the same write: clear wins.
+- 16/8-bit fill: "even/odd pixel" is taken from the pixel's memory address (FILL writes 32-bit words). This only differs from pixel x when the image width is odd.
+- 4-bit images ("crash" on hardware): nothing is drawn.
+- Scissor interlace (field/odd) is parsed but not applied yet.
+
+**WIKI CONTRADICTION, PENDING USER APPROVAL:** the wiki says writing DPC_START while START_PENDING is set "will update the pending value". Hardware ignores the write (nemu64-test "RSP STATUS: start-valid": "Writes to start address should be ignored while start-valid is set"). Implemented as hardware.
+
+**Tests:**
+- tests/test_rdp.c: 10 suites, about 3,000 checks.
+  - Masking, the pending logic, the "Flags during a run" sequence.
+  - Commands split across END writes.
+  - All 64 command lengths.
+  - XBUS, including wrap.
+  - Freeze plus double buffering, flush.
+  - FILL rectangles in 16/32/8-bit, fractional rounding, scissor edges, 4-bit and the other cycle types.
+  - SET_COLOR_IMAGE fields.
+- test_n64sys: the DP mirror, and the RSP running an XBUS list through COP0.
+- Mutation check: 24 planted bugs, all caught.
+
+**Results:**
+- Unit tests: 4,417,249 checks, 0 failures.
+- Dillon's: 26 of 26.
+- nemu64-test: **Failed 46 of 4637**, down from 53. All 6 RDP tests and "RSP STATUS: start-valid" (both values) fixed, no new failures. The remaining 46 are all CPU cache tests: CACHE ops and cache-line behavior, never in scope so far.

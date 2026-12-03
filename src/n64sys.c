@@ -369,13 +369,7 @@ static uint32_t mmio_read32(N64Sys *s, uint32_t a) {
     if (a >= SP_PC_BASE && a < DP_BASE)
         return (a & 4u) ? 0 : s->rsp.pc;
     if (a >= DP_BASE && a < DP_BASE + 0x100000u) {
-        switch ((a & 0x1Fu) >> 2) {
-        case 0: return s->dpc_start;
-        case 1: return s->dpc_end;
-        case 2: return s->dpc_current;
-        case 3: return s->dpc_status;
-        default: return 0; /* clock, busy counters, TMEM: 0 */
-        }
+        return rdp_read(&s->rdp, (a & 0x1Fu) >> 2); /* mirrors every 0x20 (wiki) */
     }
     if (a >= 0x04200000u && a < MI_BASE)
         return 0; /* DP span */
@@ -411,13 +405,9 @@ static void mmio_write32(N64Sys *s, uint32_t a, uint32_t v) {
         if (!(a & 4u))
             rsp_set_pc(&s->rsp, v);
     } else if (a >= DP_BASE && a < DP_BASE + 0x100000u) {
-        /* RDP not emulated: a command list is "processed" at once and the DP
-           interrupt raised, so code waiting on it does not hang. */
-        switch ((a & 0x1Fu) >> 2) {
-        case 0: s->dpc_start = s->dpc_current = v & 0xFFFFF8u; break;
-        case 1: s->dpc_end = s->dpc_current = v & 0xFFFFF8u; mi_raise(s, N64_MI_DP); break;
-        default: break;
-        }
+        /* History: before step 3a the RDP was not emulated; every DPC_END
+           write raised the DP interrupt. It now comes from SYNC_FULL. */
+        rdp_write(&s->rdp, (a & 0x1Fu) >> 2, v);
     } else if (a >= MI_BASE && a < VI_BASE) {
         mi_reg_write(s, a, v);
     } else if (a >= VI_BASE && a < AI_BASE) {
@@ -663,6 +653,8 @@ void n64sys_tick(N64Sys *s, uint32_t pclocks) {
    0x04040000) and DP command registers (c8-c15, 0x04100000) (n64brew
    Interface: "The exact same physical registers are also exposed as COP0
    registers to RSP itself"). */
+static void rdp_interrupt(void *ctx) { mi_raise((N64Sys *)ctx, N64_MI_DP); }
+
 static uint32_t rsp_cop0_read(void *ctx, unsigned reg) {
     N64Sys *s = ctx;
     return mmio_read32(s, (reg < 8 ? SP_REG_BASE : DP_BASE) + 4u * (reg & 7u));
@@ -710,6 +702,12 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     s->rsp_bus.cop0_write = rsp_cop0_write;
     s->rsp_bus.brk = rsp_break;
     rsp_init(&s->rsp, s->spmem, s->spmem + 0x1000, &s->rsp_bus);
+    s->rdp_bus.ctx = s;
+    s->rdp_bus.rdram = s->rdram;
+    s->rdp_bus.rdram_size = N64_RDRAM_SIZE;
+    s->rdp_bus.dmem = s->spmem;
+    s->rdp_bus.interrupt = rdp_interrupt;
+    rdp_init(&s->rdp, &s->rdp_bus);
     s->sp_rd_len = s->sp_wr_len = 0xFF8u;
     vr4300_cold_reset(&s->cpu, 0);
     return 0;

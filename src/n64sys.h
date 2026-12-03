@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "rsp.h"
+#include "rdp.h"
 #include "vr4300.h"
 
 #define N64_RDRAM_SIZE 0x800000u /* 8 MiB (expansion pak fitted) */
@@ -62,7 +63,8 @@ typedef struct N64Sys {
     RspBus rsp_bus;
     uint32_t rsp_clock;
     /* DP command (0x04100000) */
-    uint32_t dpc_start, dpc_end, dpc_current, dpc_status;
+    Rdp rdp;
+    RdpBus rdp_bus;
     /* MI (0x04300000) */
     uint32_t mi_mode, mi_intr, mi_mask;
     /* VI (0x04400000), 14 registers; vi[4] is V_CURRENT */

@@ -54,5 +54,6 @@ void run_cop0_tests(void);
 void run_fpu_tests(void);
 void run_n64sys_tests(void);
 void run_rsp_tests(void);
+void run_rdp_tests(void);
 
 #endif
