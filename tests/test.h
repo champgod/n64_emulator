@@ -48,5 +48,7 @@ static inline uint32_t enc_i(unsigned op, unsigned rs, unsigned rt, uint16_t imm
 
 void run_alu_tests(void);
 void run_branch_tests(void);
+void run_ldst_tests(void);
+void run_system_tests(void);
 
 #endif

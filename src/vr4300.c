@@ -152,6 +152,23 @@ void vr4300_set_pc(Vr4300 *cpu, uint64_t pc) {
     cpu->next_in_delay_slot = 0;
 }
 
+static Vr4300Result raise(Vr4300 *cpu, int code) {
+    cpu->exc_code = code;
+    return VR4300_EXCEPTION;
+}
+
+#define REQUIRE_64BIT()                               \
+    do {                                              \
+        if (!vr4300_64bit_ops_enabled(cpu))           \
+            return raise(cpu, VR4300_EXC_RI);         \
+    } while (0)
+
+static int kernel_mode(const Vr4300 *cpu) {
+    uint32_t st = cpu->cp0_status;
+    return ((st & VR4300_STATUS_KSU_MASK) == 0) ||
+           (st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)) != 0;
+}
+
 /* ---- jumps and branches (section 16.3, pp.385-400, 435-438) -------------- */
 
 /*
@@ -209,21 +226,18 @@ static Vr4300Result exec_regimm(Vr4300 *cpu, uint32_t instr) {
         set_gpr(cpu, 31, link_addr(cpu));
         branch(cpu, !neg, off, 1);
         return VR4300_OK;
+    /* -- immediate traps (pp.527-541): immediate is sign-extended -- */
+    case 0x08: return lt_signed(v, sext16(off)) ? VR4300_OK : raise(cpu, VR4300_EXC_TR);  /* TGEI  */
+    case 0x09: return (v < sext16(off)) ? VR4300_OK : raise(cpu, VR4300_EXC_TR);           /* TGEIU */
+    case 0x0A: return lt_signed(v, sext16(off)) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK;  /* TLTI  */
+    case 0x0B: return (v < sext16(off)) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK;           /* TLTIU */
+    case 0x0C: return (v == sext16(off)) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK;          /* TEQI  */
+    case 0x0E: return (v != sext16(off)) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK;          /* TNEI  */
     default:
-        return VR4300_UNIMPLEMENTED; /* traps (group 3), reserved codes */
+        /* Codes marked reserved in Figure 16-1 (p.544). */
+        return raise(cpu, VR4300_EXC_RI);
     }
 }
-
-static Vr4300Result raise(Vr4300 *cpu, int code) {
-    cpu->exc_code = code;
-    return VR4300_EXCEPTION;
-}
-
-#define REQUIRE_64BIT()                               \
-    do {                                              \
-        if (!vr4300_64bit_ops_enabled(cpu))           \
-            return raise(cpu, VR4300_EXC_RI);         \
-    } while (0)
 
 static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     unsigned rs = RS(instr), rt = RT(instr), rd = RD(instr), sa = SA(instr);
@@ -259,6 +273,10 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
         set_gpr(cpu, rd, link_addr(cpu));
         jump(cpu, a);
         return VR4300_OK;
+
+    case 0x0C: return raise(cpu, VR4300_EXC_SYS); /* SYSCALL (p.525) */
+    case 0x0D: return raise(cpu, VR4300_EXC_BP);  /* BREAK (p.401) */
+    case 0x0F: return VR4300_OK;                  /* SYNC: executed as a NOP (p.524) */
 
     /* -- HI/LO moves (pp.472-478) -- */
     case 0x10: set_gpr(cpu, rd, cpu->hi); return VR4300_OK; /* MFHI */
@@ -380,6 +398,14 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     }
     case 0x2F: REQUIRE_64BIT(); set_gpr(cpu, rd, a - b); return VR4300_OK; /* DSUBU */
 
+    /* -- register traps (pp.526-540) -- */
+    case 0x30: return lt_signed(a, b) ? VR4300_OK : raise(cpu, VR4300_EXC_TR); /* TGE  */
+    case 0x31: return (a < b) ? VR4300_OK : raise(cpu, VR4300_EXC_TR);        /* TGEU */
+    case 0x32: return lt_signed(a, b) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK; /* TLT  */
+    case 0x33: return (a < b) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK;        /* TLTU */
+    case 0x34: return (a == b) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK;       /* TEQ  */
+    case 0x36: return (a != b) ? raise(cpu, VR4300_EXC_TR) : VR4300_OK;       /* TNE  */
+
     /* -- 64-bit constant shifts (pp.423, 425, 426, 428, 429, 431) -- */
     case 0x38: REQUIRE_64BIT(); set_gpr(cpu, rd, b << sa); return VR4300_OK;                 /* DSLL   */
     case 0x3A: REQUIRE_64BIT(); set_gpr(cpu, rd, b >> sa); return VR4300_OK;                 /* DSRL   */
@@ -389,9 +415,266 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     case 0x3F: REQUIRE_64BIT(); set_gpr(cpu, rd, sra64(b, 32u + sa)); return VR4300_OK;      /* DSRA32 */
 
     default:
-        /* SYSCALL, BREAK, SYNC, traps, reserved codes: later groups. */
+        /* Function codes marked reserved in Figure 16-1 (p.544). */
+        return raise(cpu, VR4300_EXC_RI);
+    }
+}
+
+/* ---- loads and stores (16.2, pp.439-523) -------------------------------- */
+
+/*
+ * Big-endian only: BigEndianMem = 1, and the Status.RE (reverse endian in User
+ * mode) bit is not implemented. The bus is given untranslated virtual
+ * addresses; partial-word accesses use the access types of Figure 3-2
+ * (1..8 bytes inside one aligned doubleword).
+ */
+static uint64_t low_mask(unsigned bits) {
+    return bits >= 64 ? ~0ull : (1ull << bits) - 1;
+}
+
+static Vr4300Result mem_read(Vr4300 *cpu, uint64_t addr, unsigned size, uint64_t *out) {
+    if (!cpu->bus || !cpu->bus->read || cpu->bus->read(cpu->bus->ctx, addr, size, out) != 0)
+        return raise(cpu, VR4300_EXC_DBE); /* BadVAddr is not set for bus errors (p.164) */
+    return VR4300_OK;
+}
+
+static Vr4300Result mem_write(Vr4300 *cpu, uint64_t addr, unsigned size, uint64_t val) {
+    if (!cpu->bus || !cpu->bus->write ||
+        cpu->bus->write(cpu->bus->ctx, addr, size, val & low_mask(8 * size)) != 0)
+        return raise(cpu, VR4300_EXC_DBE);
+    return VR4300_OK;
+}
+
+static Vr4300Result addr_error(Vr4300 *cpu, uint64_t vaddr, int store) {
+    cpu->bad_vaddr = vaddr;
+    return raise(cpu, store ? VR4300_EXC_ADES : VR4300_EXC_ADEL);
+}
+
+#define TRY(expr)                              \
+    do {                                       \
+        Vr4300Result r_ = (expr);              \
+        if (r_ != VR4300_OK)                   \
+            return r_;                         \
+    } while (0)
+
+static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
+    unsigned op = OP(instr), rt = RT(instr);
+    uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr)));
+    uint64_t old = cpu->gpr[rt], m;
+    unsigned k;
+
+    switch (op) {
+    case 0x20: /* LB */
+        TRY(mem_read(cpu, vaddr, 1, &m));
+        set_gpr(cpu, rt, ((m & 0xFF) ^ 0x80) - 0x80);
+        return VR4300_OK;
+    case 0x24: /* LBU */
+        TRY(mem_read(cpu, vaddr, 1, &m));
+        set_gpr(cpu, rt, m & 0xFF);
+        return VR4300_OK;
+    case 0x21: /* LH */
+        if (vaddr & 1) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, 2, &m));
+        set_gpr(cpu, rt, sext16((uint16_t)m));
+        return VR4300_OK;
+    case 0x25: /* LHU */
+        if (vaddr & 1) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, 2, &m));
+        set_gpr(cpu, rt, m & 0xFFFF);
+        return VR4300_OK;
+    case 0x23: /* LW */
+        if (vaddr & 3) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, 4, &m));
+        set_gpr(cpu, rt, sext32((uint32_t)m));
+        return VR4300_OK;
+    case 0x27: /* LWU */
+        REQUIRE_64BIT();
+        if (vaddr & 3) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, 4, &m));
+        set_gpr(cpu, rt, m & 0xFFFFFFFFu);
+        return VR4300_OK;
+    case 0x37: /* LD */
+        REQUIRE_64BIT();
+        if (vaddr & 7) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, 8, &m));
+        set_gpr(cpu, rt, m);
+        return VR4300_OK;
+    case 0x30: /* LL */
+        if (vaddr & 3) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, 4, &m));
+        set_gpr(cpu, rt, sext32((uint32_t)m));
+        cpu->ll_bit = 1;
+        cpu->ll_addr = vaddr;
+        return VR4300_OK;
+    case 0x34: /* LLD */
+        REQUIRE_64BIT();
+        if (vaddr & 7) return addr_error(cpu, vaddr, 0);
+        TRY(mem_read(cpu, vaddr, 8, &m));
+        set_gpr(cpu, rt, m);
+        cpu->ll_bit = 1;
+        cpu->ll_addr = vaddr;
+        return VR4300_OK;
+    case 0x22: { /* LWL: bytes vAddr..end of word -> high-order bytes of rt */
+        k = (unsigned)(vaddr & 3);
+        TRY(mem_read(cpu, vaddr, 4 - k, &m));
+        uint32_t w = (uint32_t)(m << (8 * k)) | ((uint32_t)old & (uint32_t)low_mask(8 * k));
+        set_gpr(cpu, rt, sext32(w));
+        return VR4300_OK;
+    }
+    case 0x26: { /* LWR: start of word..vAddr -> low-order bytes of rt */
+        k = (unsigned)(vaddr & 3);
+        TRY(mem_read(cpu, vaddr - k, k + 1, &m));
+        uint32_t w = ((uint32_t)old & ~(uint32_t)low_mask(8 * (k + 1))) | (uint32_t)m;
+        set_gpr(cpu, rt, sext32(w)); /* 64-bit Operation line: (temp31)^32 || temp */
+        return VR4300_OK;
+    }
+    case 0x1A: /* LDL */
+        REQUIRE_64BIT();
+        k = (unsigned)(vaddr & 7);
+        TRY(mem_read(cpu, vaddr, 8 - k, &m));
+        set_gpr(cpu, rt, (m << (8 * k)) | (old & low_mask(8 * k)));
+        return VR4300_OK;
+    case 0x1B: /* LDR */
+        REQUIRE_64BIT();
+        k = (unsigned)(vaddr & 7);
+        TRY(mem_read(cpu, vaddr - k, k + 1, &m));
+        set_gpr(cpu, rt, (old & ~low_mask(8 * (k + 1))) | m);
+        return VR4300_OK;
+    default:
         return VR4300_UNIMPLEMENTED;
     }
+}
+
+static Vr4300Result exec_store(Vr4300 *cpu, uint32_t instr) {
+    unsigned op = OP(instr), rt = RT(instr);
+    uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr)));
+    uint64_t v = cpu->gpr[rt];
+    unsigned k;
+
+    switch (op) {
+    case 0x28: return mem_write(cpu, vaddr, 1, v); /* SB */
+    case 0x29: /* SH */
+        if (vaddr & 1) return addr_error(cpu, vaddr, 1);
+        return mem_write(cpu, vaddr, 2, v);
+    case 0x2B: /* SW */
+        if (vaddr & 3) return addr_error(cpu, vaddr, 1);
+        return mem_write(cpu, vaddr, 4, v);
+    case 0x3F: /* SD */
+        REQUIRE_64BIT();
+        if (vaddr & 7) return addr_error(cpu, vaddr, 1);
+        return mem_write(cpu, vaddr, 8, v);
+    case 0x38: /* SC: store only if LLbit; rt <- LLbit */
+        if (vaddr & 3) return addr_error(cpu, vaddr, 1); /* exception takes precedence */
+        if (cpu->ll_bit)
+            TRY(mem_write(cpu, vaddr, 4, v));
+        set_gpr(cpu, rt, (uint64_t)(cpu->ll_bit != 0));
+        return VR4300_OK;
+    case 0x3C: /* SCD */
+        REQUIRE_64BIT();
+        if (vaddr & 7) return addr_error(cpu, vaddr, 1);
+        if (cpu->ll_bit)
+            TRY(mem_write(cpu, vaddr, 8, v));
+        set_gpr(cpu, rt, (uint64_t)(cpu->ll_bit != 0));
+        return VR4300_OK;
+    case 0x2A: /* SWL: high-order bytes of rt -> vAddr..end of word */
+        k = (unsigned)(vaddr & 3);
+        return mem_write(cpu, vaddr, 4 - k, (uint32_t)v >> (8 * k));
+    case 0x2E: /* SWR: low-order bytes of rt -> start of word..vAddr */
+        k = (unsigned)(vaddr & 3);
+        return mem_write(cpu, vaddr - k, k + 1, v);
+    case 0x2C: /* SDL */
+        REQUIRE_64BIT();
+        k = (unsigned)(vaddr & 7);
+        return mem_write(cpu, vaddr, 8 - k, v >> (8 * k));
+    case 0x2D: /* SDR */
+        REQUIRE_64BIT();
+        k = (unsigned)(vaddr & 7);
+        return mem_write(cpu, vaddr - k, k + 1, v);
+    default:
+        return VR4300_UNIMPLEMENTED;
+    }
+}
+
+/* ---- CP0 (pp.419-420, 434, 469, 474) -------------------------------------- */
+
+/* "CP0 is always usable when in Kernel mode, regardless of the setting of the
+   CU0 bit" (p.166); otherwise CU0 decides. */
+static int cp0_usable(const Vr4300 *cpu) {
+    return kernel_mode(cpu) || (cpu->cp0_status & VR4300_STATUS_CU0) != 0;
+}
+
+static uint64_t cp0_read(const Vr4300 *cpu, unsigned r) {
+    switch (r) {
+    case VR4300_CP0_BADVADDR: return cpu->bad_vaddr;
+    case VR4300_CP0_STATUS:   return cpu->cp0_status;
+    case VR4300_CP0_CAUSE:    return cpu->cp0_cause;
+    case VR4300_CP0_EPC:      return cpu->cp0_epc;
+    case VR4300_CP0_ERROREPC: return cpu->cp0_errorepc;
+    default:                  return cpu->cp0_other[r];
+    }
+}
+
+static void cp0_write(Vr4300 *cpu, unsigned r, uint64_t v) {
+    switch (r) {
+    case VR4300_CP0_BADVADDR: /* read-only (p.164) */
+        break;
+    case VR4300_CP0_STATUS: { /* TS read-only; RFU bits read as zero (pp.166-167) */
+        uint32_t keep = cpu->cp0_status & VR4300_STATUS_TS;
+        cpu->cp0_status = ((uint32_t)v & ~(VR4300_STATUS_TS | VR4300_STATUS_RFU)) | keep;
+        break;
+    }
+    case VR4300_CP0_CAUSE: /* only IP1, IP0 writable (p.171) */
+        cpu->cp0_cause = (cpu->cp0_cause & ~VR4300_CAUSE_IP_SW) | ((uint32_t)v & VR4300_CAUSE_IP_SW);
+        break;
+    case VR4300_CP0_EPC:      cpu->cp0_epc = v; break;
+    case VR4300_CP0_ERROREPC: cpu->cp0_errorepc = v; break;
+    default:                  cpu->cp0_other[r] = v; break;
+    }
+}
+
+static Vr4300Result exec_cop0(Vr4300 *cpu, uint32_t instr) {
+    unsigned rt = RT(instr), rd = RD(instr);
+    if (!cp0_usable(cpu)) {
+        cpu->exc_ce = 0;
+        return raise(cpu, VR4300_EXC_CPU);
+    }
+    switch (RS(instr)) {
+    case 0x00: /* MFC0: (data31)^32 || data31...0 */
+        set_gpr(cpu, rt, sext32((uint32_t)cp0_read(cpu, rd)));
+        return VR4300_OK;
+    case 0x01: /* DMFC0 */
+        REQUIRE_64BIT();
+        set_gpr(cpu, rt, cp0_read(cpu, rd));
+        return VR4300_OK;
+    case 0x04: /* MTC0: CPR[0,rd] <- GPR[rt] */
+        cp0_write(cpu, rd, cpu->gpr[rt]);
+        return VR4300_OK;
+    case 0x05: /* DMTC0 */
+        REQUIRE_64BIT();
+        cp0_write(cpu, rd, cpu->gpr[rt]);
+        return VR4300_OK;
+    default:
+        break;
+    }
+    if (RS(instr) & 0x10) { /* CO */
+        if (FUNCT(instr) == 0x18) { /* ERET: no delay slot */
+            uint64_t target;
+            if (cpu->cp0_status & VR4300_STATUS_ERL) {
+                target = cpu->cp0_errorepc;
+                cpu->cp0_status &= ~VR4300_STATUS_ERL;
+            } else {
+                target = cpu->cp0_epc;
+                cpu->cp0_status &= ~VR4300_STATUS_EXL;
+            }
+            cpu->ll_bit = 0;
+            cpu->pc = addr_wrap(cpu, target);
+            cpu->next_pc = addr_wrap(cpu, cpu->pc + 4);
+            cpu->next_in_delay_slot = 0;
+            return VR4300_OK;
+        }
+        return VR4300_UNIMPLEMENTED; /* TLBR/TLBWI/TLBWR/TLBP and phi codes */
+    }
+    return raise(cpu, VR4300_EXC_RI); /* gamma: reserved rs codes */
 }
 
 Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
@@ -478,7 +761,31 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
         set_gpr(cpu, rt, a + sext16(imm));
         res = VR4300_OK;
         break;
+    case 0x10: /* COP0 */
+        res = exec_cop0(cpu, instr);
+        break;
+    case 0x1A: case 0x1B: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
+    case 0x25: case 0x26: case 0x27: case 0x30: case 0x34: case 0x37:
+        res = exec_load(cpu, instr);
+        break;
+    case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E:
+    case 0x38: case 0x3C: case 0x3F:
+        res = exec_store(cpu, instr);
+        break;
+    case 0x2F: /* CACHE: caches are not emulated; only the CP0 usability check */
+        if (!cp0_usable(cpu)) {
+            cpu->exc_ce = 0;
+            res = raise(cpu, VR4300_EXC_CPU);
+        } else {
+            res = VR4300_OK;
+        }
+        break;
+    /* Opcodes marked reserved in Figure 16-1 (p.544). */
+    case 0x13: case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x33: case 0x3B:
+        res = raise(cpu, VR4300_EXC_RI);
+        break;
     default:
+        /* COP1/COP2 and LWCz/SWCz/LDCz/SDCz: coprocessor (FPU) work, not integer. */
         res = VR4300_UNIMPLEMENTED;
         break;
     }
@@ -491,6 +798,7 @@ Vr4300Result vr4300_step(Vr4300 *cpu, const Vr4300Bus *bus) {
     uint64_t word;
 
     cpu->in_delay_slot = saved_next_ds;
+    cpu->bus = bus;
 
     /* Instruction fetch: must be word aligned (16.3, 6.4.7). */
     if (cur & 3) {
@@ -515,5 +823,37 @@ Vr4300Result vr4300_step(Vr4300 *cpu, const Vr4300Bus *bus) {
         cpu->next_pc = saved_next;
         cpu->next_in_delay_slot = saved_next_ds;
     }
+    return res;
+}
+
+/* ---- exception processing (6.4, Figure 6-14 p.201) ------------------------ */
+
+void vr4300_take_exception(Vr4300 *cpu) {
+    uint32_t cause = cpu->cp0_cause & ~(VR4300_CAUSE_EXC_MASK);
+    cause |= (uint32_t)cpu->exc_code << VR4300_CAUSE_EXC_SHIFT;
+    if (cpu->exc_code == VR4300_EXC_CPU)
+        cause = (cause & ~VR4300_CAUSE_CE_MASK) | ((uint32_t)cpu->exc_ce << VR4300_CAUSE_CE_SHIFT);
+
+    if (!(cpu->cp0_status & VR4300_STATUS_EXL)) {
+        /* cpu->pc is the faulting instruction (see vr4300_step). */
+        if (cpu->in_delay_slot) {
+            cause |= VR4300_CAUSE_BD;
+            cpu->cp0_epc = addr_wrap(cpu, cpu->pc - 4);
+        } else {
+            cause &= ~VR4300_CAUSE_BD;
+            cpu->cp0_epc = cpu->pc;
+        }
+    }
+    cpu->cp0_cause = cause;
+    cpu->cp0_status |= VR4300_STATUS_EXL; /* Kernel mode, interrupts disabled */
+
+    vr4300_set_pc(cpu, (cpu->cp0_status & VR4300_STATUS_BEV) ? VR4300_VECTOR_GENERAL_BEV
+                                                             : VR4300_VECTOR_GENERAL);
+}
+
+Vr4300Result vr4300_step_and_handle(Vr4300 *cpu, const Vr4300Bus *bus) {
+    Vr4300Result res = vr4300_step(cpu, bus);
+    if (res == VR4300_EXCEPTION)
+        vr4300_take_exception(cpu);
     return res;
 }

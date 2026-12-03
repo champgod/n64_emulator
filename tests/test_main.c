@@ -7,6 +7,10 @@ int main(void) {
     run_alu_tests();
     printf("Group 2: jumps and branches\n");
     run_branch_tests();
+    printf("Group 3: loads and stores\n");
+    run_ldst_tests();
+    printf("Group 3: system instructions and exceptions\n");
+    run_system_tests();
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

@@ -80,3 +80,72 @@ Uncertainties / choices:
    Left for FPU work.
 6. Non-zero fields that the encodings show as 0 (e.g. BLEZ rt, JR rd/sa) are
    not checked; the manual doesn't say what happens.
+
+---
+
+## Plan update (user instructions received during group 3)
+
+1. Finish integer groups 1-3 (this file's first three sections).
+2. Then **system control (COP0)**: exceptions, interrupts, the Count/Compare
+   timer and the TLB, with the same testing standard.
+3. Then **floating point (COP1)**.
+Each phase is committed locally; nothing is pushed.
+
+---
+
+## Group 3: loads, stores and system: DONE
+
+Loads: LB LBU LH LHU LW LWU LD LWL LWR LDL LDR LL LLD.
+Stores: SB SH SW SD SWL SWR SDL SDR SC SCD.
+System: SYSCALL, BREAK, SYNC, TGE/TGEU/TLT/TLTU/TEQ/TNE and immediate forms,
+MFC0/MTC0/DMFC0/DMTC0, ERET, CACHE (usability check only), reserved-
+instruction exceptions for every opcode Figure 16-1 marks reserved.
+Exception processing: `vr4300_take_exception()` / `vr4300_step_and_handle()`
+per Figure 6-14 (ExcCode/CE, EPC and BD unless EXL already set, EXL <- 1,
+vector by BEV). `vr4300_step()` keeps its group 2 "report only" behaviour, so
+group 2's tests stand unchanged.
+
+Full run: 140,926 checks, 0 failures (groups 1 + 2 unchanged, all re-run).
+Mutation check: 12 planted bugs (LWR sign-extension, SWL shift, SWR address,
+SC ignoring LLbit, delay-slot EPC, EXL-already-set EPC update, MFC0 sign
+extension, CP0 always usable, TGEIU signed, LH alignment, ERET not clearing
+LLbit, Cause fully writable): all caught. (One extra mutation was a no-op and
+was replaced.)
+
+Test edits to earlier groups (none weakened):
+- `test_unimplemented_groups` (group 1): LW/SYSCALL are now built, so the
+  "not yet implemented" check moved to COP1 (0x44000000) and TLBWI
+  (0x42000002). Same assertion, different opcode; history kept in comment.
+- `test_branch.c`: the bus initializer gained `NULL` for the new `write`
+  field (needed for -Wmissing-field-initializers). No assertion changed.
+
+Manual errata / inconsistencies:
+- p.181 text says the BEV=1 general vector in 32-bit mode is 0x80000180;
+  Table 6-4 (and the 64-bit text) give 0xBFC00200 + 0x180. Table used:
+  0xFFFFFFFFBFC00380.
+- DMTC0 description swaps rd/rt ("source register rd ... destination rt");
+  Operation (CPR[0,rd] <- GPR[rt]) followed.
+
+Uncertainties / choices:
+1. Endianness: big-endian only (BigEndianMem = 1, as on N64). Status.RE
+   (reverse endian in User mode) is NOT implemented.
+2. No address translation yet: the bus receives virtual addresses; no
+   kernel/supervisor-space protection (AdEL/AdES for user access to kseg),
+   no TLB exceptions. Planned for the COP0 phase.
+3. LWR in 64-bit form always sign-extends bit 31 (64-bit Operation line).
+   The p.466 table marks some upper bytes "X: not affected (32-bit mode)";
+   our registers are always 64-bit, so the 64-bit line was used.
+4. SC/SCD: the Operation does not clear LLbit after a store, so two SCs after
+   one LL both succeed (tested, manual-literal). Only ERET clears LLbit.
+   LLAddr (CP0 17) is not linked to LL; ll_addr holds the untranslated address.
+5. MTC0 to a 64-bit CP0 register (EPC, ErrorEPC) writes the whole GPR
+   (Operation: CPR[0,rd] <- GPR[rt]). Not verified against hardware.
+6. CP0 registers other than Status/Cause/EPC/BadVAddr/ErrorEPC are plain
+   storage for now (TLB, Count/Compare, Config, ... come in the COP0 phase).
+   CP0 hazards (Chapter 19) not modelled.
+7. CACHE: caches are not emulated; only the CP0-usable check is done.
+8. COP1/COP2, LWC1/SWC1/LDC1/SDC1 etc. return UNIMPLEMENTED (FPU phase).
+   TLB instructions and the "phi" CP0 function codes too (COP0 phase).
+9. Exceptions on the same instruction follow Table 6-5 where they can
+   collide here: CpU before RI (DMFC0), RI before address error (LD),
+   address error before bus error.
