@@ -296,8 +296,16 @@ static void test_sra(void) { /* p.509 */
     CHECK_EQ(shift(F_SRA, 0x7FFFFFF0, 4), 0x07FFFFFF);
     CHECK_EQ(shift(F_SRA, 0xFFFFFFFF80000000ull, 31), 0xFFFFFFFFFFFFFFFFull);
     CHECK_EQ(shift(F_SRA, 0x0000000080000000ull, 0), 0xFFFFFFFF80000000ull);
-    /* Per manual Operation, only GPR[rt]31..0 is used: 0x1_80000000 >> 1 */
+    /* Was written from the manual (only GPR[rt]31..0 used); the value is the
+       same under the hardware model: 0x1_80000000 >> 1 = 0xC0000000 */
     CHECK_EQ(shift(F_SRA, 0x0000000180000000ull, 1), 0xFFFFFFFFC0000000ull);
+    /* Hardware model (Dillon's n64-tests, user decision 2026-12-03): the
+       64-bit register is shifted, then bits 31..0 sign-extended. Each of these
+       fails under the manual's formula (p.509). */
+    CHECK_EQ(shift(F_SRA, 0x0000000080000000ull, 4), 0x08000000);             /* manual: 0xFFFFFFFFF8000000 */
+    CHECK_EQ(shift(F_SRA, 0x0000000100000000ull, 1), 0xFFFFFFFF80000000ull);  /* manual: 0 */
+    CHECK_EQ(shift(F_SRA, 0xFFFFFFFF7FFFFFFFull, 31), 0xFFFFFFFFFFFFFFFEull); /* manual: 0 */
+    CHECK_EQ(shift(F_SRA, 0x123456789ABCDEF0ull, 8), 0x789ABCDE);             /* manual: 0xFFFFFFFFFF9ABCDE */
 }
 
 static void test_sllv_srlv_srav(void) { /* pp.504, 512, 510: amount = rs4..0 */
@@ -307,7 +315,14 @@ static void test_sllv_srlv_srav(void) { /* pp.504, 512, 510: amount = rs4..0 */
     CHECK_EQ(rtype(F_SRLV, 36, 0x80000000), 0x08000000);
     CHECK_EQ(rtype(F_SRLV, 0, 0x80000000), 0xFFFFFFFF80000000ull);
     CHECK_EQ(rtype(F_SRLV, 31, 0xFFFFFFFF80000000ull), 1);
-    CHECK_EQ(rtype(F_SRAV, 63, 0x80000000), 0xFFFFFFFFFFFFFFFFull);
+    /* Changed 2026-12-03 (user decision: hardware over manual p.510): was
+       0xFFFFFFFFFFFFFFFF from the manual's formula; hardware shifts the 64-bit
+       register, so 0x00000000_80000000 >> 31 = 1. */
+    CHECK_EQ(rtype(F_SRAV, 63, 0x80000000), 1);
+    CHECK_EQ(rtype(F_SRAV, 63, 0xFFFFFFFF80000000ull), 0xFFFFFFFFFFFFFFFFull);
+    CHECK_EQ(rtype(F_SRAV, 0x20, 0x0000000100000000ull), 0);                       /* amount 0 */
+    CHECK_EQ(rtype(F_SRAV, 0x21, 0x0000000100000000ull), 0xFFFFFFFF80000000ull);    /* manual: 0 */
+    CHECK_EQ(rtype(F_SRAV, 8, 0x123456789ABCDEF0ull), 0x789ABCDE);                  /* manual: 0xFFFFFFFFFF9ABCDE */
     CHECK_EQ(rtype(F_SRAV, 4, 0x7FFFFFF0), 0x07FFFFFF);
     CHECK_EQ(rtype(F_SRAV, 32, 0xFFFFFFFF80000000ull), 0xFFFFFFFF80000000ull);
 }

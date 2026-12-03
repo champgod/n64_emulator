@@ -392,3 +392,11 @@ sign-extended 32-bit value and differ otherwise (Group 1 uncertainty #3).
 Existing test `test_alu.c:310` (SRAV by 31 of 0x0000000080000000 -> all
 ones) encodes the manual's result; hardware per the suite gives 1.
 Not changed: waiting for a decision (manual vs hardware).
+
+**Decision (user, 2026-12-03): follow hardware.** SRA/SRAV now compute
+`sext32(low32((int64)rt >> s))`; `sra32` removed. `test_alu.c:310` expected
+value changed from 0xFFFFFFFFFFFFFFFF (manual) to 1 (hardware), with a
+comment giving the history; 8 new SRA/SRAV checks added, each failing under
+the manual's formula (restoring the manual formula: SRA 4 failures, SRAV 3).
+Re-run: unit tests 144,025 checks, 0 failures; ROMs 26 of 26 pass.
+Group 1 uncertainty #3 is resolved by this.

@@ -43,14 +43,6 @@ static uint64_t sra64(uint64_t x, unsigned s) {
     return r;
 }
 
-/* Arithmetic right shift of a 32-bit value, for 0 <= s <= 31. */
-static uint32_t sra32(uint32_t x, unsigned s) {
-    uint32_t r = x >> s;
-    if (x & 0x80000000u)
-        r |= ~(0xFFFFFFFFu >> s);
-    return r;
-}
-
 static void set_gpr(Vr4300 *cpu, unsigned r, uint64_t v) {
     if (r != 0) /* "Attempts to alter the content of GPR[0] have no effect." (p.365) */
         cpu->gpr[r] = v;
@@ -259,8 +251,11 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     case 0x02: /* SRL */
         set_gpr(cpu, rd, sext32(b32 >> sa));
         return VR4300_OK;
-    case 0x03: /* SRA: temp <- (GPR[rt]31)^s || GPR[rt]31...s */
-        set_gpr(cpu, rd, sext32(sra32(b32, sa)));
+    case 0x03: /* SRA. NOT the manual's formula (p.509, bit 31 shifted in):
+                  hardware shifts the whole 64-bit register, then sign-extends
+                  bits 31..0 (Dillon's n64-tests; differs only when rt is not
+                  a sign-extended 32-bit value). Decided by the user. */
+        set_gpr(cpu, rd, sext32((uint32_t)sra64(b, sa)));
         return VR4300_OK;
     case 0x04: /* SLLV */
         set_gpr(cpu, rd, sext32(b32 << (a & 31u)));
@@ -268,8 +263,8 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     case 0x06: /* SRLV */
         set_gpr(cpu, rd, sext32(b32 >> (a & 31u)));
         return VR4300_OK;
-    case 0x07: /* SRAV */
-        set_gpr(cpu, rd, sext32(sra32(b32, (unsigned)(a & 31u))));
+    case 0x07: /* SRAV: 64-bit shift like SRA above (manual p.510 differs) */
+        set_gpr(cpu, rd, sext32((uint32_t)sra64(b, (unsigned)(a & 31u))));
         return VR4300_OK;
 
     /* -- register jumps (pp.437-438) -- */
