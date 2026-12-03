@@ -408,12 +408,22 @@ static void test_rsp_missing_ops_not_from_wiki(void) {
        ops (COP2 with bit 25) are counted until step 2b. Since step 2b
        VMULF executes too (expected 1 before); only compares/selects (2c)
        and the VRCP group (2d) are counted, so VLT is added (expected 1).
-       Since step 2c VLT executes; VRCP (0x30) is the pending op. */
+       Since step 2c VLT executes; VRCP (0x30) is the pending op. Since
+       step 2d every vector instruction executes and the counter is gone,
+       so the check is now that all four run: VMULF sets each accumulator
+       lane to 0x8000 (rounding), LBV/SBV move byte 0, and VRCP of 0 gives
+       0x7FFFFFFF (lane 0 = 0xFFFF, high half latched) and sets the
+       accumulator low slice to vt (0). */
     reset();
+    dmem[0] = 0;
     emit(0x4A000000u); emit(0xC8000000u); emit(0xE8000000u); /* VMULF, LBV, SBV */
+    for (int n = 0; n < 3; n++) rsp_step(&rsp);
+    for (unsigned i = 0; i < 8; i++) CHECK_EQ(rsp.acc[i], 0x8000u);
     emit(0x4A000030u);                                       /* VRCP */
-    for (int n = 0; n < 4; n++) rsp_step(&rsp);
-    CHECK_EQ(rsp.vu_unimplemented, 1);
+    rsp_step(&rsp);
+    CHECK_EQ(rsp.vr[0][0], 0xFF); CHECK_EQ(rsp.vr[0][1], 0xFF);
+    CHECK_EQ(rsp.div_out, 0x7FFF);
+    for (unsigned i = 0; i < 8; i++) CHECK_EQ(rsp.acc[i], 0);
 }
 
 
@@ -1153,6 +1163,178 @@ static void test_rsp_vu_vrnd_not_from_wiki(void) {
     }
 }
 
+
+/* ==== Vector unit: single-lane instructions (step 2d) ======================= */
+
+/* The wiki's pseudo-code for the source lane, literally:
+     de(2..0) = vd_elem(2..0); msb = highest_set_bit(vt_elem)
+     se(2..0) = vd_elem(2..msb) || vt_elem(msb-1..0)
+   (vt_elem = 0 has no set bit: every bit comes from vd_elem.) */
+static unsigned wiki_se(unsigned vt_elem, unsigned vd_elem) {
+    int msb = -1;
+    for (int b = 3; b >= 0; b--) if (vt_elem >> b & 1) { msb = b; break; }
+    if (msb < 0) return vd_elem & 7;
+    unsigned low = vt_elem & ((1u << msb) - 1u), keep = ~((1u << msb) - 1u) & 7u;
+    return (vd_elem & keep) | low;
+}
+
+/* nemu64-test op_vmov_vrcp.rs: its own table generation and rcp()/rsq()
+   (a different formulation from the implementation's, ares-style one). */
+static uint16_t n_rcp_tab[512], n_rsq_tab[512];
+static void n_tables(void) {
+    n_rcp_tab[0] = 0xFFFF;
+    for (uint64_t i = 1; i < 512; i++) n_rcp_tab[i] = (uint16_t)((((1ull << 34) / (i + 512)) + 1) >> 8);
+    for (uint64_t i = 0; i < 512; i++) {
+        uint64_t a = i < 256 ? i + 256 : ((i - 256) << 1) + 512, b = 1ull << 17;
+        for (uint64_t inc = 512; inc; inc >>= 1)
+            while (a * (b + inc) * (b + inc) < (1ull << 44)) b += inc;
+        n_rsq_tab[i] = (uint16_t)(b >> 1);
+    }
+}
+static uint32_t n_rcp_rsq(uint32_t v, int rsq) {
+    if (v == 0) return 0x7FFFFFFFu;
+    if (v == 0xFFFF8000u) return 0xFFFF0000u;
+    uint32_t adj = v > 0xFFFF8000u ? v - 1 : v;
+    int neg = (int32_t)adj < 0;
+    uint32_t pos = neg ? ~adj : adj;
+    unsigned shift = (unsigned)__builtin_clz(pos) + 1;
+    uint32_t sh = pos << (shift & 31u), r; /* Rust wrapping_shl masks the amount */
+    if (rsq) {
+        unsigned idx = (sh >> 24) | ((shift & 1u) << 8);
+        r = (0x40000000u | (uint32_t)n_rsq_tab[idx] << 14) >> ((32 - shift) >> 1);
+    } else {
+        unsigned idx = sh >> 23;
+        r = (0x40000000u | (uint32_t)n_rcp_tab[idx] << 14) >> (32 - shift);
+    }
+    return neg ? ~r : r;
+}
+
+static uint32_t sl(unsigned op, unsigned vd, unsigned de, unsigned vt, unsigned e) {
+    return (0x12u << 26) | (1u << 25) | (e << 21) | (vt << 16) | (de << 11) | (vd << 6) | op;
+}
+
+/* Every single-lane op, every e, every vd_elem (0..31): only lane de of vd
+   changes; accumulator low = vt with the broadcast applied, high and mid
+   unchanged (nemu64-test run_test). VMOV's source lane is the wiki's se;
+   the VRCP/VRSQ family's is e & 7 (hardware; contradicts the wiki for
+   e < 8, see docs/overnight.md). */
+static void test_rsp_vu_single_lane_lanes(void) {
+    static const uint16_t VT[8] = { 0x0880, 0x0990, 0xFAA0, 0x0BB0, 0x8000, 0x0DD0, 0xFFFF, 0x0001 },
+                          VD[8] = { 0x0000, 0x1001, 0x2002, 0x3003, 0x4004, 0x5005, 0x6006, 0x7007 };
+    static const unsigned ops[5] = { 0x33, 0x30, 0x34, 0x31, 0x35 };
+    for (unsigned k = 0; k < 5; k++)
+        for (unsigned e = 0; e < 16; e++)
+            for (unsigned de = 0; de < 32; de++) {
+                reset();
+                vload(1, VT); vload(2, VD);
+                for (unsigned i = 0; i < 8; i++) rsp.acc[i] = 0x0123456789ABull;
+                exec1(sl(ops[k], 2, de, 1, e));
+                unsigned src = ops[k] == 0x33 ? wiki_se(e, de) : (e & 7);
+                uint16_t want = ops[k] == 0x33 ? VT[src] : (uint16_t)n_rcp_rsq((uint32_t)(int32_t)(int16_t)VT[src], ops[k] >= 0x34);
+                for (unsigned i = 0; i < 8; i++) {
+                    CHECK_EQ(vlane(rsp.vr[2], i), i == (de & 7) ? want : VD[i]);
+                    CHECK_EQ(rsp.acc[i], 0x012345670000ull | VT[lanes[e][i]]);
+                }
+            }
+    /* VRCPH/VRSQH: lane de = high half of the last result; same source lane
+       and accumulator rules. */
+    for (unsigned e = 0; e < 16; e++)
+        for (unsigned de = 0; de < 32; de += 3) {
+            reset();
+            vload(1, VT); vload(2, VD);
+            exec1(sl(0x30, 3, 0, 1, e));
+            exec1(sl(e & 1 ? 0x32u : 0x36u, 2, de, 1, e));
+            uint32_t r = n_rcp_rsq((uint32_t)(int32_t)(int16_t)VT[e & 7], 0);
+            for (unsigned i = 0; i < 8; i++) {
+                CHECK_EQ(vlane(rsp.vr[2], i), i == (de & 7) ? (uint16_t)(r >> 16) : VD[i]);
+                CHECK_EQ(rsp.acc[i] & 0xFFFF, VT[lanes[e][i]]);
+            }
+            CHECK_EQ(rsp.div_in, VT[e & 7]);
+            CHECK_EQ(rsp.div_dp, 1);
+        }
+}
+
+/* Every 16-bit input (nemu64-test "all 16 bit values"), both halves. */
+static void test_rsp_vu_rcp_rsq_all_16bit(void) {
+    for (unsigned rq = 0; rq < 2; rq++)
+        for (uint32_t v = 0; v < 65536; v++) {
+            reset();
+            vset(rsp.vr[0], 0, (uint16_t)v);
+            exec1(sl(rq ? 0x34u : 0x30u, 1, 0, 0, 8));
+            exec1(sl(rq ? 0x36u : 0x32u, 2, 0, 0, 8));
+            uint32_t w = n_rcp_rsq((uint32_t)(int32_t)(int16_t)v, (int)rq);
+            CHECK_EQ(vlane(rsp.vr[1], 0), (uint16_t)w);
+            CHECK_EQ(vlane(rsp.vr[2], 0), (uint16_t)(w >> 16));
+        }
+}
+
+/* 32-bit inputs through VRCPH/VRCPL/VRCPH (nemu64-test "(32 bit)"): its
+   32 values plus 20000 pseudo-random ones. */
+static void test_rsp_vu_rcp_rsq_32bit(void) {
+    static const uint32_t T[32] = { 0, 1, 2, 0x2000, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x7FFFFFFE, 0x7FFFFFFF,
+        0x80000000, 0x80000001, 0x80000002, 0x80400000, 0xC0000000, 0xC0000002, 0xDEADF00D, 0xFFFEFFFF,
+        0xFFFF0000, 0xFFFF0001, 0xFFFF0012, 0xFFFF7FFF, 0xFFFF8000, 0xFFFF8001, 0xFFFF801E, 0xFFFF801F,
+        0xFFFF8020, 0xFFFF8021, 0xFFFF8040, 0xFFFFFFFD, 0xFFFFFFFE, 0xFFFFFFFF };
+    uint32_t x = 0x12345678u;
+    for (unsigned rq = 0; rq < 2; rq++)
+        for (unsigned n = 0; n < 20032; n++) {
+            uint32_t v;
+            if (n < 32) v = T[n];
+            else { x ^= x << 13; x ^= x >> 17; x ^= x << 5; v = x; }
+            reset();
+            vset(rsp.vr[0], 0, (uint16_t)(v >> 16)); vset(rsp.vr[0], 1, (uint16_t)v);
+            exec1(sl(rq ? 0x36u : 0x32u, 0, 2, 0, 8));
+            exec1(sl(rq ? 0x35u : 0x31u, 0, 3, 0, 9));
+            exec1(sl(rq ? 0x36u : 0x32u, 0, 2, 0, 8));
+            uint32_t got = (uint32_t)vlane(rsp.vr[0], 2) << 16 | vlane(rsp.vr[0], 3);
+            CHECK_EQ(got, n_rcp_rsq(v, (int)rq));
+        }
+}
+
+/* The hidden input register: set by VRCPH/VRSQH, read and cleared by
+   VRCPL/VRSQL, cleared by VRCP/VRSQ; the result's high half is shared.
+   Values copied from nemu64-test "VRCPH sets input for VRCPL" and "read
+   high ..." (input 0xE834 in every lane). */
+static void test_rsp_vu_rcp_hidden_registers_not_from_wiki(void) {
+    for (unsigned i = 0; i < 32; i++) {
+        reset();
+        for (unsigned l = 0; l < 8; l++) vset(rsp.vr[0], l, 0xE834);
+        unsigned seth = (i & 1) ? 0x32 : 0x36, rdl = (i & 2) ? 0x31 : 0x35;
+        exec1(sl(seth, 31, 0, 0, 8)); exec1(sl(seth, 30, 0, 0, 8));
+        exec1(sl(rdl, 2, 0, 0, 8)); exec1(sl(rdl, 3, 0, 0, 8));
+        exec1(sl((i & 4) ? 0x32u : 0x36u, 31, 0, 0, 8));
+        exec1(sl((i & 8) ? 0x30u : 0x34u, 31, 0, 0, 8));
+        exec1(sl((i & 16) ? 0x31u : 0x35u, 4, 0, 0, 8));
+        CHECK_EQ(vlane(rsp.vr[2], 0), (i & 2) ? 0xFFFA : 0x5BC2);
+        CHECK_EQ(vlane(rsp.vr[3], 0), (i & 2) ? 0x9E1B : 0xC2FF);
+        CHECK_EQ(vlane(rsp.vr[4], 0), (i & 16) ? 0x9E1B : 0xC2FF);
+    }
+    static const struct { unsigned op; uint16_t hi; } h[4] = { { 0x30, 0xFFFA }, { 0x31, 0xFFFF }, { 0x34, 0xFE5B }, { 0x35, 0xFFFE } };
+    for (unsigned k = 0; k < 4; k++) {
+        reset();
+        for (unsigned l = 0; l < 8; l++) vset(rsp.vr[0], l, 0xE834);
+        /* On hardware these four tests run in a row and each ends with
+           VRSQH (latching 0xE834 as a valid high input), so VRCPL/VRSQL see
+           the 32-bit 0xE834E834. Reproduce that state. */
+        exec1(sl(0x36, 5, 0, 0, 8));
+        exec1(sl(h[k].op, 1, 0, 0, 0));
+        exec1(sl(0x32, 2, 0, 0, 8)); exec1(sl(0x32, 3, 0, 0, 8));
+        exec1(sl(0x36, 4, 0, 0, 8)); exec1(sl(0x36, 5, 0, 0, 8));
+        for (unsigned r = 2; r <= 5; r++) CHECK_EQ(vlane(rsp.vr[r], 0), h[k].hi);
+    }
+    /* "Valid" is a separate flag, not a special value: after VRCPH with
+       high half 0, VRCPL of 0x8000 is the 32-bit 0x00008000, and the next
+       VRCPL (flag cleared) is the 16-bit -32768. */
+    reset();
+    vset(rsp.vr[0], 0, 0x0000); vset(rsp.vr[0], 1, 0x8000);
+    exec1(sl(0x32, 31, 0, 0, 8));
+    exec1(sl(0x31, 2, 0, 0, 9));
+    exec1(sl(0x31, 3, 0, 0, 9));
+    CHECK_EQ(vlane(rsp.vr[2], 0), (uint16_t)n_rcp_rsq(0x8000u, 0));
+    CHECK_EQ(vlane(rsp.vr[3], 0), (uint16_t)n_rcp_rsq(0xFFFF8000u, 0));
+    CHECK_EQ(rsp.div_out, 0xFFFF);
+}
+
 void run_rsp_tests(void) {
     RUN(test_rsp_alu);
     RUN(test_rsp_loads);
@@ -1176,4 +1358,9 @@ void run_rsp_tests(void) {
     RUN(test_rsp_vu_vsar);
     RUN(test_rsp_vu_vmacq);
     RUN(test_rsp_vu_vrnd_not_from_wiki);
+    n_tables();
+    RUN(test_rsp_vu_single_lane_lanes);
+    RUN(test_rsp_vu_rcp_rsq_all_16bit);
+    RUN(test_rsp_vu_rcp_rsq_32bit);
+    RUN(test_rsp_vu_rcp_hidden_registers_not_from_wiki);
 }

@@ -16,8 +16,11 @@
 
 static uint32_t sext16(uint32_t v) { return (uint32_t)(int32_t)(int16_t)(uint16_t)v; }
 
+static void build_tables(void);
+
 void rsp_init(Rsp *rsp, uint8_t *dmem, uint8_t *imem, const RspBus *bus) {
     memset(rsp, 0, sizeof *rsp);
+    build_tables();
     rsp->dmem = dmem;
     rsp->imem = imem;
     rsp->bus = bus;
@@ -357,6 +360,85 @@ static uint16_t clamp_unsigned(uint64_t a) {
     return x < 0 ? 0 : x > 32767 ? 0xFFFF : (uint16_t)x;
 }
 
+/* ---- vector unit: single-lane instructions (step 2d) ------------------------ */
+
+/* Reciprocal and inverse square root tables (NOT FROM THE WIKI: the wiki
+   names VRCP/VRSQ only). Generated as ares does (n64/rsp/rsp.cpp); nemu64-
+   test "RSP RCP/RSQ (verify table)" checks this generation against
+   hardware. RSQ: smallest b >= 2^17 with a * (b + 1)^2 >= 2^44, found by
+   binary search (ares counts up one by one; same result). */
+static uint16_t rcp_tab[512], rsq_tab[512];
+static void build_tables(void) {
+    if (rcp_tab[0])
+        return;
+    rcp_tab[0] = 0xFFFF;
+    for (uint64_t i = 1; i < 512; i++)
+        rcp_tab[i] = (uint16_t)(((1ull << 34) / (i + 512) + 1) >> 8);
+    for (uint64_t i = 0; i < 512; i++) {
+        uint64_t a = (i + 512) >> (i & 1), lo = 1ull << 17, hi = 1ull << 21;
+        while (lo < hi) { /* smallest b in [lo, hi] with a(b+1)^2 >= 2^44 */
+            uint64_t mid = (lo + hi) / 2;
+            if (a * (mid + 1) * (mid + 1) >= (1ull << 44)) hi = mid;
+            else lo = mid + 1;
+        }
+        rsq_tab[i] = (uint16_t)(lo >> 1);
+    }
+}
+
+/* 32-bit reciprocal (or inverse square root) of a signed input (ares). */
+static uint32_t rcp_rsq(int32_t input, int rsq) {
+    int32_t mask = input >> 31, data = input ^ mask;
+    if (input > -32768)
+        data -= mask;
+    if (data == 0)
+        return 0x7FFFFFFFu;
+    if (input == -32768)
+        return 0xFFFF0000u;
+    unsigned shift = (unsigned)__builtin_clz((uint32_t)data);
+    unsigned index = (unsigned)((((uint64_t)(uint32_t)data << shift) & 0x7FC00000u) >> 22);
+    int32_t r = rsq ? rsq_tab[(index & 0x1FEu) | (shift & 1u)] : rcp_tab[index];
+    r = (0x10000 | r) << 14;
+    r = (rsq ? r >> ((31 - shift) >> 1) : r >> (31 - shift)) ^ mask;
+    return (uint32_t)r;
+}
+
+/*
+ * VMOV, VRCP/VRCPL/VRCPH, VRSQ/VRSQL/VRSQH (wiki "Single-lane
+ * instructions"): de = vd_elem & 7, from the vs field. VMOV's source lane
+ * is the wiki's se rule (the broadcast table applied at lane de). The
+ * VRCP/VRSQ family reads lane e & 7 for every e (hardware, nemu64-test
+ * "register and element combinations"), which CONTRADICTS the wiki's rule
+ * for e < 8 (see docs/overnight.md). All of them set the accumulator low
+ * slice to vt with the broadcast applied (hardware).
+ */
+static void exec_single_lane(Rsp *rsp, uint32_t instr) {
+    unsigned op = instr & 63u, e = VE(instr), de = VS_(instr) & 7u;
+    const uint8_t *vt = rsp->vr[VT_(instr)];
+    uint16_t src = lane(vt, e & 7u), out;
+    for (unsigned i = 0; i < 8; i++)
+        rsp->acc[i] = (rsp->acc[i] & ~0xFFFFull) | lane(vt, bsel(e, i));
+    switch (op) {
+    case 0x33: /* VMOV */
+        out = lane(vt, bsel(e, de));
+        break;
+    case 0x32: case 0x36: /* VRCPH, VRSQH */
+        rsp->div_in = src;
+        rsp->div_dp = 1;
+        out = rsp->div_out;
+        break;
+    default: { /* VRCP, VRCPL, VRSQ, VRSQL */
+        int lng = op == 0x31 || op == 0x35;
+        int32_t in = lng && rsp->div_dp ? (int32_t)((uint32_t)rsp->div_in << 16 | src) : (int16_t)src;
+        uint32_t r = rcp_rsq(in, op >= 0x34);
+        rsp->div_dp = 0;
+        rsp->div_out = (uint16_t)(r >> 16);
+        out = (uint16_t)r;
+        break;
+    }
+    }
+    set_lane(rsp->vr[VD_(instr)], de, out);
+}
+
 static void exec_vu(Rsp *rsp, uint32_t instr) {
     unsigned op = instr & 63u, e = VE(instr);
     const uint8_t *vs = rsp->vr[VS_(instr)], *vtr = rsp->vr[VT_(instr)];
@@ -566,7 +648,7 @@ static void exec_vu(Rsp *rsp, uint32_t instr) {
         rsp->vco = 0;
         break;
     case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36:
-        rsp->vu_unimplemented++; /* VRCP group: step 2d */
+        exec_single_lane(rsp, instr);
         return;
     default:
         /* Unassigned opcodes (VSUT, VADDB..VSUM, 0x1E/0x1F, 0x2E/0x2F,

@@ -809,3 +809,30 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,067,735 checks, 0 failures.
 - Dillon's: 26 of 26.
 - nemu64-test: **Failed 73 of 4637**, down from 81. All 8 compare/select tests fixed, no new failures.
+
+## RSP step 2d: VMOV, VRCP/VRCPL/VRCPH, VRSQ/VRSQL/VRSQH (2026-12-03)
+
+**Sources:**
+- Wiki "Single-lane instructions": encoding, de = vd_elem & 7, and the se pseudo-code. VMOV follows the se rule, which equals the broadcast table applied at lane de. nemu64 confirms this for VMOV on all e × vd_elem.
+- Tables, algorithm and hidden registers follow hardware (NOT FROM THE WIKI). The tables are generated as in ares rsp.cpp, which nemu64's "verify table" tests check against hardware. RSQ uses a binary search with the same result as ares's count-up loop.
+- **WIKI CONTRADICTION, PENDING USER APPROVAL:** VRCP/VRCPL/VRSQ/VRSQL/VRCPH/VRSQH read source lane `e & 7` for every e. That is hardware: nemu64 "register and element combinations" sweeps all 16 e and passes only this way. For e < 8 it contradicts the wiki's se rule. Implemented as hardware, matching every previous decision. Easy to revert if the user prefers the wiki.
+
+**Behavior:**
+- All seven instructions set accumulator low = vt with the broadcast applied; high and mid are unchanged.
+- Hidden state (div_in, div_dp, div_out): VRCPH/VRSQH latch the high input and set valid. VRCPL/VRSQL use it only if valid. VRCP/VRSQ/VRCPL/VRSQL clear valid. VRCPH/VRSQH output the high half of the last result.
+- History: the step-1 pending-op counter (`vu_unimplemented`) is removed because every VU op now runs. `test_rsp_missing_ops_not_from_wiki` now checks that the four instructions execute (comment).
+
+**Tests:**
+- New suites, about 346,000 checks.
+  - Every single-lane op × all e × all 32 vd_elem. VMOV uses the wiki's se pseudo-code written out literally.
+  - Every 16-bit input for VRCP and VRSQ.
+  - 32-bit inputs through H/L/H: nemu64's 32 values plus 20,000 random ones.
+  - Hidden-register sequences with nemu64's hardware constants.
+- The oracle is nemu64's own rcp()/rsq() with its own table layout, a formulation independent of the implementation.
+- Note: nemu64's "read high VRCPL/VRSQL" values depend on the VRSQH that ends the previous test on hardware. The unit test reproduces that state explicitly.
+- **Mutation check for 2d: NOT DONE yet** (the session's usage limit was reached). To do next.
+
+**Results:**
+- Unit tests: 4,414,204 checks, 0 failures.
+- Dillon's: 26 of 26.
+- nemu64-test: **Failed 53 of 4637**, down from 73. All 20 reciprocal-group tests fixed, no new failures. The only RSP failure left is "STATUS: start-valid" (RDP, later step).
