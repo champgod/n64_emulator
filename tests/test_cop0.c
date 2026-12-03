@@ -1009,15 +1009,16 @@ static void test_unused_cop0_latch_not_from_manual(void) {
 
 /* TagLo, TagHi (5.4.8, Figure 5-18), PErr (Figure 6-11), CacheErr (Figure
    6-12). From the manual: RFU bits read 0, CacheErr is read-only. nemu64-test
-   agrees for TagHi (0), PErr (mask 0xFF), CacheErr (0). TagLo: the manual's
-   mask is used here; hardware differs (see docs/overnight.md, waiting for
-   the user). */
+   agrees for TagHi (0), PErr (mask 0xFF), CacheErr (0). TagLo: CONTRADICTS
+   THE MANUAL (user-approved: follow hardware): all 32 bits are kept
+   (nemu64-test "TagLo (masking)"). History: expected
+   vals[i] & 0x0FFFFFC0u (PTagLo 27:8, PState 7:6). */
 static void test_tag_perr_cacheerr(void) {
     static const uint64_t vals[] = { 0xF123456789ABCDEFull, ~0ull, 0xFFFFFFFFull, 0x1FFFFFFFFull, 0 };
     boot(ST_KERNEL);
     for (unsigned i = 0; i < 5; i++) {
         wr(28, vals[i]);
-        CHECK_EQ(rd(28), vals[i] & 0x0FFFFFC0u); /* PTagLo 27:8, PState 7:6 */
+        CHECK_EQ(rd(28), (uint32_t)vals[i]); /* all 32 bits (read with DMFC0) */
         wr(29, vals[i]);
         CHECK_EQ(rd(29), 0);
         wr(26, vals[i]);

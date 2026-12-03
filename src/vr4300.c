@@ -725,6 +725,15 @@ static Vr4300Result bus_write(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t 
  * or W (store) set. The Watch exception is not taken while EXL = 1.
  */
 static Vr4300Result data_translate(Vr4300 *cpu, uint64_t ea, int store, uint64_t *pa) {
+    /* CONTRADICTS THE MANUAL (user-approved: follow hardware). Every
+       load/store page says "In the 32-bit Kernel mode, the high-order 32
+       bits are ignored during virtual address creation". Hardware computes
+       the 64-bit sum base + offset and, with 32-bit addressing, raises
+       AdEL/AdES when it is not a sign-extended 32-bit value, with the full
+       64-bit address in BadVAddr (nemu64-test "LW/SW with address not
+       sign extended"). History: the sum was wrapped to sext32. */
+    if (!vr4300_64bit_addressing(cpu) && ea != sext32((uint32_t)ea))
+        return address_error(cpu, ea, store);
     if (vr4300_translate(cpu, ea, store ? VR4300_ACCESS_STORE : VR4300_ACCESS_LOAD, pa) != VR4300_OK)
         return VR4300_EXCEPTION;
     if (!(cpu->cp0_status & VR4300_STATUS_EXL) && (cpu->cp0_watchlo & (store ? 1u : 2u)) &&
@@ -762,7 +771,7 @@ static Vr4300Result addr_error(Vr4300 *cpu, uint64_t vaddr, int store) {
 
 static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
     unsigned op = OP(instr), rt = RT(instr);
-    uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr)));
+    uint64_t vaddr = cpu->gpr[RS(instr)] + sext16(IMM(instr)) /* checked in data_translate */;
     uint64_t old = cpu->gpr[rt], m, pa, ra;
     unsigned k;
 
@@ -866,7 +875,7 @@ static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
 
 static Vr4300Result exec_store(Vr4300 *cpu, uint32_t instr) {
     unsigned op = OP(instr), rt = RT(instr);
-    uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr)));
+    uint64_t vaddr = cpu->gpr[RS(instr)] + sext16(IMM(instr)) /* checked in data_translate */;
     uint64_t v = cpu->gpr[rt], pa, ra = vaddr ^ re_xor(cpu, 1);
     unsigned k;
 
@@ -1001,8 +1010,13 @@ static void cp0_write(Vr4300 *cpu, unsigned r, uint64_t v) {
     case VR4300_CP0_ERROREPC: cpu->cp0_errorepc = v; break;
     case 26: cpu->cp0_other[26] = v32 & 0xFFu; break; /* PErr: Diagnostic 7:0 (Figure 6-11) */
     case 27: break;                                    /* CacheErr: read-only, 0 (Figure 6-12) */
-    case 28: /* TagLo: PTagLo 27:8, PState 7:6; rest RFU, reads 0 (Figure 5-18) */
-        cpu->cp0_other[28] = v32 & 0x0FFFFFC0u;
+    case 28: /* TagLo */
+        /* CONTRADICTS THE MANUAL (user-approved: follow hardware). Figure
+           5-18: PTagLo 27:8, PState 7:6, the rest RFU reading 0 (mask
+           0x0FFFFFC0). Hardware keeps all 32 bits (nemu64-test "TagLo
+           (masking)": f123456789abcdef reads back 89abcdef). History: was
+           masked with 0x0FFFFFC0. */
+        cpu->cp0_other[28] = v32;
         break;
     case 29: break;                                    /* TagHi: all RFU, reads 0 (Figure 5-18) */
     default: break;                                    /* unused: only the latch */
@@ -1453,7 +1467,20 @@ static Vr4300Result fp_cvt_float(Vr4300 *cpu, unsigned fmt, unsigned to, unsigne
     int rm = host_rounding(cpu->fcr31);
     if (fmt == FMT_S || fmt == FMT_D) {
         FpClass c = fp_class(a, fmt == FMT_D);
-        if (c.nan || c.inf || c.denorm) /* 8.2.7 Restrictions */
+        /* CONTRADICTS THE MANUAL (user-approved: follow hardware). 8.2.7
+           lists an infinity or NaN operand of CVT.S.D / CVT.D.S as an
+           unimplemented operation (E). Hardware (nemu64-test "COP1:
+           CVT.S.fmt" / "CVT.D.fmt"): infinity converts to the same
+           infinity with no flags; an S-NaN (fraction MSB set; nemu64 names
+           these "quiet", IEEE-2008 style) gives the default Q-NaN with V;
+           a Q-NaN (MSB clear) and a denormal are still E, as in the manual.
+           History: all NaNs and infinities raised E. */
+        if (c.inf)
+            return fp_commit(cpu, 0, 0, fd, to, to == FMT_D ? (c.neg ? 0xFFF0000000000000ull : 0x7FF0000000000000ull)
+                                                           : (c.neg ? 0xFF800000ull : 0x7F800000ull));
+        if (c.snan)
+            return fp_commit(cpu, FX_V, 0, fd, to, to == FMT_D ? QNAN_D : QNAN_S);
+        if (c.nan || c.denorm) /* 8.2.7 Restrictions */
             return fp_commit(cpu, FX_E, 0, fd, to, 0);
         r = host_op(to == FMT_S ? HOP_TO_S : HOP_TO_D, a, 0, fmt == FMT_D, rm, &exc);
         return fp_commit(cpu, exc,
@@ -1662,7 +1689,7 @@ static Vr4300Result exec_cop1_mem(Vr4300 *cpu, uint32_t instr) {
     unsigned op = OP(instr), ft = RT(instr);
     if (!cp1_usable(cpu))
         return raise(cpu, VR4300_EXC_CPU);
-    uint64_t vaddr = addr_wrap(cpu, cpu->gpr[RS(instr)] + sext16(IMM(instr))), m;
+    uint64_t vaddr = cpu->gpr[RS(instr)] + sext16(IMM(instr)) /* checked in data_translate */, m;
     switch (op) {
     case 0x31: /* LWC1 */
         if (vaddr & 3) return addr_error(cpu, vaddr, 0);

@@ -635,4 +635,33 @@ They are outside the six approved, so per the standing rule they are batched her
 - Revert check: all 8 removals are caught.
 - nemu64-test: **Failed 365 of 4637** (all 7 RE tests pass). Dillon's: 26 of 26. Unit tests: 472,765 checks, 0 failures.
 
-**Still open:** the three contradictions above (user decision). The rest of the nemu64 failures are RSP/RDP/cache/system features outside the CPU.
+### The three new contradictions: switched to hardware (user-approved, 2026-12-03)
+
+Every changed expectation keeps its old value in a history comment. New tests fail under the old behavior; the revert check confirms all four reverts are caught.
+
+1. **CVT.S.D / CVT.D.S.**
+   - Infinity converts with no flags.
+   - An S-NaN (fraction MSB set) gives the default Q-NaN (0x7FBFFFFF / 0x7FF7FFFFFFFFFFFF) with V, or a trap if V is enabled.
+   - A Q-NaN or a denormal is still E, as in the manual.
+   - **Correction to what I told the user:** I first said "quiet NaN converts". nemu64 uses IEEE-2008 names, where its "qNAN" values (fraction MSB set) are the VR4300's *signaling* NaNs. Its "signalling" NaNs (MSB clear, the VR4300's quiet ones) still raise E on hardware. The change is that narrower one.
+   - Tests: test_cvt_inf_snan_hardware. test_convert_float_formats keeps the Q-NaN/denormal E checks and has its three changed lines in a history comment.
+2. **Addresses not sign-extended with 32-bit addressing.**
+   - data_translate raises AdEL/AdES (full 64-bit BadVAddr, Context/XContext loaded) when base + offset is not a sign-extended 32-bit value.
+   - This covers every load/store (all go through data_translate), including LWC1/SWC1 and LL/SC.
+   - CACHE is unchanged: no evidence for it, and it doesn't translate here.
+   - The overflow case (sign-extended base + offset leaving the 32-bit range, e.g. 0x7FFFFFF8 + 8) follows from the same 64-bit sum. nemu64 only tests the base case.
+   - Test changes:
+     - test_address_calculation's p.441 check now expects AdEL (history comment).
+     - test_load_bus_error / test_store_bus_error used KSEG0 - 1 (0xFFFFFFFF7FFFFFFF, not sign-extended). Their DBE check moved to 0x7FFFFFFF, and the old address is now an extra AdEL/AdES check.
+     - New: test_address_not_sign_extended.
+3. **TagLo.**
+   - Keeps all 32 bits.
+   - test_tag_perr_cacheerr has a history comment.
+   - Side effect: nemu64 "cache: Cache write unused bits" now fails. It stores TagLo into a cache line and loads it back, expecting the cache tag to drop the unused bits (0x0FFFFFC0). It passed before only because the register mask stood in for the missing cache. It belongs to cache emulation.
+
+**Results:**
+- nemu64-test: **Failed 350 of 4637** (365 before: 16 fixed, 1 new as above).
+- Dillon's: 26 of 26.
+- Unit tests: 472,885 checks, 0 failures (-Werror, ASan/UBSan).
+
+**Open:** the remaining nemu64 failures are caches, RSP/RDP and other system features (from the earlier triage; this run's full list hasn't been re-sorted).

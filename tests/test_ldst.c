@@ -125,11 +125,18 @@ static void test_address_calculation(void) {
     CHECK_EQ(cpu.gpr[2], 0x11223344);
     CHECK_EQ(mem_op(OP_LW, D, 0x7FFC, RT_INIT), VR4300_OK);
     CHECK_EQ(cpu.gpr[2], 0x11223344);
-    /* 32-bit Kernel mode: "the high-order 32 bits are ignored during virtual
-       address creation" (p.441) -> 0x0000000080001000 means 0xFFFFFFFF80001000 */
+    /* 32-bit Kernel mode, base 0x0000000080001000. Manual p.441: "the
+       high-order 32 bits are ignored during virtual address creation", so
+       it would mean 0xFFFFFFFF80001000. CONTRADICTS THE MANUAL
+       (user-approved: follow hardware): AdEL, BadVAddr = the full address
+       (nemu64-test "LW with address not sign extended"). History: expected
+       VR4300_OK and gpr[2] == 0x11223344. */
     cpu.gpr[1] = 0x0000000080001000ull;
-    CHECK_EQ(vr4300_execute(&cpu, enc_i(OP_LW, 1, 2, 0)), VR4300_OK);
-    CHECK_EQ(cpu.gpr[2], 0x11223344);
+    cpu.gpr[2] = RT_INIT;
+    CHECK_EQ(vr4300_execute(&cpu, enc_i(OP_LW, 1, 2, 0)), VR4300_EXCEPTION);
+    CHECK_EQ(cpu.exc_code, VR4300_EXC_ADEL);
+    CHECK_EQ(cpu.bad_vaddr, 0x0000000080001000ull);
+    CHECK_EQ(cpu.gpr[2], RT_INIT);
     /* 64-bit addressing: the same base is a different (unmapped here) address */
     cpu.cp0_status = ST_KERNEL | VR4300_STATUS_KX;
     cpu.gpr[2] = RT_INIT;
@@ -156,7 +163,12 @@ static void test_load_bus_error(void) { /* 6.4.9: DBE, BadVAddr not set (p.164) 
     setup(ST_KERNEL);
     cpu.bad_vaddr = 0x1234;
     load_exc(OP_LW, KSEG0 + TMEM_SIZE, VR4300_EXC_DBE);
-    load_exc(OP_LB, KSEG0 - 1, VR4300_EXC_DBE);
+    /* History: was load_exc(OP_LB, KSEG0 - 1, DBE). KSEG0 - 1 is
+       0xFFFFFFFF7FFFFFFF, not sign-extended: AdEL on hardware (see
+       test_address_not_sign_extended). The byte below the test memory in
+       32-bit space is 0x7FFFFFFF. */
+    load_exc(OP_LB, 0x7FFFFFFFull, VR4300_EXC_DBE);
+    load_exc(OP_LB, KSEG0 - 1, VR4300_EXC_ADEL);
     /* Alignment is checked before the access: misaligned + unmapped -> AdEL */
     load_exc(OP_LW, KSEG0 + TMEM_SIZE + 2, VR4300_EXC_ADEL);
 }
@@ -317,7 +329,9 @@ static void test_store_round_trip(void) {
 static void test_store_bus_error(void) {
     setup(ST_KERNEL);
     store_exc(OP_SW, KSEG0 + TMEM_SIZE, 1, VR4300_EXC_DBE);
-    store_exc(OP_SB, KSEG0 - 1, 1, VR4300_EXC_DBE);
+    /* History: was store_exc(OP_SB, KSEG0 - 1, 1, DBE); see test_load_bus_error */
+    store_exc(OP_SB, 0x7FFFFFFFull, 1, VR4300_EXC_DBE);
+    store_exc(OP_SB, KSEG0 - 1, 1, VR4300_EXC_ADES);
     store_exc(OP_SW, KSEG0 + TMEM_SIZE + 1, 1, VR4300_EXC_ADES); /* alignment first */
 }
 
@@ -637,12 +651,59 @@ static void test_reverse_endian_fetch(void) {
     CHECK_EQ(cpu.gpr[3], 2);
 }
 
+
+/* CONTRADICTS THE MANUAL (user-approved: follow hardware). With 32-bit
+   addressing, base + offset is computed in 64 bits; a sum that is not a
+   sign-extended 32-bit value raises AdEL/AdES with the full sum in BadVAddr
+   and Context/XContext loaded (nemu64-test "LW/SW with address not sign
+   extended"). The manual (p.441) ignores the upper 32 bits. */
+static void test_address_not_sign_extended(void) {
+    static const unsigned loads[] = { OP_LB, OP_LBU, OP_LH, OP_LHU, OP_LW, OP_LWL, OP_LWR, OP_LL };
+    static const unsigned stores[] = { OP_SB, OP_SH, OP_SW, OP_SWL, OP_SWR };
+    const uint64_t bad = 0x0000000080001000ull;
+    for (size_t i = 0; i < sizeof loads / sizeof *loads; i++) {
+        setup(ST_KERNEL);
+        load_exc(loads[i], bad, VR4300_EXC_ADEL);
+    }
+    for (size_t i = 0; i < sizeof stores / sizeof *stores; i++) {
+        setup(ST_KERNEL);
+        store_exc(stores[i], bad, 0x41424344, VR4300_EXC_ADES);
+    }
+    /* SC: AdES, LLbit untouched, rt unchanged */
+    setup(ST_KERNEL);
+    cpu.ll_bit = 1;
+    CHECK_EQ(mem_op(OP_SC, bad, 0, 7), VR4300_EXCEPTION);
+    CHECK_EQ(cpu.exc_code, VR4300_EXC_ADES);
+    CHECK_EQ(cpu.gpr[2], 7);
+    /* nemu64 checks Context (BadVPN2 = VA 31:13) on the AdEL */
+    setup(ST_KERNEL);
+    cpu.cp0_context = 0;
+    load_exc(OP_LW, bad, VR4300_EXC_ADEL);
+    CHECK_EQ(cpu.cp0_context, (bad >> 13) << 4);
+    /* The 64-bit sum is what is checked: a sign-extended base plus an offset
+       that leaves the 32-bit range is also not sign-extended (derived from
+       the same rule; nemu64 tests the base case only). */
+    setup(ST_KERNEL);
+    CHECK_EQ(mem_op(OP_LW, 0x0000000080000000ull, 8, RT_INIT), VR4300_EXCEPTION); /* base 0x7FFFFFF8 */
+    CHECK_EQ(cpu.exc_code, VR4300_EXC_ADEL);
+    CHECK_EQ(cpu.bad_vaddr, 0x0000000080000000ull);
+    /* Sign-extended sums are fine, in both halves of the 32-bit space */
+    setup(ST_KERNEL);
+    tmem_put32(D, 0x11223344);
+    CHECK_EQ(load(OP_LW, D, RT_INIT), 0x11223344);
+    /* 64-bit addressing (KX): no such check; the address is just unmapped
+       memory here (bus error) */
+    setup(ST_KERNEL | VR4300_STATUS_KX);
+    load_exc(OP_LW, bad, VR4300_EXC_DBE);
+}
+
 void run_ldst_tests(void) {
     RUN(test_lb_lbu);
     RUN(test_lh_lhu);
     RUN(test_lw_lwu);
     RUN(test_ld);
     RUN(test_address_calculation);
+    RUN(test_address_not_sign_extended);
     RUN(test_load_to_r0);
     RUN(test_load_bus_error);
     RUN(test_lwl_lwr_manual_examples);

@@ -707,6 +707,29 @@ static uint64_t cvt(unsigned fmt, unsigned funct, uint64_t src, uint32_t fcr31, 
 }
 #define LOW32(x) ((uint32_t)(x))
 
+
+/* CONTRADICTS THE MANUAL (user-approved: follow hardware). nemu64-test
+   "COP1: CVT.S.fmt" / "CVT.D.fmt": infinity converts with no flags; an
+   S-NaN (fraction MSB set; nemu64 calls these "quiet", IEEE-2008 naming)
+   gives the default Q-NaN with V. Manual 8.2.7: both E. */
+static void test_cvt_inf_snan_hardware(void) {
+    CHECK_EQ(LOW32(cvt(D, F_CVT_S, D_INF, RN, 0)), S_INF);
+    CHECK_EQ(LOW32(cvt(D, F_CVT_S, D_INF | (1ull << 63), RN, 0)), S_INF | 0x80000000u);
+    CHECK_EQ(cvt(S, F_CVT_D, S_INF, RN, 0), D_INF);
+    CHECK_EQ(cvt(S, F_CVT_D, S_INF | 0x80000000u, RZ, 0), D_INF | (1ull << 63));
+    /* nemu64 vectors: 0x7FF8000000000000, 0x7FFFFFFFFFFFFFFF, 0xFFF8..., 0xFFFF... */
+    static const uint64_t dn[] = { 0x7FF8000000000000ull, 0x7FFFFFFFFFFFFFFFull,
+                                   0xFFF8000000000000ull, 0xFFFFFFFFFFFFFFFFull };
+    for (unsigned i = 0; i < 4; i++)
+        CHECK_EQ(LOW32(cvt(D, F_CVT_S, dn[i], RN, V_)), 0x7FBFFFFFu);
+    static const uint32_t sn[] = { 0x7FC00000u, 0x7FFFFFFFu, 0xFFC00000u, 0xFFFFFFFFu };
+    for (unsigned i = 0; i < 4; i++)
+        CHECK_EQ(cvt(S, F_CVT_D, sn[i], RN, V_), 0x7FF7FFFFFFFFFFFFull);
+    /* V enabled: trap, fd unchanged */
+    trap_s(V_ << 7, D, F_CVT_S, D_SNAN, 0, V_);
+    trap_s(V_ << 7, S, F_CVT_D, S_SNAN, 0, V_);
+}
+
 static void test_convert_float_formats(void) { /* CVT.S, CVT.D (pp.573-578) */
     CHECK_EQ(cvt(S, F_CVT_D, 0x3FC00000u, RN, 0), 0x3FF8000000000000ull); /* 1.5, exact */
     CHECK_EQ(cvt(S, F_CVT_D, S_NZERO, RN, 0), 0x8000000000000000ull);
@@ -722,14 +745,19 @@ static void test_convert_float_formats(void) { /* CVT.S, CVT.D (pp.573-578) */
     /* underflow: 2^-140 is denormal in single */
     trap_s(0, D, F_CVT_S, 0x3730000000000000ull, 0, E_);
     CHECK_EQ(LOW32(cvt(D, F_CVT_S, 0x3730000000000000ull, VR4300_FCR31_FS | RP, U_ | I_)), S_MIN);
-    /* Restrictions (8.2.7): NaN, infinity, denormal source -> E */
-    trap_s(0, S, F_CVT_D, S_INF, 0, E_);
+    /* Restrictions (8.2.7): NaN, infinity, denormal source -> E. Q-NaN and
+       denormal: still E on hardware. CONTRADICTS THE MANUAL (user-approved:
+       follow hardware) for infinity and S-NaN: see
+       test_cvt_inf_snan_hardware. History: these lines were here,
+           trap_s(0, S, F_CVT_D, S_INF, 0, E_);
+           trap_s(0, S, F_CVT_D, S_SNAN, 0, E_);
+           trap_s(0, D, F_CVT_S, D_INF, 0, E_); */
     trap_s(0, S, F_CVT_D, S_QNAN, 0, E_);
-    trap_s(0, S, F_CVT_D, S_SNAN, 0, E_);
     trap_s(0, S, F_CVT_D, S_DEN, 0, E_);
-    trap_s(0, D, F_CVT_S, D_INF, 0, E_);
     trap_s(0, D, F_CVT_S, D_QNAN, 0, E_);
     trap_s(0, D, F_CVT_S, D_DEN, 0, E_);
+    trap_s(0, D, F_CVT_S, 0x7FF7FFFFFFFFFFFFull, 0, E_); /* largest Q-NaN (nemu64: "signalling") */
+    trap_s(0, S, F_CVT_D, 0xFFBFFFFFu, 0, E_);
 }
 
 static void test_convert_from_fixed(void) { /* CVT.S/D.W/L; 7.5.2 */
@@ -1099,6 +1127,7 @@ void run_fpu_tests(void) {
     RUN(test_unimplemented_operation);
     RUN(test_abs_neg_mov);
     RUN(test_convert_float_formats);
+    RUN(test_cvt_inf_snan_hardware);
     RUN(test_convert_from_fixed);
     RUN(test_convert_to_fixed);
     RUN(test_mips3_gating);
