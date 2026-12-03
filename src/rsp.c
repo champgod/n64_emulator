@@ -482,9 +482,91 @@ static void exec_vu(Rsp *rsp, uint32_t instr) {
         break;
     case 0x37: case 0x3F: /* VNOP, VNULL: nothing (hardware) */
         return;
-    case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27:
+    /* Compares and selects (step 2c). The wiki gives only one-line
+       descriptions; flags and results are hardware (NOT FROM THE WIKI:
+       nemu64-test op_vector_arithmetic.rs models; algorithm as ares).
+       VCO/VCC/VCE bit i = lane i's low flag, bit 8 + i = its high flag. */
+    case 0x20: case 0x21: case 0x22: case 0x23: { /* VLT, VEQ, VNE, VGE */
+        uint16_t vcc = 0;
+        for (unsigned i = 0; i < 8; i++) {
+            int16_t a = (int16_t)s[i], b = (int16_t)t[i];
+            int lo = (rsp->vco >> i) & 1, hi = (rsp->vco >> (8 + i)) & 1, c;
+            switch (op) {
+            case 0x20: c = a < b || (a == b && lo && hi); break;
+            case 0x21: c = !hi && a == b; break;
+            case 0x22: c = a != b || hi; break;
+            default:   c = a > b || (a == b && !(lo && hi)); break;
+            }
+            vcc |= (uint16_t)(c << i);
+            d[i] = c ? s[i] : t[i];
+            acc[i] = (acc[i] & ~0xFFFFull) | d[i];
+        }
+        rsp->vcc = vcc; /* high half cleared */
+        rsp->vco = 0;
+        break;
+    }
+    case 0x24: { /* VCL: clip, low half (uses the flags of a previous VCH) */
+        uint16_t vcc = rsp->vcc;
+        for (unsigned i = 0; i < 8; i++) {
+            int lo = (rsp->vco >> i) & 1, hi = (rsp->vco >> (8 + i)) & 1, ce = (rsp->vce >> i) & 1;
+            uint16_t ccl = (uint16_t)(1u << i), cch = (uint16_t)(0x100u << i);
+            if (lo) {
+                if (!hi) {
+                    uint32_t sum = (uint32_t)s[i] + t[i];
+                    int zero = (uint16_t)sum == 0, carry = sum > 0xFFFF;
+                    int c = ce ? (zero || !carry) : (zero && !carry);
+                    vcc = (uint16_t)(c ? vcc | ccl : vcc & ~ccl);
+                }
+                d[i] = (vcc & ccl) ? (uint16_t)(0u - t[i]) : s[i];
+            } else {
+                if (!hi)
+                    vcc = (uint16_t)((int32_t)s[i] - (int32_t)t[i] >= 0 ? vcc | cch : vcc & (uint16_t)~cch);
+                d[i] = (vcc & cch) ? t[i] : s[i];
+            }
+            acc[i] = (acc[i] & ~0xFFFFull) | d[i];
+        }
+        rsp->vcc = vcc;
+        rsp->vco = 0;
+        rsp->vce = 0;
+        break;
+    }
+    case 0x25: case 0x26: { /* VCH, VCR: clip, high half / one's complement */
+        uint16_t vcc = 0, vco = 0;
+        uint8_t vce = 0;
+        for (unsigned i = 0; i < 8; i++) {
+            int32_t a = (int16_t)s[i], b = (int16_t)t[i];
+            if ((a ^ b) < 0) { /* signs differ */
+                int32_t sum = a + b;
+                int le = op == 0x25 ? sum <= 0 : sum + 1 <= 0;
+                vcc |= (uint16_t)(le << i | (b < 0) << (8 + i));
+                d[i] = le ? (op == 0x25 ? (uint16_t)(0u - t[i]) : (uint16_t)~t[i]) : s[i];
+                if (op == 0x25) {
+                    vco |= (uint16_t)(1u << i | (unsigned)(sum != 0 && s[i] != (uint16_t)~t[i]) << (8 + i));
+                    vce |= (uint8_t)((sum == -1) << i);
+                }
+            } else {
+                int32_t diff = a - b;
+                vcc |= (uint16_t)((b < 0) << i | (diff >= 0) << (8 + i));
+                d[i] = diff >= 0 ? t[i] : s[i];
+                if (op == 0x25)
+                    vco |= (uint16_t)((diff != 0) << (8 + i));
+            }
+            acc[i] = (acc[i] & ~0xFFFFull) | d[i];
+        }
+        rsp->vcc = vcc;
+        rsp->vco = vco; /* VCR: VCO and VCE cleared */
+        rsp->vce = vce;
+        break;
+    }
+    case 0x27: /* VMRG: VCC low selects vs, else vt; VCC kept */
+        for (unsigned i = 0; i < 8; i++) {
+            d[i] = ((rsp->vcc >> i) & 1) ? s[i] : t[i];
+            acc[i] = (acc[i] & ~0xFFFFull) | d[i];
+        }
+        rsp->vco = 0;
+        break;
     case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36:
-        rsp->vu_unimplemented++; /* compares/selects: step 2c; VRCP group: 2d */
+        rsp->vu_unimplemented++; /* VRCP group: step 2d */
         return;
     default:
         /* Unassigned opcodes (VSUT, VADDB..VSUM, 0x1E/0x1F, 0x2E/0x2F,

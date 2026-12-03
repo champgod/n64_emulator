@@ -783,3 +783,29 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - nemu64-test: **Failed 81 of 4637**, down from 170. 89 fixed (every arithmetic/multiply/logic test, including all the accumulator-overflow tests), no new failures.
 
 **Uncertainty:** VRNDN/VRNDP with an accumulator of exactly 0. VRNDN doesn't add and VRNDP does (ares; "round negative/positive"). No hardware test covers it.
+
+## RSP step 2c: compares and selects (2026-12-03)
+
+**Sources:**
+- The wiki gives only a one-line description of each of VLT, VEQ, VNE, VGE, VCL, VCH, VCR and VMRG. All flag and result behavior is therefore hardware (NOT FROM THE WIKI): nemu64-test's per-lane models in op_vector_arithmetic.rs.
+- Implementation as ares. I checked ares against each nemu64 model by hand (the VCC/VCO/VCE formulas for all eight ops) and they agree.
+- Nothing contradicts the wiki.
+
+**Behavior:**
+- VLT/VEQ/VNE/VGE: VCC low = the comparison (equal values use VCO); vd = vs if set, else vt. The VCC high half and VCO are cleared; VCE is kept.
+- VCH/VCR set all of VCC. VCH also sets VCO and VCE; VCR clears them.
+- VCL uses VCO/VCE from a previous VCH (with VCO high set, the existing VCC is used rather than recomputed), then clears VCO and VCE.
+- VMRG: VCC low selects vs, else vt. VCC is kept, VCO cleared.
+- Accumulator bits 15:0 = vd.
+- History: `test_rsp_missing_ops_not_from_wiki` now uses VRCP (pending, 2d) instead of VLT (comment).
+
+**Tests:** `test_rsp_vu_compare_select_not_from_wiki`, about 1.87 million checks.
+- nemu64's models are ported as oracles on its own input vectors: 16 elements × 16 VCO/VCC/VCE settings × 5 register-aliasing configurations, plus vs broadcast for VLT..VMRG.
+- An extra sweep runs every pairing of eight edge values through the same models.
+
+**Mutation check:** 21 planted bugs. 20 caught; one is equivalent ("VCH same-sign VCC low from vs instead of vt": the signs are equal in that branch).
+
+**Results:**
+- Unit tests: 4,067,735 checks, 0 failures.
+- Dillon's: 26 of 26.
+- nemu64-test: **Failed 73 of 4637**, down from 81. All 8 compare/select tests fixed, no new failures.

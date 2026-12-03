@@ -1,8 +1,8 @@
 /*
  * RSP (Reality Signal Processor) CPU core: the scalar unit (SU) and, from
- * step 2, the vector unit (VU): loads/stores, moves, arithmetic, multiply
- * and logic so far; compares/selects (step 2c) and the reciprocal group
- * (step 2d) are counted, not executed.
+ * step 2, the vector unit (VU): loads/stores, moves, arithmetic, multiply,
+ * logic, compares and selects so far; the reciprocal group (step 2d) is
+ * counted, not executed.
  *
  * Sources, in order:
  *  - n64brew wiki "Reality Signal Processor/CPU Core" (the RSP's differences
@@ -48,7 +48,7 @@ typedef struct Rsp {
     /* Accumulator: 8 lanes of 48 bits (wiki "Accumulator"), held in bits
        47:0, upper bits zero; always treated as signed. */
     uint64_t acc[8];
-    uint64_t vu_unimplemented; /* compares/selects (2c), VRCP/VRSQ/VMOV (2d) */
+    uint64_t vu_unimplemented; /* VRCP/VRSQ/VMOV (step 2d) */
 } Rsp;
 
 void rsp_init(Rsp *rsp, uint8_t *dmem, uint8_t *imem, const RspBus *bus);

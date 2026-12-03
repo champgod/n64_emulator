@@ -407,10 +407,11 @@ static void test_rsp_missing_ops_not_from_wiki(void) {
        step 2a LWC2/SWC2 execute (LBV/SBV here); only vector computational
        ops (COP2 with bit 25) are counted until step 2b. Since step 2b
        VMULF executes too (expected 1 before); only compares/selects (2c)
-       and the VRCP group (2d) are counted, so VLT is added (expected 1). */
+       and the VRCP group (2d) are counted, so VLT is added (expected 1).
+       Since step 2c VLT executes; VRCP (0x30) is the pending op. */
     reset();
     emit(0x4A000000u); emit(0xC8000000u); emit(0xE8000000u); /* VMULF, LBV, SBV */
-    emit(0x4A000020u);                                       /* VLT */
+    emit(0x4A000030u);                                       /* VRCP */
     for (int n = 0; n < 4; n++) rsp_step(&rsp);
     CHECK_EQ(rsp.vu_unimplemented, 1);
 }
@@ -833,7 +834,8 @@ static void test_rsp_vu_clamping_wiki(void) {
    oracles, over all 16 elements, 16 flag settings, the five register
    aliasing configurations and vt broadcast from lane 0. */
 typedef struct { uint16_t s1, s2, tgt, acc; int col, coh, ccl, cch, ce; } Lane;
-enum { M_VADD, M_VSUB, M_VABS, M_VADDC, M_VSUBC, M_AND, M_NAND, M_OR, M_NOR, M_XOR, M_NXOR, M_ZERO, M_NOP };
+enum { M_VADD, M_VSUB, M_VABS, M_VADDC, M_VSUBC, M_AND, M_NAND, M_OR, M_NOR, M_XOR, M_NXOR, M_ZERO, M_NOP,
+       M_VLT, M_VEQ, M_VNE, M_VGE, M_VMRG, M_VCL, M_VCH, M_VCR };
 static void model(int m, Lane *l) {
     switch (m) {
     case M_VADD: case M_VSUB: {
@@ -866,6 +868,70 @@ static void model(int m, Lane *l) {
     case M_XOR: l->tgt = l->acc = l->s1 ^ l->s2; break;
     case M_NXOR: l->tgt = l->acc = (uint16_t)~(l->s1 ^ l->s2); break;
     case M_ZERO: l->acc = (uint16_t)(l->s1 + l->s2); l->tgt = 0; break;
+    /* nemu64-test op_vector_arithmetic.rs, VLT..VCR (s1 = vt[e], s2 = vs) */
+    case M_VLT: case M_VGE: {
+        int16_t a = (int16_t)l->s2, b = (int16_t)l->s1;
+        l->cch = 0;
+        if (m == M_VLT) l->ccl = a < b || (l->s1 == l->s2 && (l->coh && l->col));
+        else l->ccl = a > b || (l->s1 == l->s2 && !(l->coh && l->col));
+        l->col = l->coh = 0;
+        l->tgt = l->acc = l->ccl ? l->s2 : l->s1;
+        break;
+    }
+    case M_VEQ:
+        l->cch = 0; l->ccl = l->s1 == l->s2 && !l->coh; l->col = l->coh = 0;
+        l->tgt = l->acc = l->s1;
+        break;
+    case M_VNE:
+        l->cch = 0; l->ccl = l->s1 != l->s2 || l->coh; l->col = l->coh = 0;
+        l->tgt = l->acc = l->s2;
+        break;
+    case M_VMRG:
+        l->tgt = l->acc = l->ccl ? l->s2 : l->s1;
+        l->col = l->coh = 0;
+        break;
+    case M_VCL:
+        if (l->col) {
+            uint32_t full = (uint32_t)l->s2 + l->s1;
+            int sum0 = (uint16_t)full == 0, carry = full > 0xFFFF;
+            if (!l->coh) l->ccl = (sum0 && !carry) || (l->ce && (sum0 || !carry));
+            l->tgt = l->ccl ? (uint16_t)(-(int16_t)l->s1) : l->s2;
+        } else {
+            if (!l->coh) l->cch = l->s2 >= l->s1;
+            l->tgt = l->cch ? l->s1 : l->s2;
+        }
+        l->acc = l->tgt; l->col = l->coh = l->ce = 0;
+        break;
+    case M_VCH: {
+        int32_t i1 = (int16_t)l->s1, i2 = (int16_t)l->s2;
+        l->col = (i1 ^ i2) < 0;
+        if (l->col) {
+            l->cch = i1 < 0;
+            int32_t sum = i1 + i2;
+            l->ccl = sum <= 0; l->ce = sum == -1;
+            l->coh = sum != 0 && i1 != ~i2;
+            l->tgt = (uint16_t)(l->ccl ? -i1 : i2);
+        } else {
+            l->ccl = i1 < 0;
+            int32_t diff = i2 - i1;
+            l->cch = diff >= 0; l->ce = 0; l->coh = diff != 0;
+            l->tgt = (uint16_t)(l->cch ? i1 : i2);
+        }
+        l->acc = l->tgt;
+        break;
+    }
+    case M_VCR: {
+        int32_t i1 = (int16_t)l->s1, i2 = (int16_t)l->s2;
+        if ((i1 ^ i2) < 0) {
+            l->cch = i1 < 0; l->ccl = i1 + i2 < 0;
+            l->tgt = (uint16_t)(l->ccl ? ~i1 : i2);
+        } else {
+            l->ccl = i1 < 0; l->cch = i2 - i1 >= 0;
+            l->tgt = (uint16_t)(l->cch ? i1 : i2);
+        }
+        l->acc = l->tgt; l->col = l->coh = l->ce = 0;
+        break;
+    }
     default: break;
     }
 }
@@ -936,6 +1002,36 @@ static void test_rsp_vu_logic(void) {
     static const uint16_t a[8] = { 0x1111, 0x1245, 0x3333, 0x4444, 0xB0C5, 0x6666, 0x0000, 0xFFFF },
                           b[8] = { 0xFF0F, 0xEF20, 0x0000, 0xFFFF, 0x3312, 0x0000, 0xEFEF, 0xEFEF };
     for (int m = M_AND; m <= M_NXOR; m++) arith_both(m, 0x28u + (unsigned)(m - M_AND), a, b, 0);
+}
+
+/* Compares and selects: nemu64-test's models (above) as oracles, with
+   nemu64's input vectors; VLT..VMRG also with vs broadcast from lane 0. */
+static void test_rsp_vu_compare_select_not_from_wiki(void) {
+    static const uint16_t c1[8] = { 0x1234, 0x1234, 0x1234, 0xF234, 0xF234, 0xF234, 0xF234, 0x1234 },
+                          c2[8] = { 0x1234, 0x1233, 0x1235, 0xF233, 0xF234, 0xF235, 0x1234, 0xF234 },
+                          m1[8] = { 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888 },
+                          m2[8] = { 0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD, 0xEEEE, 0xFFFF, 0xEFEF, 0xEFEF },
+                          k1[8] = { 0x0000, 0x0001, 0x7FFE, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF, 0x0000 },
+                          k2[8] = { 0x8000, 0xFFFE, 0xFFFF, 0x0000, 0x0000, 0x0001, 0x7FFE, 0x7FFF };
+    arith_both(M_VLT, 0x20, c1, c2, 1);
+    arith_both(M_VEQ, 0x21, c1, c2, 1);
+    arith_both(M_VNE, 0x22, c1, c2, 1);
+    arith_both(M_VGE, 0x23, c1, c2, 1);
+    arith_both(M_VMRG, 0x27, m1, m2, 1);
+    arith_both(M_VCL, 0x24, k1, k2, 0);
+    arith_both(M_VCH, 0x25, k1, k2, 0);
+    arith_both(M_VCR, 0x26, k1, k2, 0);
+    /* Extra sweep beyond nemu64's vectors: every pairing of edge values
+       (both operand orders) through the same models, e = 0. */
+    static const uint16_t ev[8] = { 0x0000, 0x0001, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x1234, 0xEDCB };
+    for (unsigned j = 0; j < 8; j++) {
+        uint16_t a[8], b[8];
+        for (unsigned i = 0; i < 8; i++) { a[i] = ev[i]; b[i] = ev[(i + j) & 7]; }
+        for (int m = M_VLT; m <= M_VCR; m++) {
+            static const unsigned opn[8] = { 0x20, 0x21, 0x22, 0x23, 0x27, 0x24, 0x25, 0x26 };
+            arith_both(m, opn[m - M_VLT], a, b, 0);
+        }
+    }
 }
 
 /* Unassigned opcodes behave alike (hardware): vd = 0, accumulator low =
@@ -1075,6 +1171,7 @@ void run_rsp_tests(void) {
     RUN(test_rsp_vu_accumulator_wraps);
     RUN(test_rsp_vu_add_sub);
     RUN(test_rsp_vu_logic);
+    RUN(test_rsp_vu_compare_select_not_from_wiki);
     RUN(test_rsp_vu_unassigned_and_nop_not_from_wiki);
     RUN(test_rsp_vu_vsar);
     RUN(test_rsp_vu_vmacq);
