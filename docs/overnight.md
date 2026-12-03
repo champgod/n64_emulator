@@ -712,3 +712,37 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - SP_SEMAPHORE: the wiki says the bit "behaves normally on reads and writes" (so writing 1 would leave it set).
 - nemu64-test (rsp/registers.rs): "If Semaphore is written to (value doesn't matter), the next read will return 0".
 - The code has followed hardware since the system-layer work; `test_rsp_cop0_registers` pins it.
+- **Decision (user, 2026-12-03): keep hardware.**
+
+## RSP step 2a: vector registers, moves, loads and stores (2026-12-03)
+
+**Sources:**
+- The n64brew wiki is specific about the scalar loads/stores (LBV..LDV, SBV..SDV), LQV/LRV and the moves. For everything else it only gives the name.
+- Undocumented behavior follows hardware (user rule): nemu64-test's vector tests, whose models state hardware behavior as formulas.
+- The general algorithm comes from ares (n64/rsp/interpreter-vpu.cpp). I checked ares algebraically against every nemu64 formula; they agree everywhere except one LFV case (below).
+- Ares and the wiki agree wherever the wiki is specific, including the wiki's LQV/LRV examples. A unit test reproduces those examples.
+
+**Implemented:**
+- 32 vector registers.
+- VCO/VCC/VCE: CTC2/CFC2 use index & 3, with 3 also selecting VCE. VCE is 8 bits and never sign-extended (hardware; the wiki is silent).
+- MFC2/MTC2: at e = 15, MFC2 wraps and MTC2 doesn't (wiki).
+- Loads: LBV/LSV/LLV/LDV/LQV/LRV/LPV/LUV/LHV/LFV/LTV; LWV does nothing (hardware).
+- Stores: SBV/SSV/SLV/SDV/SQV/SRV/SPV/SUV/SHV/SFV/SWV/STV.
+- Vector computational instructions are still counted, not run (step 2b). History: in step 1 LWC2/SWC2 were counted too; `test_rsp_missing_ops_not_from_wiki` now expects 1 (comment).
+
+**Tests:**
+- test_rsp_vector_moves, test_rsp_vector_loads, test_rsp_vector_stores: about 276,000 new checks.
+- nemu64's expected-value formulas are ported into C and swept over the same misalignment × element sets, including the DMEM-wrap variants (0xFD0/0xFE0/0xFF0).
+- Mutation check: 23 planted bugs, all caught.
+  - The first "LWV loads" version changed nothing (there is no LWV case), so it was replaced by an ares-style LWV load.
+  - Three versions didn't compile under -Werror and were rewritten.
+
+**Results:**
+- Unit tests: 750,123 checks, 0 failures.
+- Dillon's: 26 of 26.
+- nemu64-test: **Failed 170 of 4637**, down from 209. All 39 vector load/store/move tests and "RSP hidden flag register" pass; no new failures.
+
+**Uncertainties:**
+- **LFV lane 0 with e = 1.** Ares reads byte (misalignment − e); nemu64's model uses (misalignment + e). With nemu64's data (each byte = its address) the two differ by 2, which has the same bit 0. Bit 0 is the only bit that reaches the stored byte, so its test can't tell them apart. I used ares's regular pattern; no hardware evidence either way.
+- **Wiki typo:** the wiki's opcode table lists SWV at 0x01, which collides with SSV. Ares and nemu64 put SWV at 0x0A.
+- Unassigned LWC2/SWC2 opcodes (above 0x0B) are no-ops; untested.

@@ -1,13 +1,16 @@
 /*
- * RSP (Reality Signal Processor) CPU core: the scalar unit (SU). The vector
- * unit (COP2, LWC2/SWC2) is step 2 of the RSP work and is not executed yet.
+ * RSP (Reality Signal Processor) CPU core: the scalar unit (SU) and, from
+ * step 2, the vector unit (VU): loads/stores and moves so far; the vector
+ * computational instructions are counted, not executed, until step 2b.
  *
  * Sources, in order:
  *  - n64brew wiki "Reality Signal Processor/CPU Core" (the RSP's differences
  *    from a MIPS R4000 32-bit core) and "Reality Signal Processor/Interface";
  *    for everything the wiki defers to "standard MIPS documentation", the
  *    NEC VR4300 manual's 32-bit instruction descriptions.
- *  - nemu64-test's RSP tests (hardware-verified) where the wiki is silent.
+ *  - nemu64-test's RSP tests (hardware-verified) where the wiki is silent;
+ *    for the general algorithm behind them, ares (n64/rsp/interpreter-vpu.cpp),
+ *    checked against nemu64-test's expected-value formulas.
  * Choices the sources do not settle are marked NOT FROM THE WIKI and listed
  * in docs/overnight.md ("RSP").
  */
@@ -36,7 +39,12 @@ typedef struct Rsp {
     int branch_pending;
     uint8_t *dmem, *imem;    /* RSP_MEM_SIZE bytes each, big-endian */
     const RspBus *bus;
-    uint64_t vu_unimplemented; /* COP2/LWC2/SWC2 seen before the VU exists */
+    /* Vector unit: 32 registers of 16 bytes, byte 0 the most significant
+       (lane i = bytes 2i, 2i+1; wiki "Vector registers and glossary"). */
+    uint8_t vr[32][16];
+    uint16_t vco, vcc; /* control registers (CFC2/CTC2) */
+    uint8_t vce;
+    uint64_t vu_unimplemented; /* vector computational ops: not yet emulated */
 } Rsp;
 
 void rsp_init(Rsp *rsp, uint8_t *dmem, uint8_t *imem, const RspBus *bus);

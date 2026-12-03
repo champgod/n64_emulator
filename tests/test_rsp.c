@@ -403,10 +403,322 @@ static void test_rsp_missing_ops_not_from_wiki(void) {
         CHECK_EQ(rsp.pc, 4);
         CHECK_EQ(rsp.branch_pending, 0);
     }
+    /* History: in step 1 all three below were counted (expected 3). Since
+       step 2a LWC2/SWC2 execute (LBV/SBV here); only vector computational
+       ops (COP2 with bit 25) are counted until step 2b. */
     reset();
-    emit(0x4A000000u); emit(0xC8000000u); emit(0xE8000000u); /* COP2, LWC2, SWC2 */
+    emit(0x4A000000u); emit(0xC8000000u); emit(0xE8000000u); /* VMULF, LBV, SBV */
     for (int n = 0; n < 3; n++) rsp_step(&rsp);
-    CHECK_EQ(rsp.vu_unimplemented, 3);
+    CHECK_EQ(rsp.vu_unimplemented, 1);
+}
+
+
+/* ==== Vector unit: moves, loads, stores (step 2a) ============================
+ * Expected values come from nemu64-test's own models of the hardware
+ * (rsp/op_vector_loads.rs, op_vector_stores.rs, op_mfc2_mtc2.rs,
+ * op_cfc2_ctc2.rs), ported here as independent oracles and swept over the
+ * same misalignments and elements. The implementation follows ares. */
+
+static uint32_t lwc2(unsigned op, unsigned base, unsigned vt, unsigned e, int off) {
+    return (0x32u << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((uint32_t)off & 0x7Fu);
+}
+static uint32_t swc2(unsigned op, unsigned base, unsigned vt, unsigned e, int off) {
+    return (0x3Au << 26) | (base << 21) | (vt << 16) | (op << 11) | (e << 7) | ((uint32_t)off & 0x7Fu);
+}
+static uint16_t vlane(const uint8_t *v, unsigned i) { return (uint16_t)(v[2 * i] << 8 | v[2 * i + 1]); }
+static void vset(uint8_t *v, unsigned i, uint16_t x) { v[2 * i] = (uint8_t)(x >> 8); v[2 * i + 1] = (uint8_t)x; }
+static void exec1(uint32_t ins) { org(0); emit(ins); rsp_set_pc(&rsp, 0); rsp_step(&rsp); }
+static unsigned umin(unsigned a, unsigned b) { return a < b ? a : b; }
+
+enum { LBV = 0, LSV, LLV, LDV, LQV, LRV, LPV, LUV, LHV, LFV, LWV, LTV };
+static const unsigned vscale[12] = { 1, 2, 4, 8, 16, 16, 8, 8, 16, 16, 16, 16 };
+
+/* nemu64 load harness: DMEM[base + i] = i (256 bytes, wrapping); V1 starts
+   as data[0..15]; load from base + mis with a 0x20-byte offset. */
+static void load_case(unsigned op, uint32_t base, unsigned mis, unsigned e, const uint8_t want[16]) {
+    reset();
+    for (unsigned i = 0; i < 256; i++) dmem[(base + i) & 0xFFFu] = (uint8_t)i;
+    for (unsigned i = 0; i < 16; i++) { rsp.vr[1][i] = (uint8_t)i; rsp.vr[0][i] = rsp.vr[2][i] = (uint8_t)i; }
+    rsp.r[4] = base + mis;
+    exec1(lwc2(op, 4, 1, e, (int)(0x20u / vscale[op])));
+    CHECK_EQ(memcmp(rsp.vr[1], want, 16), 0);
+    for (unsigned i = 0; i < 16; i++) { CHECK_EQ(rsp.vr[0][i], i); CHECK_EQ(rsp.vr[2][i], i); }
+}
+
+static const unsigned L_MIS[11] = { 0, 1, 6, 7, 8, 10, 11, 12, 13, 14, 15 };
+static const unsigned L_E[9] = { 0, 1, 4, 5, 6, 8, 12, 14, 15 };
+
+static void test_rsp_vector_loads(void) {
+    uint8_t w[16];
+    for (unsigned mi = 0; mi < 11; mi++)
+        for (unsigned ei = 0; ei < 9; ei++) {
+            unsigned mis = L_MIS[mi], e = L_E[ei];
+            /* test_simple: LBV/LSV/LLV/LDV (also at 0xFD0: overflow), LQV */
+            static const struct { unsigned op; uint32_t base; } simple[] = {
+                { LBV, 0x1000 }, { LSV, 0x1000 }, { LSV, 0xFD0 }, { LLV, 0x1000 }, { LLV, 0xFD0 },
+                { LDV, 0x1000 }, { LDV, 0xFD0 }, { LQV, 0x1000 }, { LQV, 0xFD0 } };
+            for (unsigned k = 0; k < sizeof simple / sizeof *simple; k++) {
+                unsigned op = simple[k].op, maxb = op == LQV ? 16 - (mis & 15) : vscale[op];
+                for (unsigned i = 0; i < 16; i++) w[i] = (uint8_t)i;
+                for (unsigned i = 0; i < umin(16 - e, maxb); i++) w[e + i] = (uint8_t)(mis + i + 0x20);
+                load_case(op, simple[k].base, mis, e, w);
+            }
+            /* LRV (also at 0xFE0: start of DMEM) */
+            for (unsigned b = 0; b < 2; b++) {
+                for (unsigned i = 0; i < 16; i++) w[i] = (uint8_t)i;
+                for (unsigned i = 16 - (mis & 15); i < 16 && e + i <= 15; i++) w[e + i] = (uint8_t)(16 + mis + i);
+                load_case(LRV, b ? 0xFE0 : 0x1000, mis, e, w);
+            }
+            /* test_unpack: LPV <<8 x1, LUV <<7 x1, LHV <<7 x2 (and at 0xFD0) */
+            static const struct { unsigned op, sh, f; } up[] = { { LPV, 8, 1 }, { LUV, 7, 1 }, { LHV, 7, 2 } };
+            for (unsigned k = 0; k < 3; k++)
+                for (unsigned b = 0; b < 2; b++) {
+                    for (unsigned i = 0; i < 8; i++) {
+                        unsigned eo = (16 - e + i * up[k].f + (mis & 7)) & 15;
+                        vset(w, i, (uint16_t)((0x20 + (mis & ~7u) + eo) << up[k].sh));
+                    }
+                    load_case(up[k].op, b ? 0xFD0 : 0x1000, mis, e, w);
+                }
+            /* LFV (nemu64 model; base 0) */
+            {
+                uint8_t t[16];
+                unsigned ad = 0x20 + mis, al = ad & ~7u, m = ad & 7;
+                static const int off[8] = { 0, 4, 8, 12, 8, 12, 0, 4 };
+                for (unsigned i = 0; i < 8; i++) {
+                    unsigned idx = i == 0 ? (m + e) & 15 : (unsigned)((int)m + off[i] - (int)e) & 15;
+                    vset(t, i, (uint16_t)((al + idx) << 7));
+                }
+                for (unsigned i = 0; i < 16; i++) w[i] = (uint8_t)i;
+                for (unsigned i = e; i < e + umin(8, 16 - e); i++) w[i] = t[i];
+                load_case(LFV, 0, mis, e, w);
+            }
+            /* LWV: does nothing */
+            for (unsigned i = 0; i < 16; i++) w[i] = (uint8_t)i;
+            load_case(LWV, 0, mis, e, w);
+        }
+    /* LTV: transpose into the group vt & ~7 (nemu64 model) */
+    static const unsigned TE[8] = { 0, 1, 2, 7, 8, 9, 14, 15 }, TO[8] = { 0, 1, 2, 7, 8, 14, 15, 16 },
+                          TV[9] = { 0, 1, 2, 7, 8, 9, 18, 25, 31 };
+    for (unsigned oi = 0; oi < 8; oi++)
+        for (unsigned vi = 0; vi < 9; vi++)
+            for (unsigned ei = 0; ei < 8; ei++) {
+                unsigned off = TO[oi], vt = TV[vi], e = TE[ei];
+                reset();
+                for (unsigned i = 0; i < 256; i++) dmem[i] = (uint8_t)i;
+                uint8_t want[32][16];
+                for (unsigned r = 0; r < 32; r++)
+                    for (unsigned i = 0; i < 16; i++) rsp.vr[r][i] = want[r][i] = (uint8_t)i;
+                rsp.r[4] = off;
+                exec1(lwc2(LTV, 4, vt, e, 2));
+                unsigned g = vt & ~7u, odd = (off & 8) ? 8 : 0, ba = 0x20 + (off & ~7u);
+                for (unsigned i = 0; i < 8; i++) {
+                    unsigned ro = ((e >> 1) + i) & 7;
+                    want[g + ro][i * 2] = (uint8_t)(ba + ((odd + e + i * 2) & 15));
+                    want[g + ro][i * 2 + 1] = (uint8_t)(ba + ((odd + e + i * 2 + 1) & 15));
+                }
+                CHECK_EQ(memcmp(rsp.vr, want, sizeof want), 0);
+            }
+    /* Wiki examples: "lqv $v08,e(2), 0x08,a0 // read bytes 0x08(a0) -
+       0x0F(a0) into VPR[vt][4..11]"; "lrv $v08,e(2), 0x18,a0 // read bytes
+       0x10(a0) - 0x13(a0) into VPR[vt][12..15]" (e(2) = byte 4). The wiki's
+       offsets are byte offsets: 0x08 is not a multiple of 16, so a0 + 8 is
+       placed in the base register here. */
+    reset();
+    for (unsigned i = 0; i < 0x40; i++) dmem[0x100 + i] = (uint8_t)(0x80 + i);
+    rsp.r[4] = 0x108;
+    exec1(lwc2(LQV, 4, 8, 4, 0));
+    for (unsigned i = 0; i < 4; i++) CHECK_EQ(rsp.vr[8][i], 0);
+    for (unsigned i = 4; i < 12; i++) CHECK_EQ(rsp.vr[8][i], 0x80 + 0x08 + (i - 4));
+    for (unsigned i = 12; i < 16; i++) CHECK_EQ(rsp.vr[8][i], 0);
+    rsp.r[4] = 0x118;
+    exec1(lwc2(LRV, 4, 8, 4, 0));
+    for (unsigned i = 4; i < 12; i++) CHECK_EQ(rsp.vr[8][i], 0x80 + 0x08 + (i - 4));
+    for (unsigned i = 12; i < 16; i++) CHECK_EQ(rsp.vr[8][i], 0x80 + 0x10 + (i - 12));
+    /* offset field: signed 7 bits, scaled by the access size */
+    reset();
+    dmem[0x100 - 16] = 0xAB;
+    rsp.r[4] = 0x100;
+    exec1(lwc2(LBV, 4, 3, 0, -16));
+    CHECK_EQ(rsp.vr[3][0], 0xAB);
+    exec1(lwc2(LQV, 4, 3, 0, -1)); /* 0x100 - 16 */
+    CHECK_EQ(rsp.vr[3][0], 0xAB);
+    dmem[0x100 + 63 * 8] = 0xCD;
+    exec1(lwc2(LDV, 4, 3, 0, 63));
+    CHECK_EQ(rsp.vr[3][0], 0xCD);
+}
+
+/* nemu64 store harness: V1 = REGISTER_DATA; PREVIOUS_DATA at base - 0x10
+   (4 vectors); store to base + mis (A0 = that - 0x10, offset 0x10 bytes);
+   `offset` in the models is 0x10 + mis, relative to base - 0x10. */
+static const uint16_t REGDATA[8] = { 0x1776, 0x8378, 0xE1FE, 0x138F, 0xA42F, 0x156D, 0xCF20, 0x18E2 };
+static const uint16_t PREV[4][8] = {
+    { 0x1111, 0x1221, 0x1331, 0x1441, 0x1551, 0x1661, 0x1771, 0x1881 },
+    { 0x2112, 0x2222, 0x2332, 0x2442, 0x2552, 0x2662, 0x2772, 0x2882 },
+    { 0x3113, 0x3223, 0x3333, 0x3443, 0x3553, 0x3663, 0x3773, 0x3883 },
+    { 0x4114, 0x4224, 0x4334, 0x4444, 0x4554, 0x4664, 0x4774, 0x4884 } };
+enum { SBV = 0, SSV, SLV, SDV, SQV, SRV, SPV, SUV, SHV, SFV, SWV, STV };
+
+static void store_case(unsigned op, uint32_t base, unsigned mis, unsigned e, uint8_t want[4][16]) {
+    reset();
+    for (unsigned k = 0; k < 4; k++)
+        for (unsigned i = 0; i < 8; i++) {
+            uint32_t a = (base - 0x10 + 16 * k + 2 * i) & 0xFFFu;
+            dmem[a] = (uint8_t)(PREV[k][i] >> 8);
+            dmem[(a + 1) & 0xFFFu] = (uint8_t)PREV[k][i];
+        }
+    for (unsigned i = 0; i < 8; i++) { vset(rsp.vr[1], i, REGDATA[i]); vset(rsp.vr[0], i, 0xBADB); vset(rsp.vr[2], i, 0xBADB); }
+    rsp.r[4] = base + mis - 0x10;
+    exec1(swc2(op, 4, 1, e, (int)(0x10u / vscale[op])));
+    for (unsigned k = 0; k < 4; k++)
+        for (unsigned i = 0; i < 16; i++)
+            CHECK_EQ(dmem[(base - 0x10 + 16 * k + i) & 0xFFFu], want[k][i]);
+}
+
+static void prev_bytes(uint8_t r[4][16]) {
+    for (unsigned k = 0; k < 4; k++) for (unsigned i = 0; i < 8; i++) vset(r[k], i, PREV[k][i]);
+}
+
+static void test_rsp_vector_stores(void) {
+    uint8_t src[16], w[4][16];
+    for (unsigned i = 0; i < 8; i++) vset(src, i, REGDATA[i]);
+    for (unsigned mis = 0; mis < 16; mis++)
+        for (unsigned e = 0; e < 16; e++) {
+            unsigned off = 0x10 + mis;
+            /* test_simple */
+            static const unsigned simple[5] = { SBV, SSV, SLV, SDV, SQV };
+            for (unsigned k = 0; k < 5; k++) {
+                unsigned op = simple[k], n = op == SQV ? 16 - (off & 15) : vscale[op];
+                prev_bytes(w);
+                for (unsigned i = 0; i < n; i++) w[(off + i) >> 4][(off + i) & 15] = src[(e + i) & 15];
+                store_case(op, 0x1000, mis, e, w);
+            }
+            /* SRV at 0x1000, 0xFF0, 0xFE0 */
+            static const uint32_t srvb[3] = { 0x1000, 0xFF0, 0xFE0 };
+            for (unsigned b = 0; b < 3; b++) {
+                prev_bytes(w);
+                for (unsigned i = 16 - (off & 15); i < 16; i++)
+                    w[(off - 16 + i) >> 4][(off + i) & 15] = src[(e + i) & 15];
+                store_case(SRV, srvb[b], mis, e, w);
+            }
+            /* test_pack: SPV (8, 7), SUV (7, 8) */
+            for (unsigned k = 0; k < 2; k++) {
+                unsigned s1 = k ? 7 : 8, s2 = k ? 8 : 7;
+                prev_bytes(w);
+                for (unsigned i = 0; i < 8; i++) {
+                    unsigned ei = e + i, sh = (ei & 8) ? s2 : s1;
+                    w[(off + i) >> 4][(off + i) & 15] = (uint8_t)(vlane(src, ei & 7) >> sh);
+                }
+                store_case(k ? SUV : SPV, 0x1000, mis, e, w);
+            }
+            /* SHV */
+            prev_bytes(w);
+            for (unsigned i = 0; i < 8; i++) {
+                unsigned ei = e + (i << 1), a = off & 7, b = off - a;
+                uint16_t d = (uint16_t)(src[ei & 15] << 8 | src[(ei + 1) & 15]);
+                unsigned ad = b + ((a + (i << 1)) & 15);
+                w[ad >> 4][ad & 15] = (uint8_t)(d >> 7);
+            }
+            store_case(SHV, 0x1000, mis, e, w);
+            /* SFV */
+            {
+                static const int sel[16][4] = { { 0, 1, 2, 3 }, { 6, 7, 4, 5 }, { -1 }, { -1 }, { 1, 2, 3, 0 },
+                    { 7, 4, 5, 6 }, { -1 }, { -1 }, { 4, 5, 6, 7 }, { -1 }, { -1 }, { 3, 0, 1, 2 },
+                    { 5, 6, 7, 4 }, { -1 }, { -1 }, { 0, 1, 2, 3 } };
+                prev_bytes(w);
+                for (unsigned i = 0; i < 4; i++) {
+                    unsigned a = off & 7, b = off - a, ad = b + ((a + (i << 2)) & 15);
+                    w[ad >> 4][ad & 15] = sel[e][0] < 0 ? 0 : (uint8_t)(vlane(src, (unsigned)sel[e][i]) >> 7);
+                }
+                store_case(SFV, 0x1000, mis, e, w);
+            }
+            /* SWV */
+            prev_bytes(w);
+            for (unsigned i = 0; i < 16; i++) {
+                unsigned ad = (off & ~7u) + (((off & 7) + i) & 15);
+                w[ad >> 4][ad & 15] = src[(e + i) & 15];
+            }
+            store_case(SWV, 0x1000, mis, e, w);
+        }
+    /* STV (nemu64 model): registers r = 16 r + j as bytes */
+    static const unsigned TE[8] = { 0, 1, 2, 7, 8, 9, 14, 15 }, TO[10] = { 0, 1, 2, 3, 7, 8, 14, 15, 16, 23 },
+                          TV[9] = { 0, 1, 2, 7, 8, 9, 18, 25, 31 };
+    static const uint16_t P00[8] = { 0xFFEE, 0xEEDD, 0xDDCC, 0xCCBB, 0xBBCC, 0xCCDD, 0xDDEE, 0xEEFF },
+                          P10[8] = { 0xBBAA, 0xAA99, 0x9988, 0x8877, 0x7788, 0x8899, 0x99AA, 0xAABB };
+    for (unsigned oi = 0; oi < 10; oi++)
+        for (unsigned vi = 0; vi < 9; vi++)
+            for (unsigned ei = 0; ei < 8; ei++) {
+                unsigned off = TO[oi], vt = TV[vi], e = TE[ei];
+                reset();
+                uint8_t want[32];
+                for (unsigned i = 0; i < 8; i++) { vset(want, i, P00[i]); vset(want + 16, i, P10[i]); }
+                memcpy(dmem, want, 32);
+                for (unsigned r = 0; r < 32; r++) for (unsigned j = 0; j < 16; j++) rsp.vr[r][j] = (uint8_t)(r * 16 + j);
+                rsp.r[4] = off - 0x10;
+                exec1(swc2(STV, 4, vt, e, 1));
+                unsigned g = vt & ~7u, ao = off & ~7u;
+                for (unsigned i = 0; i < 16; i++) {
+                    unsigned sr = g + ((((i >> 1) - (ao >> 1)) + (e >> 1)) & 7);
+                    unsigned se = (i + ao) & 15, ad = ao + ((off + i) & 15);
+                    want[ad] = (uint8_t)(sr * 16 + se);
+                }
+                CHECK_EQ(memcmp(dmem, want, 32), 0);
+            }
+}
+
+/* nemu64-test "RSP MTC2" / "RSP MFC2" / "CTC2/CFC2" (+ weird indexes) */
+static void test_rsp_vector_moves(void) {
+    static const uint16_t CLR[8] = { 0xAABB, 0xCCDD, 0xEEFF, 0xABBA, 0xBCCB, 0xCDDC, 0xEFFE, 0xACCA };
+    for (unsigned e = 0; e < 16; e++) {
+        reset();
+        for (unsigned i = 0; i < 8; i++) { vset(rsp.vr[e], i, CLR[i]); vset(rsp.vr[e + 1], i, CLR[i]); }
+        rsp.r[1] = 0x12345678u;
+        exec1((0x12u << 26) | (4u << 21) | (1u << 16) | (e << 11) | (e << 7)); /* MTC2 at, v(e)[e] */
+        uint8_t want[16];
+        for (unsigned i = 0; i < 8; i++) vset(want, i, CLR[i]);
+        want[e] = 0x56;
+        if (e != 15) want[e + 1] = 0x78; /* no wrap-around */
+        CHECK_EQ(memcmp(rsp.vr[e], want, 16), 0);
+        for (unsigned i = 0; i < 8; i++) CHECK_EQ(vlane(rsp.vr[e + 1], i), CLR[i]);
+    }
+    static const uint16_t T1[8] = { 0x1122, 0x3344, 0x5566, 0x7788, 0x9887, 0x7665, 0x5443, 0x3221 };
+    for (unsigned e = 0; e < 16; e++) {
+        reset();
+        for (unsigned i = 0; i < 8; i++) { vset(rsp.vr[5], i, T1[i]); vset(rsp.vr[6], i, 0xDEAD); }
+        rsp.r[7] = 0xEEEEEEEEu;
+        exec1((0x12u << 26) | (0u << 21) | (7u << 16) | (5u << 11) | (e << 7)); /* MFC2 */
+        int16_t x = (int16_t)(uint16_t)(rsp.vr[5][e] << 8 | rsp.vr[5][(e + 1) & 15]); /* wraps */
+        CHECK_EQ(rsp.r[7], (uint32_t)(int32_t)x);
+        exec1((0x12u << 26) | (0u << 21) | (0u << 16) | (5u << 11) | (e << 7)); /* MFC2 r0 */
+        CHECK_EQ(rsp.r[0], 0);
+    }
+    /* CTC2/CFC2: VCO, VCC 16 bits sign-extended; VCE 8 bits, zero-extended */
+    static const struct { uint32_t vco, vcc, vce, rvco, rvcc, rvce; } cc[2] = {
+        { 0x12345678u, 0x87654321u, 0x11223344u, 0x00005678u, 0x00004321u, 0x44u },
+        { 0x12348678u, 0x87658321u, 0x11223384u, 0xFFFF8678u, 0xFFFF8321u, 0x84u } };
+    for (unsigned k = 0; k < 2; k++) {
+        reset();
+        rsp.r[1] = cc[k].vco; rsp.r[4] = cc[k].vcc; rsp.r[5] = cc[k].vce;
+        exec1((0x12u << 26) | (6u << 21) | (1u << 16) | (0u << 11));
+        exec1((0x12u << 26) | (6u << 21) | (4u << 16) | (1u << 11));
+        exec1((0x12u << 26) | (6u << 21) | (5u << 16) | (2u << 11));
+        exec1((0x12u << 26) | (2u << 21) | (16u << 16) | (0u << 11));
+        exec1((0x12u << 26) | (2u << 21) | (17u << 16) | (1u << 11));
+        exec1((0x12u << 26) | (2u << 21) | (18u << 16) | (2u << 11));
+        CHECK_EQ(rsp.r[16], cc[k].rvco); CHECK_EQ(rsp.r[17], cc[k].rvcc); CHECK_EQ(rsp.r[18], cc[k].rvce);
+    }
+    /* index & 3; 3 is VCE (CFC2 0..31, CTC2 0..31) */
+    reset();
+    rsp.vco = 0x8678; rsp.vcc = 0x8321; rsp.vce = 0x84;
+    for (unsigned i = 0; i < 32; i++) {
+        exec1((0x12u << 26) | (2u << 21) | (16u << 16) | (i << 11));
+        CHECK_EQ(rsp.r[16], (i & 3) == 0 ? 0xFFFF8678u : (i & 3) == 1 ? 0xFFFF8321u : 0x84u);
+    }
+    for (unsigned i = 0; i < 32; i++) {
+        rsp.r[16] = i;
+        exec1((0x12u << 26) | (6u << 21) | (16u << 16) | (i << 11));
+        exec1((0x12u << 26) | (2u << 21) | (17u << 16) | ((i & 3) << 11));
+        CHECK_EQ(rsp.r[17], i);
+    }
 }
 
 void run_rsp_tests(void) {
@@ -418,4 +730,7 @@ void run_rsp_tests(void) {
     RUN(test_rsp_break_and_pc);
     RUN(test_rsp_cop0);
     RUN(test_rsp_missing_ops_not_from_wiki);
+    RUN(test_rsp_vector_moves);
+    RUN(test_rsp_vector_loads);
+    RUN(test_rsp_vector_stores);
 }
