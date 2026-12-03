@@ -934,3 +934,80 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,425,262 checks, 0 failures.
 - nemu64-test: 46 failures, unchanged and all CPU cache tests.
 - Dillon's: 26 of 26.
+
+## RDP step 3c-1: 1-cycle pixel pipeline, no textures, no Z (2026-12-03)
+
+**Sources:**
+- From the wiki ("Set Combine Mode", "Set Other Modes", "Set Key R/GB", "Set Convert", "Set Primitive/Environment/Blend/Fog Color", "Set Primitive Depth"):
+  - the combiner (A − B)·C + D, its input tables, "1" = 256, and the 9-bit overflow rule (256–383 → 255, 384–511 → 0);
+  - in 1-cycle mode only the second-cycle combiner and first-cycle blender configurations are used;
+  - COMBINED reads the previous pixel (RH#003);
+  - the blender p·a + m·b, divided by a + b for edge pixels when AA is on without force_blend;
+  - the dither matrices and modes, including the alpha fallbacks;
+  - the coverage destination modes, including "save without image read acts like full";
+  - rectangles are exclusive in 1/2-cycle mode and are equivalent to a left-major triangle;
+  - shade is invalid for rectangles (RH#004).
+- The exact arithmetic follows angrylion (the same role as in 3b):
+  - shade stepping and per-pixel correction (`rgba_correct`);
+  - the coverage sample pattern and lookup;
+  - `combiner_1cycle`, with A/B/D treating 0x180–0x1FF as negative and C sign-extending from bit 8;
+  - chroma key;
+  - `blender_1cycle`, its 5-bit weights and the hardware-divider table;
+  - `z_compare`'s Z-disabled path (when to blend; blend shifts);
+  - the 16/32-bit reads and writes;
+  - partial reject, cvg × alpha and the alpha handling.
+
+**RDRAM hidden bits:**
+- Added to RdpBus and N64Sys (`rdram_hidden`): 2 bits per halfword.
+- A halfword the RDP hasn't written reads as bit 0 repeated (angrylion's "clean" state).
+- CPU writes don't change them (NOT FROM THE WIKI, as angrylion).
+- FILL mode now writes them too.
+
+**Not drawn yet (counted in `not_drawn`):** combiners that read texture inputs or the LOD fraction (only where they can affect the result), Z compare/update, 4/8-bit images in 1-cycle, 2-cycle, COPY.
+
+**Not modelled:**
+- Angrylion's "rejected pixel" hidden-bit writes.
+- The FILL-mode crash cases.
+
+**NOT FROM THE WIKI / uncertainties:**
+- Noise and random thresholds use angrylion's LCG; the real generator is documented separately (Thar0/RDP-Noise). Tests check only the value sets and statistics.
+- The blend divider: angrylion's table is exact (floor or one less) when A + B ≤ 1 (divisor ≤ 32). Beyond that it departs a lot from division (e.g. 1937/11 gives 181, not 176). Hardware unknown; one value is pinned as angrylion's.
+- Angrylion's integer blender adds M·((B >> 3) + 1)/32, so B = 0 still contributes M/32. The wiki's real-valued m·b doesn't.
+- Clamp coverage mode without blending writes coverage − 1. The wiki only describes the blended sum.
+- Spans include the uncovered pixel under an exclusive right edge. It goes through the combiner, updating COMBINED, but isn't written.
+
+**Sanitizer find in the implementation:** the shade correction left-shifted a possibly negative value (UB). Fixed to a multiply.
+
+**Test history:**
+- Two older tests (3a fill-rectangle "other cycle types" and 3b "not fill mode") asserted that 1-cycle draws nothing. That was true only until this step. They now cover 2-cycle and COPY only, with history comments; 1-cycle has its own suites.
+
+**Tests (16 new suites):**
+- Rectangle edges.
+- The combiner against a wiki-written model on 400 random modes (4000 pixels, with saturation and wrap both exercised).
+- Hand wiki values ("1" = 256, overflow).
+- COMBINED from the previous pixel.
+- Blender (force) exact and within 16 of the real formula.
+- The divider through real edge pixels.
+- Shade gradients from the wiki definitions (60 random triangles, including crossing 255 and 384).
+- Dither matrices (wiki) and noise dither.
+- Alpha dither modes.
+- Coverage sample counts for edge fractions 0–7/8 on left and right edges.
+- Coverage destination modes.
+- The 16-bit format with hidden bits, and IA.
+- Alpha compare, color_on_cvg, coverage as alpha, noise, chroma key, the not-yet cases.
+- Gaps found by mutation.
+
+**Test mistakes caught along the way** (all mine, none in the implementation):
+- NOISE was modelled as 0 for input A.
+- The uncovered edge pixel was missing from the combiner model.
+- The wrong coverage mode in the divider test.
+- A negative shift in the shade test.
+- RGB dither left out of the alpha dither expectation.
+- The blender's +1 weight left out of the key expectation.
+
+**Mutation check:** 58 mutants, all caught. The first run left 10 survivors; new tests were added for those, and two weak tests were strengthened (color_on_cvg, clean hidden-bit read).
+
+**Results:**
+- Unit tests: 4,429,211 checks, 0 failures.
+- nemu64-test: 46, unchanged (cache only).
+- Dillon's: 26 of 26.

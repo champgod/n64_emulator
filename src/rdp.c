@@ -25,6 +25,8 @@ static void wr8(Rdp *rdp, uint32_t a, uint8_t v) {
     if (a < rdp->bus->rdram_size)
         rdp->bus->rdram[a] = v;
 }
+static void hidden_wr(Rdp *rdp, uint32_t a, uint8_t v);
+static void rect_primitive(Rdp *rdp, uint64_t w);
 
 /*
  * FILL_RECTANGLE in FILL mode (wiki): upper-left rounded down, lower-right
@@ -44,10 +46,13 @@ static void fill_pixel(Rdp *rdp, uint32_t x, uint32_t y) {
     uint32_t c = rdp->fill_color;
     if (bytes == 4) {
         for (unsigned i = 0; i < 4; i++) wr8(rdp, a + i, (uint8_t)(c >> (24 - 8 * i)));
+        hidden_wr(rdp, a, (c & 0x10000u) ? 3 : 0);
+        hidden_wr(rdp, a + 2, (c & 1u) ? 3 : 0);
     } else if (bytes == 2) {
         uint16_t h = (a & 2u) ? (uint16_t)c : (uint16_t)(c >> 16);
         wr8(rdp, a, (uint8_t)(h >> 8));
         wr8(rdp, a + 1, (uint8_t)h);
+        hidden_wr(rdp, a, (h & 1u) ? 3 : 0); /* hidden bits copy bit 0 (angrylion) */
     } else {
         wr8(rdp, a, (uint8_t)(c >> (24 - 8 * (a & 3u))));
     }
@@ -57,8 +62,12 @@ static void fill_rectangle(Rdp *rdp, uint64_t w) {
     uint32_t lrx = (uint32_t)(w >> 44) & 0xFFFu, lry = (uint32_t)(w >> 32) & 0xFFFu;
     uint32_t ulx = (uint32_t)(w >> 12) & 0xFFFu, uly = (uint32_t)w & 0xFFFu;
     unsigned cycle = (unsigned)(rdp->other_modes >> 52) & 3u;
-    if (cycle != 3 || rdp->ci_size == 0) {
-        rdp->not_drawn++; /* 1/2-cycle and copy rectangles: later steps */
+    if (cycle != 3) {
+        rect_primitive(rdp, w); /* 1/2-cycle, COPY */
+        return;
+    }
+    if (rdp->ci_size == 0) {
+        rdp->not_drawn++; /* 4-bit image: the RDP "crashes" (wiki) */
         return;
     }
     uint32_t x0 = ulx >> 2, y0 = uly >> 2, x1 = (lrx + 3) >> 2, y1 = (lry + 3) >> 2;
@@ -104,14 +113,74 @@ static void clip_x(int32_t x, int32_t clipxh, int32_t clipxl, int32_t *sc, int *
     *sc = *over ? clipxl : xs;
 }
 
-static void walk_triangle(Rdp *rdp, const uint64_t *c) {
-    uint64_t w0 = c[0];
-    int flip = (int)((w0 >> 55) & 1u); /* lmajor: major edge on the left */
-    int32_t yl = sext((uint32_t)(w0 >> 32), 14), ym = sext((uint32_t)(w0 >> 16), 14),
-            yh = sext((uint32_t)w0, 14);
-    int32_t xl = sext((uint32_t)(c[1] >> 32), 28), dxldy = sext((uint32_t)c[1], 30);
-    int32_t xh = sext((uint32_t)(c[2] >> 32), 28), dxhdy = sext((uint32_t)c[2], 30);
-    int32_t xm = sext((uint32_t)(c[3] >> 32), 28), dxmdy = sext((uint32_t)c[3], 30);
+/* Per-pixel steps for the span renderer (angrylion edgewalker_for_prims) */
+typedef struct Derivs {
+    int32_t dr, dg, db, da, dz;       /* d/dx along a span */
+    int32_t cdr, cdg, cdb, cda;       /* d/dx for coverage correction */
+    int32_t drdy, dgdy, dbdy, dady;   /* d/dy for coverage correction */
+    int32_t dzpix;
+} Derivs;
+
+static int32_t normalize_dzpix(int32_t sum) {
+    if (sum & 0xC000) return 0x8000;
+    if (!(sum & 0xFFFF)) return 1;
+    if (sum == 1) return 3;
+    for (int32_t c = 0x2000; c > 0; c >>= 1)
+        if (sum & c) return c << 1;
+    return 0;
+}
+
+/* Joins a 16-bit integer half (from word i) and fraction half (word f):
+   the wiki splits every s15.16 attribute that way. hi selects the upper
+   or lower 16 bits of the 32-bit halves. */
+static int32_t join(const int32_t *e, int i, int f, int hi) {
+    uint32_t a = (uint32_t)e[i], b = (uint32_t)e[f];
+    return hi ? (int32_t)((a & 0xFFFF0000u) | (b >> 16)) : (int32_t)((a << 16) | (b & 0xFFFFu));
+}
+
+/* e: the primitive as 32-bit halves, angrylion's layout: base 0-7, shade
+   8-23, texture 24-39, depth 40-43 (absent parts zero). */
+static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
+    uint32_t e0 = (uint32_t)e[0];
+    int flip = (int)((e0 >> 23) & 1u); /* lmajor: major edge on the left */
+    int32_t yl = sext(e0, 14), ym = sext((uint32_t)e[1] >> 16, 14), yh = sext((uint32_t)e[1], 14);
+    int32_t xl = sext((uint32_t)e[2], 28), dxldy = sext((uint32_t)e[3], 30);
+    int32_t xh = sext((uint32_t)e[4], 28), dxhdy = sext((uint32_t)e[5], 30);
+    int32_t xm = sext((uint32_t)e[6], 28), dxmdy = sext((uint32_t)e[7], 30);
+
+    /* shade (wiki "Optional Shading Properties"): r g b a at (xh, floor(yh)),
+       d/dx, d/de (along the major edge), d/dy */
+    int32_t r = join(e, 8, 12, 1), g = join(e, 8, 12, 0), b = join(e, 9, 13, 1), a = join(e, 9, 13, 0);
+    int32_t drdx = join(e, 10, 14, 1), dgdx = join(e, 10, 14, 0), dbdx = join(e, 11, 15, 1), dadx = join(e, 11, 15, 0);
+    int32_t drde = join(e, 16, 20, 1), dgde = join(e, 16, 20, 0), dbde = join(e, 17, 21, 1), dade = join(e, 17, 21, 0);
+    int32_t drdy = join(e, 18, 22, 1), dgdy = join(e, 18, 22, 0), dbdy = join(e, 19, 23, 1), dady = join(e, 19, 23, 0);
+    int32_t z = e[40], dzdx = e[41], dzde = e[42], dzdy = e[43];
+
+    dv->dr = drdx & ~0x1F; dv->dg = dgdx & ~0x1F; dv->db = dbdx & ~0x1F; dv->da = dadx & ~0x1F; dv->dz = dzdx;
+    dv->drdy = sext((uint32_t)(drdy >> 14), 13); dv->dgdy = sext((uint32_t)(dgdy >> 14), 13);
+    dv->dbdy = sext((uint32_t)(dbdy >> 14), 13); dv->dady = sext((uint32_t)(dady >> 14), 13);
+    dv->cdr = sext((uint32_t)(dv->dr >> 14), 13); dv->cdg = sext((uint32_t)(dv->dg >> 14), 13);
+    dv->cdb = sext((uint32_t)(dv->db >> 14), 13); dv->cda = sext((uint32_t)(dv->da >> 14), 13);
+    {
+        int32_t zy = (int32_t)(((uint32_t)dzdy >> 16) & 0xFFFFu), zx = (int32_t)(((uint32_t)dzdx >> 16) & 0xFFFFu);
+        int32_t sum = ((zy & 0x8000) ? (~zy & 0x7FFF) : zy) + ((zx & 0x8000) ? (~zx & 0x7FFF) : zx);
+        dv->dzpix = normalize_dzpix(sum & 0xFFFF) & 0xFFFF;
+    }
+    /* Attributes are sampled at the start of each line on the subscanline
+       where the major edge's start is (ldflag), offset towards the pixel
+       grid (do_offset) and back along x by the major edge's fraction. */
+    int sign_dxhdy = (uint32_t)e[5] >> 31;
+    int do_offset = !(sign_dxhdy ^ flip);
+    int32_t drdiff = 0, dgdiff = 0, dbdiff = 0, dadiff = 0, dzdiff = 0;
+    if (do_offset) {
+#define DIFF(de, dy) (((de) & ~0x1FF) - (((de) & ~0x1FF) >> 2) - ((dy) & ~0x1FF) + (((dy) & ~0x1FF) >> 2))
+        drdiff = DIFF(drde, drdy); dgdiff = DIFF(dgde, dgdy); dbdiff = DIFF(dbde, dbdy);
+        dadiff = DIFF(dade, dady); dzdiff = DIFF(dzde, dzdy);
+#undef DIFF
+    }
+    int32_t drdxh = (drdx >> 8) & ~1, dgdxh = (dgdx >> 8) & ~1, dbdxh = (dbdx >> 8) & ~1,
+            dadxh = (dadx >> 8) & ~1, dzdxh = (dzdx >> 8) & ~1;
+    int ldflag = (sign_dxhdy ^ flip) ? 0 : 3;
     int32_t clyl = (int32_t)rdp->sc_lry, clyh = (int32_t)rdp->sc_uly;
     int32_t clipxl = (int32_t)rdp->sc_lrx << 1, clipxh = (int32_t)rdp->sc_ulx << 1;
 
@@ -163,6 +232,16 @@ static void walk_triangle(Rdp *rdp, const uint64_t *c) {
                 if (flip) { if (pr < lo) lo = pr; if (pl > hi) hi = pl; }
                 else      { if (pl < lo) lo = pl; if (pr > hi) hi = pr; }
             }
+            if (j >= 0 && j < RDP_SPANS && spix == ldflag) {
+                RdpSpan *sp = &rdp->span[j];
+                int32_t xfrac = (xright >> 8) & 0xFF;
+                sp->unscrx = sext((uint32_t)(xright >> 16), 12);
+                sp->r = ((r & ~0x1FF) + drdiff - xfrac * drdxh) & ~0x3FF;
+                sp->g = ((g & ~0x1FF) + dgdiff - xfrac * dgdxh) & ~0x3FF;
+                sp->b = ((b & ~0x1FF) + dbdiff - xfrac * dbdxh) & ~0x3FF;
+                sp->a = ((a & ~0x1FF) + dadiff - xfrac * dadxh) & ~0x3FF;
+                sp->z = ((z & ~0x1FF) + dzdiff - xfrac * dzdxh) & ~0x3FF;
+            }
             if (j >= 0 && j < RDP_SPANS) {
                 RdpSpan *sp = &rdp->span[j];
                 sp->majorx[spix] = xrsc & 0x1FFF;
@@ -178,6 +257,11 @@ static void walk_triangle(Rdp *rdp, const uint64_t *c) {
                 }
             }
         }
+        if (spix == 3) { /* next line: step the attributes along the major edge */
+            r = (int32_t)((uint32_t)r + (uint32_t)drde); g = (int32_t)((uint32_t)g + (uint32_t)dgde);
+            b = (int32_t)((uint32_t)b + (uint32_t)dbde); a = (int32_t)((uint32_t)a + (uint32_t)dade);
+            z = (int32_t)((uint32_t)z + (uint32_t)dzde);
+        }
         xleft = (int32_t)((uint32_t)xleft + (uint32_t)xleft_inc);
         xright = (int32_t)((uint32_t)xright + (uint32_t)xright_inc);
     }
@@ -185,24 +269,530 @@ static void walk_triangle(Rdp *rdp, const uint64_t *c) {
     rdp->span_y1 = yllimit >> 2;
 }
 
-/* FILL-mode spans: each valid line, x from the major edge's end to the
-   minor edge's, inclusive (angrylion render_spans_fill). */
-static void triangle(Rdp *rdp) {
-    walk_triangle(rdp, rdp->cmd);
-    unsigned cycle = (unsigned)(rdp->other_modes >> 52) & 3u;
-    if (cycle != 3 || rdp->ci_size == 0) {
-        rdp->not_drawn++;
+/* ---- 1-cycle pixel pipeline (step 3c-1) ----------------------------------
+ *
+ * Structure and arithmetic follow angrylion (render_spans_1cycle_notex,
+ * combiner_1cycle, blender_1cycle, coverage.c, dither.c, fbuffer.c, and
+ * z_compare's Z-disabled path); what the wiki documents is cited where it
+ * applies: the combiner's (A - B) * C + D with its input tables, "1" being
+ * 256 and the 9-bit overflow rule (256-383 saturate to 255, 384-511 wrap to
+ * 0); the blender's p*a + m*b, divided by a + b for edge pixels when
+ * anti-aliasing without force_blend; the dither matrices and modes; the
+ * coverage destination modes.
+ */
+
+/* RDRAM with hidden bits (halfword index h) */
+static uint16_t rd16(const Rdp *rdp, uint32_t a) {
+    a &= 0xFFFFFEu;
+    if (a + 1 >= rdp->bus->rdram_size) return 0;
+    return (uint16_t)(rdp->bus->rdram[a] << 8 | rdp->bus->rdram[a + 1]);
+}
+static uint8_t hidden_rd(const Rdp *rdp, uint32_t a, uint16_t word) {
+    uint32_t h = (a & 0xFFFFFEu) >> 1;
+    uint8_t v = (rdp->bus->hidden && h < rdp->bus->rdram_size / 2) ? rdp->bus->hidden[h] : RDP_HIDDEN_CLEAN;
+    return (v & RDP_HIDDEN_CLEAN) ? ((word & 1u) ? 3u : 0u) : v;
+}
+static void hidden_wr(Rdp *rdp, uint32_t a, uint8_t v) {
+    uint32_t h = (a & 0xFFFFFEu) >> 1;
+    if (rdp->bus->hidden && h < rdp->bus->rdram_size / 2) rdp->bus->hidden[h] = v & 3u;
+}
+
+static int32_t ext9(int32_t v) { /* combiner A/B/D inputs: 0x180-0x1FF are negative */
+    v &= 0x1FF;
+    return ((v & 0x180) == 0x180) ? v - 0x200 : v;
+}
+static int32_t clamp9(int32_t v) { /* wiki: 256-383 -> 255, 384-511 -> 0 */
+    v &= 0x1FF;
+    return (v & 0x100) ? ((v & 0x80) ? 0 : 0xFF) : v;
+}
+
+/* Combiner inputs (wiki tables). ch: 0-2 r/g/b, 3 alpha. Texture inputs
+   and LOD fraction are not reached here (such primitives are not drawn
+   yet); they read 0. */
+static int32_t chan(const RdpColor *c, int ch) { return ch == 0 ? c->r : ch == 1 ? c->g : ch == 2 ? c->b : c->a; }
+static int32_t cc_rgb(const Rdp *rdp, int slot, unsigned code, int ch) {
+    /* slot 0 A, 1 B, 2 C, 3 D */
+    if (slot == 2) {
+        switch (code & 0x1Fu) {
+        case 0: return chan(&rdp->combined, ch);
+        case 3: return chan(&rdp->prim, ch);
+        case 4: return chan(&rdp->shade, ch);
+        case 5: return chan(&rdp->env, ch);
+        case 6: return rdp->key_scale[ch];
+        case 7: return rdp->combined.a;
+        case 10: return rdp->prim.a;
+        case 11: return rdp->shade.a;
+        case 12: return rdp->env.a;
+        case 14: return (int32_t)rdp->prim_lod_frac;
+        case 15: return rdp->k5;
+        default: return 0; /* 1, 2, 8, 9 texture; 13 LOD fraction; 16+ zero */
+        }
+    }
+    unsigned c = slot == 3 ? (code & 7u) : (code & 0xFu);
+    switch (c) {
+    case 0: return chan(&rdp->combined, ch);
+    case 3: return chan(&rdp->prim, ch);
+    case 4: return chan(&rdp->shade, ch);
+    case 5: return chan(&rdp->env, ch);
+    case 6: return slot == 1 ? rdp->key_center[ch] : 0x100; /* B: key center; A, D: 1 (= 256) */
+    case 7: return slot == 0 ? rdp->noise : slot == 1 ? rdp->k4 : 0;
+    default: return 0;
+    }
+}
+static int32_t cc_alpha(const Rdp *rdp, int slot, unsigned code) {
+    code &= 7u;
+    if (slot == 2) {
+        switch (code) {
+        case 3: return rdp->prim.a;
+        case 4: return rdp->shade.a;
+        case 5: return rdp->env.a;
+        case 6: return (int32_t)rdp->prim_lod_frac;
+        default: return 0; /* 0 LOD fraction, 1/2 texture, 7 zero */
+        }
+    }
+    switch (code) {
+    case 0: return rdp->combined.a;
+    case 3: return rdp->prim.a;
+    case 4: return rdp->shade.a;
+    case 5: return rdp->env.a;
+    case 6: return 0x100;
+    default: return 0;
+    }
+}
+/* (A - B) * C + D with a rounding 0x80; C sign-extends from bit 8 (wiki:
+   "C is more prone to overflow"). The color result keeps 8 more fraction
+   bits (17 bits) for the chroma key. */
+static int32_t cc_eq(int32_t a, int32_t b, int32_t c, int32_t d) {
+    c &= 0x1FF;
+    if (c & 0x100) c -= 0x200;
+    return ((ext9(a) - ext9(b)) * c + ext9(d) * 256 + 0x80) & 0x1FFFF;
+}
+
+typedef struct CcFields { unsigned a, b, c, d, aa, ab, ac, ad; } CcFields;
+static CcFields cc_fields(uint64_t w, int cycle) {
+    uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
+    CcFields f;
+    if (cycle == 0) {
+        f.a = (hi >> 20) & 0xFu; f.c = (hi >> 15) & 0x1Fu; f.aa = (hi >> 12) & 7u; f.ac = (hi >> 9) & 7u;
+        f.b = (lo >> 28) & 0xFu; f.d = (lo >> 15) & 7u; f.ab = (lo >> 12) & 7u; f.ad = (lo >> 9) & 7u;
+    } else {
+        f.a = (hi >> 5) & 0xFu; f.c = hi & 0x1Fu; f.b = (lo >> 24) & 0xFu; f.aa = (lo >> 21) & 7u;
+        f.ac = (lo >> 18) & 7u; f.d = (lo >> 6) & 7u; f.ab = (lo >> 3) & 7u; f.ad = lo & 7u;
+    }
+    return f;
+}
+/* Does the combiner read a texture input or the LOD fraction? An input
+   only counts if it can affect the result: C does not when A and B are the
+   same input, A and B do not when C is the zero input. */
+static int cc_uses_texture(CcFields f) {
+    int rgb_c_zero = f.c >= 16, a_c_zero = f.ac == 7;
+    int t = f.d == 1 || f.d == 2 || f.ad == 1 || f.ad == 2;
+    if (!rgb_c_zero) t |= (f.a == 1 || f.a == 2 || f.b == 1 || f.b == 2);
+    if (f.a != f.b) t |= f.c == 1 || f.c == 2 || f.c == 8 || f.c == 9 || f.c == 13;
+    if (!a_c_zero) t |= (f.aa == 1 || f.aa == 2 || f.ab == 1 || f.ab == 2);
+    if (f.aa != f.ab) t |= f.ac == 0 || f.ac == 1 || f.ac == 2;
+    return t;
+}
+
+/* Chroma key (wiki "Set Key R/GB"): alpha from the distance to the key */
+static int32_t chroma_key_alpha(const Rdp *rdp, const int32_t col[3]) {
+    int32_t m = 0x7FFFFFFF;
+    for (int i = 0; i < 3; i++) {
+        int32_t k = sext((uint32_t)col[i], 17);
+        if (k > 0) k = ((k & 0xF) == 8) ? (-k + 0x10) : -k;
+        k += rdp->key_width[i] << 4;
+        if (k < m) m = k;
+    }
+    return m < 0 ? 0 : m > 0xFF ? 0xFF : m;
+}
+
+static uint32_t irand(uint32_t *st) { /* angrylion's generator: NOT FROM HARDWARE */
+    *st = *st * 0x343FDu + 0x269EC3u;
+    return (*st >> 16) & 0x7FFFu;
+}
+
+static const uint8_t bayer[16] = { 0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2 }; /* wiki */
+static const uint8_t magic[16] = { 0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0 }; /* wiki */
+
+/* Dither values for pixel (x, y) (angrylion get_dither_noise; wiki modes) */
+static void dither_values(Rdp *rdp, int32_t x, int32_t y, int noise_needed, int32_t *cdith, int32_t *adith) {
+    if (noise_needed)
+        rdp->noise = (int32_t)(((irand(&rdp->rseed) & 7u) << 6) | 0x20u); /* wiki: top 3 bits random, 0x20 */
+    y >>= rdp->sc_field;
+    unsigned i = ((unsigned)(y & 3) << 2) | (unsigned)(x & 3);
+    unsigned rgb = (unsigned)(rdp->other_modes >> 38) & 3u, al = (unsigned)(rdp->other_modes >> 36) & 3u;
+    int32_t m;
+    switch (rgb) {
+    case 0: *cdith = magic[i]; m = magic[i]; break;
+    case 1: *cdith = bayer[i]; m = bayer[i]; break;
+    case 2: *cdith = (int32_t)irand(&rdp->rseed); m = magic[i]; break;  /* alpha: magic (wiki) */
+    default: *cdith = 7; m = bayer[i]; break;                          /* alpha: bayer (wiki) */
+    }
+    switch (al) {
+    case 0: *adith = m; break;
+    case 1: *adith = ~m & 7; break;
+    case 2: *adith = (rdp->noise >> 6) & 7; break;
+    default: *adith = 0; break;
+    }
+}
+
+/* Dither (angrylion rgb_dither): a channel is rounded up to the next
+   multiple of 8 (255 at most) when its low 3 bits exceed the dither value */
+static int32_t dither1(int32_t c, int32_t d) {
+    int32_t up = c > 247 ? 255 : (c & 0xF8) + 8;
+    return (d < (c & 7)) ? up : c;
+}
+
+/* Coverage: a pixel holds 8 samples, two per subscanline at alternating
+   positions; a span's edges at 1/8-pixel precision decide them. */
+static uint32_t cvg_hex(uint32_t x, uint32_t fmask, int right) {
+    uint32_t covered = ((x & 7u) + 1u) >> 1;
+    return (right ? (0xF0u >> covered) : (0xFu >> covered)) & fmask;
+}
+static void compute_cvg(Rdp *rdp, int32_t line, int flip) {
+    const RdpSpan *sp = &rdp->span[line];
+    int32_t ps = flip ? sp->rx : sp->lx, pe = flip ? sp->lx : sp->rx;
+    if (pe < ps) return;
+    for (int32_t k = ps; k <= pe; k++) rdp->cvgbuf[k & 1023] = 0xFF;
+    for (int i = 0; i < 4; i++) {
+        uint32_t fmask = 0xAu >> (i & 1), shift = (uint32_t)((i - 2) & 4), fms = fmask << shift;
+        if (sp->invalid[i]) {
+            for (int32_t k = ps; k <= pe; k++) rdp->cvgbuf[k & 1023] &= (uint8_t)~fms;
+            continue;
+        }
+        int32_t mi = sp->minorx[i], ma = sp->majorx[i], mii = mi >> 3, mai = ma >> 3;
+        if (flip) {
+            for (int32_t k = ps; k <= mai; k++) rdp->cvgbuf[k & 1023] &= (uint8_t)~fms;
+            for (int32_t k = mii; k <= pe; k++) rdp->cvgbuf[k & 1023] &= (uint8_t)~fms;
+            if (mii > mai) {
+                rdp->cvgbuf[mii & 1023] |= (uint8_t)(cvg_hex((uint32_t)mi, fmask, 1) << shift);
+                rdp->cvgbuf[mai & 1023] |= (uint8_t)(cvg_hex((uint32_t)ma, fmask, 0) << shift);
+            } else if (mii == mai) {
+                rdp->cvgbuf[mai & 1023] |= (uint8_t)((cvg_hex((uint32_t)mi, fmask, 1) & cvg_hex((uint32_t)ma, fmask, 0)) << shift);
+            }
+        } else {
+            for (int32_t k = ps; k <= mii; k++) rdp->cvgbuf[k & 1023] &= (uint8_t)~fms;
+            for (int32_t k = mai; k <= pe; k++) rdp->cvgbuf[k & 1023] &= (uint8_t)~fms;
+            if (mai > mii) {
+                rdp->cvgbuf[mii & 1023] |= (uint8_t)(cvg_hex((uint32_t)mi, fmask, 0) << shift);
+                rdp->cvgbuf[mai & 1023] |= (uint8_t)(cvg_hex((uint32_t)ma, fmask, 1) << shift);
+            } else if (mii == mai) {
+                rdp->cvgbuf[mai & 1023] |= (uint8_t)((cvg_hex((uint32_t)mi, fmask, 0) & cvg_hex((uint32_t)ma, fmask, 1)) << shift);
+            }
+        }
+    }
+}
+/* From a coverage mask: sample count, the "cvbit" sample (bit 7), and the
+   offset (in quarter pixels) of the first covered sample for shade
+   correction (angrylion coverage_init_lut) */
+static void cvmask_info(uint8_t m, uint32_t *cvg, uint32_t *cvbit, int32_t *offx, int32_t *offy) {
+    static const uint8_t ya[16] = { 0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0 };
+    static const uint8_t xa[16] = { 0, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t n = 0;
+    for (int k = 0; k < 8; k++) n += (m >> k) & 1u;
+    *cvg = n;
+    *cvbit = (m >> 7) & 1u;
+    uint32_t mask = (m & 0x5u) | ((m & 0x5Au) << 4) | ((m & 0xA0u) << 8), my = 0;
+    for (int k = 0; k < 4; k++) my |= (uint32_t)((mask & (0xF000u >> (k << 2))) != 0) << k;
+    *offy = ya[my];
+    uint32_t mx = (mask & (0xF000u >> ((uint32_t)*offy << 2))) >> (((uint32_t)*offy ^ 3u) << 2);
+    *offx = xa[mx & 0xF];
+}
+
+/* 8-bit division used when blending edge pixels (angrylion's hardware
+   divider model): table indexed by (divisor << 11) | dividend */
+static uint8_t bldiv[0x8000];
+static int bldiv_ready;
+static void bldiv_init(void) {
+    for (int i = 0; i < 0x8000; i++) {
+        int d = (i >> 11) & 0xF, n = i & 0x7FF, invd = ~d & 0xF, res = 0, ps[9];
+        int temp = invd + (n >> 8) + 1;
+        ps[0] = temp & 7;
+        for (int k = 0; k < 8; k++) {
+            int nbit = (n >> (7 - k)) & 1;
+            temp = (res & (0x100 >> k)) ? invd + (ps[k] << 1) + nbit + 1 : d + (ps[k] << 1) + nbit;
+            ps[k + 1] = temp & 7;
+            if (temp & 0x10) res |= 1 << (7 - k);
+        }
+        bldiv[i] = (uint8_t)res;
+    }
+    bldiv_ready = 1;
+}
+
+static int32_t dz_compress(int32_t v) {
+    int32_t j = 0;
+    if (v & 0xFF00) j |= 8;
+    if (v & 0xF0F0) j |= 4;
+    if (v & 0xCCCC) j |= 2;
+    if (v & 0xAAAA) j |= 1;
+    return j;
+}
+
+/* Coverage written back with the pixel (wiki "Coverage destination") */
+static uint32_t final_cvg(unsigned mode, int blend_en, uint32_t cvg, uint32_t memcvg) {
+    switch (mode) {
+    case 0: { uint32_t f = blend_en ? cvg + memcvg : cvg - 1u; return (f & 8u) ? 7u : (f & 7u); }
+    case 1: return (cvg + memcvg) & 7u;
+    case 2: return 7u;
+    default: return memcvg;
+    }
+}
+
+static void fb_read(Rdp *rdp, uint32_t px, uint32_t *memcvg) {
+    if (!((rdp->other_modes >> 6) & 1u)) { /* image_read_en off */
+        *memcvg = 7; rdp->memory.a = 0xE0;
         return;
     }
+    if (rdp->ci_size == 2) {
+        uint32_t a = rdp->ci_addr + px * 2;
+        uint16_t w = rd16(rdp, a);
+        uint32_t low;
+        if (rdp->ci_format == 0) { /* RGBA 5551 */
+            rdp->memory.r = (w >> 8) & 0xF8; rdp->memory.g = (w & 0x7C0) >> 3; rdp->memory.b = (w & 0x3E) << 2;
+            low = ((w & 1u) << 2) | hidden_rd(rdp, a, w);
+        } else { /* intensity + coverage */
+            rdp->memory.r = rdp->memory.g = rdp->memory.b = w >> 8;
+            low = (w >> 5) & 7u;
+        }
+        *memcvg = low; rdp->memory.a = (int32_t)(low << 5);
+    } else {
+        uint32_t a = rdp->ci_addr + px * 4;
+        uint32_t w = (uint32_t)rd16(rdp, a) << 16 | rd16(rdp, a + 2);
+        rdp->memory.r = (int32_t)(w >> 24); rdp->memory.g = (int32_t)((w >> 16) & 0xFF);
+        rdp->memory.b = (int32_t)((w >> 8) & 0xFF);
+        *memcvg = (w >> 5) & 7u; rdp->memory.a = (int32_t)(w & 0xE0u);
+    }
+}
+static void fb_write(Rdp *rdp, uint32_t px, int32_t r, int32_t g, int32_t b, int blend_en, uint32_t cvg, uint32_t memcvg) {
+    uint32_t fc = final_cvg((unsigned)(rdp->other_modes >> 8) & 3u, blend_en, cvg, memcvg);
+    if (rdp->ci_size == 2) {
+        uint32_t a = rdp->ci_addr + px * 2;
+        uint16_t v;
+        uint8_t h;
+        if (rdp->ci_format == 0) {
+            v = (uint16_t)(((uint32_t)(r & ~7) << 8) | ((uint32_t)(g & ~7) << 3) | ((uint32_t)(b & ~7) >> 2) | (fc >> 2));
+            h = (uint8_t)(fc & 3u);
+        } else {
+            v = (uint16_t)(((uint32_t)r << 8) | (fc << 5));
+            h = 0;
+        }
+        wr8(rdp, a, (uint8_t)(v >> 8)); wr8(rdp, a + 1, (uint8_t)v);
+        hidden_wr(rdp, a, h);
+    } else {
+        uint32_t a = rdp->ci_addr + px * 4;
+        uint32_t v = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (fc << 5);
+        for (unsigned i = 0; i < 4; i++) wr8(rdp, a + i, (uint8_t)(v >> (24 - 8 * i)));
+        hidden_wr(rdp, a, (g & 1) ? 3 : 0);
+        hidden_wr(rdp, a + 2, 0);
+    }
+}
+
+/* Blender inputs (wiki tables), first-cycle configuration */
+static const RdpColor *bl_pm(const Rdp *rdp, unsigned code) {
+    switch (code & 3u) {
+    case 0: return &rdp->pixel;
+    case 1: return &rdp->memory;
+    case 2: return &rdp->blend;
+    default: return &rdp->fog;
+    }
+}
+
+static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
+    if (!bldiv_ready) bldiv_init();
+    uint64_t om = rdp->other_modes;
+    CcFields f = cc_fields(rdp->combine, 1);
+    unsigned m1a = (unsigned)(om >> 30) & 3u, m1b = (unsigned)(om >> 26) & 3u;
+    unsigned m2a = (unsigned)(om >> 22) & 3u, m2b = (unsigned)(om >> 18) & 3u;
+    int key_en = (int)((om >> 40) & 1u), force_blend = (int)((om >> 14) & 1u);
+    int alpha_cvg_sel = (int)((om >> 13) & 1u), cvg_x_alpha = (int)((om >> 12) & 1u);
+    int color_on_cvg = (int)((om >> 7) & 1u), aa_en = (int)((om >> 3) & 1u);
+    int dither_alpha_en = (int)((om >> 1) & 1u), alpha_compare_en = (int)(om & 1u);
+    unsigned rgb_dither = (unsigned)(om >> 38) & 3u, alpha_dither = (unsigned)(om >> 36) & 3u;
+    int noise_needed = f.a == 7 || alpha_dither == 2;
+    int dither_needed = noise_needed || ((rgb_dither << 2) | alpha_dither) != 0xF;
+    int partial_reject = m2b == 0 && m1b == 0;
+    int32_t dzpixenc = dz_compress(((om >> 2) & 1u) ? (int32_t)rdp->prim_dz : dv->dzpix);
+    int32_t blshifta = 0, blshiftb = dzpixenc < 0xB ? 4 : 0xF - dzpixenc;
+    int32_t xinc = flip ? 1 : -1;
+    int32_t drinc = flip ? dv->dr : -dv->dr, dginc = flip ? dv->dg : -dv->dg;
+    int32_t dbinc = flip ? dv->db : -dv->db, dainc = flip ? dv->da : -dv->da;
+    int32_t cdith = 7, adith = 0;
+
+    for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
+        if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
+        const RdpSpan *sp = &rdp->span[i];
+        int32_t r = sp->r, g = sp->g, b = sp->b, a = sp->a, x = sp->rx;
+        int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
+        int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
+        compute_cvg(rdp, i, flip);
+        if (scdiff) {
+            scdiff &= 0xFFF;
+            r += drinc * scdiff; g += dginc * scdiff; b += dbinc * scdiff; a += dainc * scdiff;
+        }
+        /* shade steps every pixel, drawn or rejected */
+        for (int32_t j = 0; j <= length; j++, x += xinc, r += drinc, g += dginc, b += dbinc, a += dainc) {
+            uint32_t cvg, cvbit, memcvg;
+            int32_t offx, offy;
+            cvmask_info(rdp->cvgbuf[x & 1023], &cvg, &cvbit, &offx, &offy);
+            /* shade, corrected towards the first covered sample on partly
+               covered pixels */
+            {
+                int32_t v[4] = { r >> 14, g >> 14, b >> 14, a >> 14 };
+                const int32_t cd[4] = { dv->cdr, dv->cdg, dv->cdb, dv->cda }, dy[4] = { dv->drdy, dv->dgdy, dv->dbdy, dv->dady };
+                for (int c = 0; c < 4; c++)
+                    v[c] = clamp9(cvg == 8 ? v[c] >> 2 : (v[c] * 4 + offx * cd[c] + offy * dy[c]) >> 4);
+                rdp->shade.r = v[0]; rdp->shade.g = v[1]; rdp->shade.b = v[2]; rdp->shade.a = v[3];
+            }
+            if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
+
+            /* color combiner (second-cycle configuration) */
+            int32_t bypass[3] = { 0, 0, 0 }, col[3], keyalpha = 0, temp = 0;
+            for (int c = 0; c < 3; c++) bypass[c] = cc_rgb(rdp, 0, f.a, c);
+            for (int c = 0; c < 3; c++)
+                col[c] = cc_eq(cc_rgb(rdp, 0, f.a, c), cc_rgb(rdp, 1, f.b, c), cc_rgb(rdp, 2, f.c, c), cc_rgb(rdp, 3, f.d, c));
+            {
+                int32_t ca = cc_alpha(rdp, 2, f.ac);
+                ca &= 0x1FF; if (ca & 0x100) ca -= 0x200;
+                rdp->combined.a = (((ext9(cc_alpha(rdp, 0, f.aa)) - ext9(cc_alpha(rdp, 1, f.ab))) * ca +
+                                    ext9(cc_alpha(rdp, 3, f.ad)) * 256 + 0x80) >> 8) & 0x1FF;
+            }
+            rdp->pixel.a = clamp9(rdp->combined.a);
+            if (rdp->pixel.a == 0xFF) rdp->pixel.a = 0x100;
+            if (key_en) keyalpha = chroma_key_alpha(rdp, col);
+            rdp->combined.r = col[0] >> 8; rdp->combined.g = col[1] >> 8; rdp->combined.b = col[2] >> 8;
+            if (!key_en) {
+                rdp->pixel.r = clamp9(rdp->combined.r); rdp->pixel.g = clamp9(rdp->combined.g); rdp->pixel.b = clamp9(rdp->combined.b);
+            } else { /* keying passes input A through (angrylion) */
+                rdp->pixel.r = clamp9(bypass[0]); rdp->pixel.g = clamp9(bypass[1]); rdp->pixel.b = clamp9(bypass[2]);
+            }
+            if (cvg_x_alpha) {
+                temp = (rdp->pixel.a * (int32_t)cvg + 4) >> 3;
+                cvg = (uint32_t)(temp >> 5) & 0xFu;
+            }
+            if (!alpha_cvg_sel) {
+                if (!key_en) {
+                    rdp->pixel.a += adith;
+                    if (rdp->pixel.a & 0x100) rdp->pixel.a = 0xFF;
+                } else
+                    rdp->pixel.a = keyalpha;
+            } else {
+                rdp->pixel.a = cvg_x_alpha ? temp : (int32_t)(cvg << 5);
+                if (rdp->pixel.a > 0xFF) rdp->pixel.a = 0xFF;
+            }
+            rdp->blender_shade_alpha = rdp->shade.a + adith;
+            if (rdp->blender_shade_alpha & 0x100) rdp->blender_shade_alpha = 0xFF;
+
+            uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
+            fb_read(rdp, px, &memcvg);
+
+            /* Z disabled (angrylion z_compare): blend on edge pixels when
+               anti-aliasing, or always with force_blend */
+            int overflow = ((memcvg + cvg) & 8u) != 0;
+            int blend_en = force_blend || (!overflow && aa_en);
+
+            /* alpha compare (wiki: threshold blend alpha, or random) */
+            if (alpha_compare_en) {
+                int32_t th = dither_alpha_en ? (int32_t)(irand(&rdp->rseed) & 0xFFu) : rdp->blend.a;
+                if (rdp->pixel.a < th) continue;
+            }
+            if (!(aa_en ? cvg : cvbit)) continue;
+            const RdpColor *P = bl_pm(rdp, m1a), *M = bl_pm(rdp, m2a);
+            int32_t rr, gg, bb;
+            if (!color_on_cvg || overflow) {
+                if (!blend_en || (partial_reject && rdp->pixel.a >= 0xFF)) {
+                    rr = P->r; gg = P->g; bb = P->b;
+                } else {
+                    int32_t A = m1b == 0 ? rdp->pixel.a : m1b == 1 ? rdp->fog.a : m1b == 2 ? rdp->blender_shade_alpha : 0;
+                    int32_t B = m2b == 0 ? (~A & 0xFF) : m2b == 1 ? rdp->memory.a : m2b == 2 ? 0xFF : 0;
+                    int32_t b1 = A >> 3, b2 = B >> 3;
+                    if (m2b == 1) { b1 = (b1 >> blshifta) & 0x3C; b2 = (b2 >> blshiftb) | 3; }
+                    int32_t mulb = b2 + 1;
+                    int32_t br = P->r * b1 + M->r * mulb, bg = P->g * b1 + M->g * mulb, bb2 = P->b * b1 + M->b * mulb;
+                    if (!force_blend) {
+                        int32_t sum = ((b1 & ~3) + (b2 & ~3) + 4) << 9;
+                        rr = bldiv[(sum | ((br >> 2) & 0x7FF)) & 0x7FFF];
+                        gg = bldiv[(sum | ((bg >> 2) & 0x7FF)) & 0x7FFF];
+                        bb = bldiv[(sum | ((bb2 >> 2) & 0x7FF)) & 0x7FFF];
+                    } else {
+                        rr = (br >> 5) & 0xFF; gg = (bg >> 5) & 0xFF; bb = (bb2 >> 5) & 0xFF;
+                    }
+                }
+            } else { /* color_on_cvg without overflow: M verbatim (wiki "2B input") */
+                rr = M->r; gg = M->g; bb = M->b;
+            }
+            if (rgb_dither != 3) {
+                int32_t dr = cdith, dg = cdith, db = cdith;
+                if (rgb_dither == 2) { dr = cdith & 7; dg = (cdith >> 3) & 7; db = (cdith >> 6) & 7; }
+                rr = dither1(rr, dr); gg = dither1(gg, dg); bb = dither1(bb, db);
+            }
+            fb_write(rdp, px, rr, gg, bb, blend_en, cvg, memcvg);
+        }
+    }
+}
+
+/* FILL-mode spans: each valid line, x from the major edge's end to the
+   minor edge's, inclusive (angrylion render_spans_fill). */
+static void render_fill(Rdp *rdp, int flip) {
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid)
             continue;
         const RdpSpan *sp = &rdp->span[i];
-        int flip = (int)((rdp->cmd[0] >> 55) & 1u);
         int32_t lo = flip ? sp->rx : sp->lx, hi = flip ? sp->lx : sp->rx;
         for (int32_t x = lo; x <= hi; x++)
             fill_pixel(rdp, (uint32_t)x, (uint32_t)i);
     }
+}
+
+/* What the 1-cycle pipeline cannot draw yet (later steps) */
+static int one_cycle_supported(const Rdp *rdp) {
+    uint64_t om = rdp->other_modes;
+    if (rdp->ci_size != 2 && rdp->ci_size != 3) return 0;          /* 4/8-bit images */
+    if ((om >> 4) & 3u) return 0;                                   /* Z compare/update */
+    if (cc_uses_texture(cc_fields(rdp->combine, 1))) return 0;      /* textures, LOD */
+    return 1;
+}
+
+static void draw_primitive(Rdp *rdp, const int32_t *e) {
+    Derivs dv;
+    walk_triangle(rdp, e, &dv);
+    unsigned cycle = (unsigned)(rdp->other_modes >> 52) & 3u;
+    int flip = (int)(((uint32_t)e[0] >> 23) & 1u);
+    if (cycle == 3 && rdp->ci_size != 0)
+        render_fill(rdp, flip);
+    else if (cycle == 0 && one_cycle_supported(rdp))
+        render_1cycle(rdp, &dv, flip);
+    else
+        rdp->not_drawn++;
+}
+
+static void triangle(Rdp *rdp) {
+    int32_t e[44] = { 0 };
+    unsigned id = (unsigned)(rdp->cmd[0] >> 56) & 0x3Fu, n = 4;
+    for (unsigned i = 0; i < 4; i++) { e[2 * i] = (int32_t)(uint32_t)(rdp->cmd[i] >> 32); e[2 * i + 1] = (int32_t)(uint32_t)rdp->cmd[i]; }
+    const unsigned at[3] = { 8, 24, 40 }, words[3] = { 8, 8, 2 }, bit[3] = { 4, 2, 1 };
+    for (int k = 0; k < 3; k++) {
+        if (!(id & bit[k])) continue;
+        for (unsigned i = 0; i < words[k]; i++, n++) {
+            e[at[k] + 2 * i] = (int32_t)(uint32_t)(rdp->cmd[n] >> 32);
+            e[at[k] + 2 * i + 1] = (int32_t)(uint32_t)rdp->cmd[n];
+        }
+    }
+    draw_primitive(rdp, e);
+}
+
+/* FILL_RECTANGLE outside FILL mode: the equivalent left-major triangle
+   (wiki), coordinates exclusive on the right and bottom (wiki; angrylion
+   rdp_fill_rect). Shade is invalid for rectangles (wiki RH#004): zero. */
+static void rect_primitive(Rdp *rdp, uint64_t w) {
+    uint32_t xl = (uint32_t)(w >> 44) & 0xFFFu, yl = (uint32_t)(w >> 32) & 0xFFFu;
+    uint32_t xh = (uint32_t)(w >> 12) & 0xFFFu, yh = (uint32_t)w & 0xFFFu;
+    int32_t e[44] = { 0 };
+    e[0] = (int32_t)((0x3680u << 16) | yl);
+    e[1] = (int32_t)((yl << 16) | yh);
+    e[2] = (int32_t)((((xl >> 2) & 0x3FFu) << 16) | ((xl & 3u) << 14));
+    e[4] = (int32_t)((((xh >> 2) & 0x3FFu) << 16) | ((xh & 3u) << 14));
+    e[6] = e[2];
+    draw_primitive(rdp, e);
 }
 
 static void execute(Rdp *rdp) {
@@ -224,6 +814,34 @@ static void execute(Rdp *rdp) {
         rdp->sc_lry = (uint32_t)w & 0xFFFu;
         break;
     case 0x2F: rdp->other_modes = w & 0x00FFFFFFFFFFFFFFull; break; /* SET_OTHER_MODES */
+    case 0x2A: /* SET_KEY_GB (wiki) */
+        rdp->key_width[1] = (int32_t)((w >> 44) & 0xFFFu); rdp->key_width[2] = (int32_t)((w >> 32) & 0xFFFu);
+        rdp->key_center[1] = (int32_t)((w >> 24) & 0xFFu); rdp->key_scale[1] = (int32_t)((w >> 16) & 0xFFu);
+        rdp->key_center[2] = (int32_t)((w >> 8) & 0xFFu); rdp->key_scale[2] = (int32_t)(w & 0xFFu);
+        break;
+    case 0x2B: /* SET_KEY_R (wiki) */
+        rdp->key_width[0] = (int32_t)((w >> 16) & 0xFFFu);
+        rdp->key_center[0] = (int32_t)((w >> 8) & 0xFFu); rdp->key_scale[0] = (int32_t)(w & 0xFFu);
+        break;
+    case 0x2C: /* SET_CONVERT (wiki): K4 17:9, K5 8:0 used by the combiner */
+        rdp->k4 = (int32_t)((w >> 9) & 0x1FFu); rdp->k5 = (int32_t)(w & 0x1FFu);
+        break;
+    case 0x2E: /* SET_PRIM_DEPTH (wiki): z 31:16, delta z 15:0 */
+        rdp->prim_z = (uint32_t)w & (0x7FFFu << 16); rdp->prim_dz = (uint32_t)w & 0xFFFFu;
+        break;
+    case 0x38: case 0x39: case 0x3A: case 0x3B: { /* SET_FOG/BLEND/PRIM/ENV_COLOR */
+        RdpColor c = { (int32_t)((w >> 24) & 0xFFu), (int32_t)((w >> 16) & 0xFFu), (int32_t)((w >> 8) & 0xFFu), (int32_t)(w & 0xFFu) };
+        if (id == 0x38) rdp->fog = c;
+        else if (id == 0x39) rdp->blend = c;
+        else if (id == 0x3B) rdp->env = c;
+        else {
+            rdp->prim = c;
+            rdp->prim_min_level = (uint32_t)(w >> 40) & 0x1Fu; /* wiki: 44:40 */
+            rdp->prim_lod_frac = (uint32_t)(w >> 32) & 0xFFu;  /* wiki: 39:32 */
+        }
+        break;
+    }
+    case 0x3C: rdp->combine = w & 0x00FFFFFFFFFFFFFFull; break; /* SET_COMBINE_MODE */
     case 0x36: fill_rectangle(rdp, w); break;
     case 0x37: rdp->fill_color = (uint32_t)w; break; /* SET_FILL_COLOR */
     case 0x3F: /* SET_COLOR_IMAGE */

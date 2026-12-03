@@ -49,6 +49,7 @@ typedef struct N64Sys {
     Vr4300Bus bus;
 
     uint8_t *rdram;      /* N64_RDRAM_SIZE bytes */
+    uint8_t *rdram_hidden; /* N64_RDRAM_SIZE / 2: RDRAM's hidden bits as the RDP keeps them */
     uint8_t spmem[0x2000]; /* DMEM 0x0000-0x0FFF, IMEM 0x1000-0x1FFF */
     const uint8_t *rom;
     size_t rom_size;

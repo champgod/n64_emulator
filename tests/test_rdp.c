@@ -6,17 +6,17 @@
 #include "../src/rdp.h"
 #include "test.h"
 
-static uint8_t ram[0x10000], dm[0x1000];
+static uint8_t ram[0x10000], dm[0x1000], hid[0x8000];
 static int irqs;
 static void irq(void *ctx) { (void)ctx; irqs++; }
-static const RdpBus bus = { NULL, ram, sizeof ram, dm, irq };
+static const RdpBus bus = { NULL, ram, sizeof ram, dm, irq, hid };
 static Rdp rdp;
 
 enum { START, END, CURRENT, STATUS };
 enum { CLR_XBUS = 1, SET_XBUS = 2, CLR_FREEZE = 4, SET_FREEZE = 8, CLR_FLUSH = 16, SET_FLUSH = 32 };
 
 static void reset(void) {
-    memset(ram, 0, sizeof ram); memset(dm, 0, sizeof dm);
+    memset(ram, 0, sizeof ram); memset(dm, 0, sizeof dm); memset(hid, RDP_HIDDEN_CLEAN, sizeof hid);
     irqs = 0;
     rdp_init(&rdp, &bus);
 }
@@ -220,6 +220,7 @@ static void fill(unsigned size, uint32_t color, uint32_t sc[4], uint32_t r[4], u
     run_list(0x100, 0x130);
     CHECK_EQ(irqs, 1);
 }
+static uint32_t full_sc_fill[4] = { 0, 0, 16 << 2, 16 << 2 };
 static void test_rdp_fill_rectangle(void) {
     uint32_t full[4] = { 0, 0, 16 << 2, 16 << 2 };
     /* 16-bit: inclusive right/lower edges in FILL mode; even pixels the
@@ -258,11 +259,14 @@ static void test_rdp_fill_rectangle(void) {
               CHECK_EQ(ram16(0x4000 + (y * 16 + x) * 2), in ? 0xFFFF : 0);
           } }
     /* 4-bit image: "crash" - nothing written (NOT FROM THE WIKI); other
-       cycle types: not drawn yet (counted) */
+       cycle types: not drawn yet (counted).
+       History: until step 3c-1 this also covered 1-cycle (cyc 0); 1-cycle
+       rectangles are drawn from 3c-1 on (tests "test_rdp_1cycle_*"), so
+       only 2-cycle and COPY remain here. */
     { uint32_t r[4] = { 0, 0, 15 << 2, 15 << 2 };
       fill(0, 0xFFFFFFFFu, full, r, 3);
       for (unsigned i = 0; i < 0x200; i++) CHECK_EQ(ram[0x4000 + i], 0);
-      for (unsigned cyc = 0; cyc < 3; cyc++) {
+      for (unsigned cyc = 1; cyc < 3; cyc++) {
           fill(2, 0xFFFFFFFFu, full, r, cyc);
           CHECK_EQ(rdp.not_drawn, 1);
           for (unsigned i = 0; i < 0x200; i++) CHECK_EQ(ram[0x4000 + i], 0);
@@ -587,11 +591,13 @@ static void test_rdp_triangle_extra_words(void) {
 }
 
 /* Other cycle types: nothing drawn yet (counted), but the edge walker has
-   run: the staircase's line 5 covers 0..5. A 4-bit image draws nothing. */
+   run: the staircase's line 5 covers 0..5. A 4-bit image draws nothing.
+   History: until step 3c-1 this also covered 1-cycle (cyc 0), drawn from
+   3c-1 on; 2-cycle and COPY remain. */
 static void test_rdp_triangle_not_fill_mode(void) {
     uint64_t w[4];
     tri_words(w, 0x08, 1, 32, 32, 0, PX(8), 0, 0, 0, 0, PX(1));
-    for (unsigned cyc = 0; cyc < 3; cyc++) {
+    for (unsigned cyc = 1; cyc < 3; cyc++) {
         tri_run(w, 4, full_sc, 0, 0, cyc);
         CHECK_EQ(rdp.not_drawn, 1);
         CHECK_EQ(rdp.span[5].valid, 1);
@@ -638,6 +644,691 @@ static void test_rdp_triangle_span_samples(void) {
     CHECK_EQ(tpix(0, 0), 0); CHECK_EQ(tpix(0, 1), 1);
 }
 
+/* ---- step 3c-1: 1-cycle pipeline ------------------------------------------ */
+
+/* SET_COMBINE_MODE with the second-cycle fields (the only ones 1-cycle uses,
+   wiki); first-cycle fields 0 */
+static uint64_t c_combine(unsigned a, unsigned b, unsigned c, unsigned d, unsigned aa, unsigned ab, unsigned ac, unsigned ad) {
+    return 0x3Cull << 56 | (uint64_t)((a & 0xFu) << 5 | (c & 0x1Fu)) << 32 |
+           ((b & 0xFu) << 24 | (aa & 7u) << 21 | (ac & 7u) << 18 | (d & 7u) << 6 | (ab & 7u) << 3 | (ad & 7u));
+}
+enum { OM_FORCE_BLEND = 1 << 14, OM_ALPHA_CVG_SEL = 1 << 13, OM_CVG_X_ALPHA = 1 << 12, OM_COLOR_ON_CVG = 1 << 7,
+       OM_IMAGE_READ = 1 << 6, OM_AA = 1 << 3, OM_DITHER_ALPHA = 1 << 1, OM_ALPHA_COMPARE = 1 };
+/* SET_OTHER_MODES, 1-cycle: blender P/A/M/B (first cycle), RGB/alpha dither,
+   coverage destination, flags */
+static uint64_t c_om1(unsigned p, unsigned a, unsigned m, unsigned b, unsigned rgbd, unsigned ad, unsigned cvgd, uint64_t flags) {
+    return 0x2Full << 56 | (uint64_t)rgbd << 38 | (uint64_t)ad << 36 | (uint64_t)p << 30 | (uint64_t)a << 26 |
+           (uint64_t)m << 22 | (uint64_t)b << 18 | (uint64_t)cvgd << 8 | flags;
+}
+#define PASS_OM c_om1(0, 0, 0, 0, 3, 3, 2, 0) /* blender passes the combiner color, no dither, coverage "full" */
+static uint64_t c_rgba(unsigned id, uint32_t rgba) { return (uint64_t)id << 56 | rgba; }
+static uint64_t c_prim(uint32_t rgba, unsigned lod_frac) { return 0x3Aull << 56 | (uint64_t)lod_frac << 32 | rgba; }
+
+/* Image: 32-bit (size 3) or 16-bit (size 2), TW wide, at TIMG; cmds; then
+   a rectangle (quarter-pixel coordinates); SYNC_FULL. reset() first unless
+   keep. */
+static void pipe_run(unsigned size, const uint64_t *cmds, unsigned n, uint32_t ulx, uint32_t uly, uint32_t lrx, uint32_t lry, int keep) {
+    if (!keep) reset();
+    irqs = 0;
+    uint32_t a = 0x100;
+    put64(ram, a, c_image(0, size, TW, TIMG)); a += 8;
+    put64(ram, a, c_scissor(0, 0, (TW - 1) << 2, TH << 2)); a += 8;
+    for (unsigned i = 0; i < n; i++, a += 8) put64(ram, a, cmds[i]);
+    put64(ram, a, c_fillrect(ulx, uly, lrx, lry)); a += 8;
+    put64(ram, a, SYNC_FULL); a += 8;
+    run_list(0x100, a);
+    CHECK_EQ(irqs, 1);
+}
+static uint32_t px32(unsigned x, unsigned y) { return ram32(TIMG + (y * TW + x) * 4); }
+static uint16_t px16(unsigned x, unsigned y) { return ram16(TIMG + (y * TW + x) * 2); }
+
+/* Rectangles in 1-cycle mode: coordinates exclusive on the right and lower
+   edges (wiki "Fill Rectangle"); the color comes from the blender, here the
+   combiner's D = PRIMITIVE. Coverage "full" (wiki) puts 7 in bits 7:5 of a
+   32-bit pixel. */
+static void test_rdp_1cycle_rect_edges(void) {
+    uint64_t c[3] = { PASS_OM, c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x11223344u, 0) };
+    pipe_run(3, c, 3, 2 << 2, 1 << 2, 6 << 2, 4 << 2, 0);
+    for (unsigned y = 0; y < 6; y++)
+        for (unsigned x = 0; x < 8; x++)
+            CHECK_EQ(px32(x, y), (x >= 2 && x < 6 && y >= 1 && y < 4) ? 0x112233E0u : 0);
+    CHECK_EQ(rdp.not_drawn, 0);
+}
+
+/* The color combiner, (A - B) * C + D (wiki "Set Combine Mode"), on random
+   modes and register values, against a model written from the wiki:
+   inputs per its tables ("1" is 256; COMBINED is the previous pixel's
+   result in 1-cycle mode, RH#003); A, B, D are 9-bit values with
+   0x180-0x1FF negative and C sign-extends from bit 8 (wiki: "C is more
+   prone to overflow"; exact extension per angrylion); a rounding 0x80;
+   the 9-bit result saturates 256-383 to 255 and wraps 384-511 to 0 (wiki).
+   SHADE, texture, LOD fraction and NOISE inputs are not used here. Pixels
+   in drawing order: left to right, top to bottom. */
+static int32_t m_ext(int32_t v) { v &= 0x1FF; return v >= 0x180 ? v - 0x200 : v; }
+static int32_t m_sc(int32_t v) { v &= 0x1FF; return v >= 0x100 ? v - 0x200 : v; }
+static int32_t m_clamp(int32_t v) { v &= 0x1FF; return v < 256 ? v : v < 384 ? 255 : 0; }
+typedef struct { int32_t prim[4], env[4], center[3], scale[3], k4, k5, lodf, comb[4]; } MState;
+static int32_t m_in(const MState *m, int slot, unsigned code, int ch) { /* RGB, ch 0-2 */
+    if (slot == 2) {
+        switch (code) {
+        case 0: return m->comb[ch]; case 3: return m->prim[ch]; case 5: return m->env[ch];
+        case 6: return m->scale[ch]; case 7: return m->comb[3]; case 10: return m->prim[3];
+        case 12: return m->env[3]; case 14: return m->lodf; case 15: return m->k5; default: return 0;
+        }
+    }
+    switch (code) {
+    case 0: return m->comb[ch]; case 3: return m->prim[ch]; case 5: return m->env[ch];
+    case 6: return slot == 1 ? m->center[ch] : 256;
+    case 7: return slot == 1 ? m->k4 : 0;
+    default: return 0;
+    }
+}
+static int32_t m_ain(const MState *m, int slot, unsigned code) {
+    if (slot == 2) return code == 3 ? m->prim[3] : code == 5 ? m->env[3] : code == 6 ? m->lodf : 0;
+    return code == 0 ? m->comb[3] : code == 3 ? m->prim[3] : code == 5 ? m->env[3] : code == 6 ? 256 : 0;
+}
+static void test_rdp_1cycle_combiner_vs_model(void) {
+    static const unsigned abd[] = { 0, 3, 5, 6, 7, 8 }, cc[] = { 0, 3, 5, 6, 7, 10, 12, 14, 15, 16, 31 };
+    static const unsigned aabd[] = { 0, 3, 5, 6, 7 }, ac[] = { 3, 5, 6, 7 };
+    unsigned checked = 0, saturated = 0, wrapped = 0;
+    for (unsigned t = 0; t < 400; t++) {
+        unsigned a = abd[rnd(6)], b = abd[rnd(6)], c = cc[rnd(11)], d = abd[rnd(5)] & 7u;
+        if (a == 7) a = 8; /* A = 7 is NOISE: test_rdp_1cycle_noise */
+        unsigned aa = aabd[rnd(5)], ab = aabd[rnd(5)], acc = ac[rnd(4)], ad = aabd[rnd(5)];
+        if (d == 7 && rnd(2)) d = 6;
+        MState m;
+        memset(&m, 0, sizeof m);
+        uint32_t prim = rnd(0x10000) << 16 | rnd(0x10000), env = rnd(0x10000) << 16 | rnd(0x10000);
+        for (int i = 0; i < 4; i++) { m.prim[i] = (int32_t)((prim >> (24 - 8 * i)) & 0xFF); m.env[i] = (int32_t)((env >> (24 - 8 * i)) & 0xFF); }
+        for (int i = 0; i < 3; i++) { m.center[i] = (int32_t)rnd(256); m.scale[i] = (int32_t)rnd(256); }
+        m.k4 = (int32_t)rnd(512); m.k5 = (int32_t)rnd(512); m.lodf = (int32_t)rnd(256);
+        uint64_t cmds[8] = {
+            PASS_OM, c_combine(a, b, c, d, aa, ab, acc, ad), c_prim(prim, (unsigned)m.lodf), c_rgba(0x3B, env),
+            0x2Bull << 56 | (uint64_t)m.center[0] << 8 | (uint64_t)m.scale[0],
+            0x2Aull << 56 | (uint64_t)m.center[1] << 24 | (uint64_t)m.scale[1] << 16 | (uint64_t)m.center[2] << 8 | (uint64_t)m.scale[2],
+            0x2Cull << 56 | (uint64_t)m.k4 << 9 | (uint64_t)m.k5, SYNC_PIPE };
+        pipe_run(3, cmds, 8, 0, 0, 4 << 2, 2 << 2, 0);
+        unsigned bad = 0;
+        for (unsigned y = 0; y < 2; y++)
+            for (unsigned x = 0; x < 5; x++) { /* x = 4: see below */
+                int32_t out[4];
+                for (int ch = 0; ch < 3; ch++) {
+                    int32_t v = ((m_ext(m_in(&m, 0, a, ch)) - m_ext(m_in(&m, 1, b, ch))) * m_sc(m_in(&m, 2, c, ch)) +
+                                 m_ext(m_in(&m, 3, d, ch)) * 256 + 0x80) & 0x1FFFF;
+                    out[ch] = m_clamp(v >> 8);
+                    saturated += (v >> 8) >= 256 && (v >> 8) < 384;
+                    wrapped += (v >> 8) >= 384;
+                    m.comb[ch] = v >> 8;
+                }
+                m.comb[3] = (((m_ext(m_ain(&m, 0, aa)) - m_ext(m_ain(&m, 1, ab))) * m_sc(m_ain(&m, 2, acc)) +
+                              m_ext(m_ain(&m, 3, ad)) * 256 + 0x80) >> 8) & 0x1FF;
+                /* the pixel under the exclusive right edge (x = 4) belongs to
+                   the span but has no coverage: it goes through the combiner
+                   (so the next pixel's COMBINED is its result) and is not
+                   written (angrylion: spans are processed whole) */
+                uint32_t want = x == 4 ? 0 : (uint32_t)out[0] << 24 | (uint32_t)out[1] << 16 | (uint32_t)out[2] << 8 | 0xE0u;
+                bad += px32(x, y) != want;
+                checked++;
+            }
+        if (bad) printf("    combine %u: %u %u %u %u / %u %u %u %u: %u bad\n", t, a, b, c, d, aa, ab, acc, ad, bad);
+        CHECK_EQ(bad, 0);
+    }
+    CHECK_EQ(checked, 4000);
+    CHECK_EQ(saturated > 50, 1);
+    CHECK_EQ(wrapped > 50, 1);
+}
+
+/* Wiki: "The 1 input is valued at 256, not 255", and the overflow rule,
+   on hand values: D = 1 gives 256 -> 255; (1 - 0) * PRIM_ALPHA + 0 with
+   alpha 0x80 gives 128; (1 - 0) * K5 with K5 = 0x100 (C sign-extends:
+   -256) gives -256 -> 0x100 after wrap of the 9-bit value 256 - 512... */
+static void test_rdp_1cycle_combiner_wiki_values(void) {
+    /* D = 1 */
+    uint64_t c1[2] = { PASS_OM, c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+    pipe_run(3, c1, 2, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0), 0xFFFFFFE0u);
+    /* (1 - 0) * PRIM_ALPHA(0x80) + 0 = 256 * 128 / 256 = 128 */
+    uint64_t c2[3] = { PASS_OM, c_combine(6, 8, 10, 7, 7, 7, 7, 7), c_prim(0x00000080u, 0) };
+    pipe_run(3, c2, 3, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0), 0x808080E0u);
+    /* (PRIM - ENV) * 1.0-ish (PRIM_ALPHA 0xFF) + ENV: 255/256 of the way:
+       r: (200 - 100) * 255 + 100 * 256 + 128 = 51228 -> 200 */
+    uint64_t c3[4] = { PASS_OM, c_combine(3, 5, 10, 5, 7, 7, 7, 7), c_prim(0xC80000FFu, 0), c_rgba(0x3B, 0x64000000u) };
+    pipe_run(3, c3, 4, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0) >> 24, 200);
+    /* overflow (wiki): PRIM + PRIM: D = ENV 200, A = PRIM 200, B = 0, C =
+       PRIM_ALPHA 0xFF: 200*255/256 + 200 = 399 (+round) -> 384-511 -> 0;
+       with ENV 100: 299 -> 255 */
+    uint64_t c4[4] = { PASS_OM, c_combine(3, 8, 10, 5, 7, 7, 7, 7), c_prim(0xC80000FFu, 0), c_rgba(0x3B, 0xC8000000u) };
+    pipe_run(3, c4, 4, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0) >> 24, 0);
+    c4[3] = c_rgba(0x3B, 0x64000000u);
+    pipe_run(3, c4, 4, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0) >> 24, 255);
+}
+
+/* COMBINED in 1-cycle mode reads the previous pixel's result (wiki RH#003):
+   after a rectangle with D = PRIM, one with D = COMBINED repeats it. Also
+   the uncovered pixel under a span's exclusive right edge is combined (see
+   the combiner test): a rectangle 0..2 run with D = PRIM leaves PRIM. */
+static void test_rdp_1cycle_combined_previous_pixel(void) {
+    uint64_t c1[3] = { PASS_OM, c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x5A6B7C80u, 0) };
+    pipe_run(3, c1, 3, 0, 0, 2 << 2, 1 << 2, 0);
+    uint64_t c2[3] = { SYNC_PIPE, c_combine(15, 15, 31, 0, 7, 7, 7, 0), c_prim(0, 0) };
+    pipe_run(3, c2, 3, 0, 1 << 2, 4 << 2, 3 << 2, 1);
+    for (unsigned y = 1; y < 3; y++)
+        for (unsigned x = 0; x < 4; x++) CHECK_EQ(px32(x, y), 0x5A6B7CE0u);
+}
+
+/* Blender (wiki: P*A + M*B; inputs per its tables), force_blend so no
+   division: random P/M (blend, fog colors) and A (fog alpha) with B = 1-A,
+   1.0, 0, against the integer form (angrylion: A and B truncated to 5
+   bits, B + 1 as weight, sum >> 5) and within 1/32 of full scale of the
+   real-valued formula. */
+static void test_rdp_1cycle_blender_force(void) {
+    unsigned maxerr = 0;
+    for (unsigned t = 0; t < 300; t++) {
+        uint32_t bl = rnd(0x10000) << 16 | rnd(0x10000), fog = rnd(0x10000) << 16 | rnd(0x10000);
+        unsigned bsel = t % 3 == 0 ? 0 : t % 3 == 1 ? 2 : 3; /* 1-A, 1.0, 0 */
+        uint64_t c[4] = { c_om1(2, 1, 3, bsel, 3, 3, 2, OM_FORCE_BLEND), c_combine(15, 15, 31, 7, 7, 7, 7, 7),
+                          c_rgba(0x39, bl), c_rgba(0x38, fog) };
+        pipe_run(3, c, 4, 0, 0, 1 << 2, 1 << 2, 0);
+        int32_t A = (int32_t)(fog & 0xFF), B = bsel == 0 ? (~A & 0xFF) : bsel == 2 ? 0xFF : 0;
+        for (int ch = 0; ch < 3; ch++) {
+            int32_t P = (int32_t)((bl >> (24 - 8 * ch)) & 0xFF), M = (int32_t)((fog >> (24 - 8 * ch)) & 0xFF);
+            int32_t want = ((P * (A >> 3) + M * ((B >> 3) + 1)) >> 5) & 0xFF;
+            int32_t got = (int32_t)((px32(0, 0) >> (24 - 8 * ch)) & 0xFF);
+            CHECK_EQ(got, want);
+            double real = P * (A / 255.0) + M * (B / 255.0);
+            if (real <= 255) {
+                double e = got - real; if (e < 0) e = -e;
+                if ((unsigned)e > maxerr) maxerr = (unsigned)e;
+            }
+        }
+    }
+    CHECK_EQ(maxerr <= 16, 1); /* 5-bit weights: up to 2 * 255/32 */
+}
+
+/* Edge-pixel blending divides by A + B (wiki: (p*a + m*b) / (a + b) when
+   anti-aliasing without force_blend). Through real edge pixels: a 1-cycle
+   rectangle whose right edge is at x + 0.5 half-covers its last pixel
+   (cvg 4, angrylion's coverage; checked by the coverage tests below);
+   memory coverage 0 (image read on, low byte 0), so the coverage does not
+   overflow and the pixel is blended with division. P = blend color, A = fog
+   alpha, M = memory color, B = 1-A / 1.0 / 0. The divider (angrylion's
+   hardware model) against exact division of the same 5-bit-weight sum:
+   at most 1 apart where A + B <= 1 (divisor <= 32), the dividend fits 11
+   bits after >> 2 and the quotient 8 bits. */
+static void test_rdp_1cycle_blend_divider(void) {
+    unsigned n = 0, worst = 0, skipped = 0;
+    for (unsigned t = 0; t < 600; t++) {
+        uint32_t bl = rnd(0x10000) << 16 | rnd(0x10000), fog = rnd(0x10000) << 16 | rnd(0x10000);
+        uint32_t mem = (rnd(0x10000) << 16 | rnd(0x10000)) & 0xFFFFFF00u; /* coverage bits 0 */
+        unsigned bsel = t % 3 == 0 ? 0 : t % 3 == 1 ? 2 : 3;
+        reset();
+        for (unsigned i = 0; i < 4; i++) ram[TIMG + 4 * 4 + i] = (uint8_t)(mem >> (24 - 8 * i));
+        uint64_t c[4] = { c_om1(2, 1, 1, bsel, 3, 3, 0, OM_AA | OM_IMAGE_READ), c_combine(15, 15, 31, 7, 7, 7, 7, 7),
+                          c_rgba(0x39, bl), c_rgba(0x38, fog) };
+        pipe_run(3, c, 4, 4 << 2, 0, (4 << 2) | 2, 1 << 2, 1);
+        int32_t A = (int32_t)(fog & 0xFF), B = bsel == 0 ? (~A & 0xFF) : bsel == 2 ? 0xFF : 0;
+        int32_t b1 = A >> 3, b2 = B >> 3, den = (b1 & ~3) + (b2 & ~3) + 4;
+        for (int ch = 0; ch < 3; ch++) {
+            int32_t P = (int32_t)((bl >> (24 - 8 * ch)) & 0xFF), M = (int32_t)((mem >> (24 - 8 * ch)) & 0xFF);
+            int32_t num = P * b1 + M * (b2 + 1);
+            if (num >= 0x2000 || num / den > 255 || den > 32) { skipped++; continue; }
+            int32_t got = (int32_t)((px32(4, 0) >> (24 - 8 * ch)) & 0xFF), want = num / den;
+            unsigned e = (unsigned)(got > want ? got - want : want - got);
+            if (e > worst) worst = e;
+            n++;
+        }
+        CHECK_EQ((px32(4, 0) >> 5) & 7u, 4); /* written; clamp mode: 4 + 0 */
+    }
+    CHECK_EQ(worst <= 1, 1);
+    CHECK_EQ(n > 500, 1);
+    (void)skipped;
+    /* Beyond A + B = 1 (divisor > 32) angrylion's divider model departs
+       from division (NOT FROM THE WIKI, hardware unknown): one value pinned
+       from that model, P 197 M 156, A >> 3 = 14, B = 1.0: 1937 / 11 -> 181
+       (exact: 176). */
+    reset();
+    for (unsigned i = 0; i < 3; i++) ram[TIMG + 4 * 4 + i] = 156;
+    uint64_t c[4] = { c_om1(2, 1, 1, 2, 3, 3, 0, OM_AA | OM_IMAGE_READ), c_combine(15, 15, 31, 7, 7, 7, 7, 7),
+                      c_rgba(0x39, 0xC5C5C5FFu), c_rgba(0x38, 0x00000070u) };
+    pipe_run(3, c, 4, 4 << 2, 0, (4 << 2) | 2, 1 << 2, 1);
+    CHECK_EQ(px32(4, 0) >> 24, 181);
+}
+
+/* Shade (wiki "Optional Shading Properties"): r g b a at (xh, floor(yh)),
+   d/dx per pixel, d/de per line along the major edge. A left-major
+   triangle with vertical edges (major x = 2, minor x = 10, lines 1-5): its
+   pixels 2..9 (the minor edge at exactly 10 covers no sample of pixel 10),
+   interior so no coverage correction: shade = start + dx*(x-2) + de*(y-1),
+   clamped like any 9-bit color (wiki). */
+static void shade_words(uint64_t *w, const int32_t v[4], const int32_t dx[4], const int32_t de[4], const int32_t dy[4]) {
+    const int32_t *src[4] = { v, dx, de, dy };
+    uint64_t ints[4], fracs[4];
+    for (int k = 0; k < 4; k++) {
+        ints[k] = fracs[k] = 0;
+        for (int c = 0; c < 4; c++) {
+            ints[k] |= (uint64_t)(((uint32_t)src[k][c] >> 16) & 0xFFFFu) << (48 - 16 * c);
+            fracs[k] |= (uint64_t)((uint32_t)src[k][c] & 0xFFFFu) << (48 - 16 * c);
+        }
+    }
+    w[0] = ints[0]; w[1] = ints[1]; w[2] = fracs[0]; w[3] = fracs[1];
+    w[4] = ints[2]; w[5] = ints[3]; w[6] = fracs[2]; w[7] = fracs[3];
+}
+static void test_rdp_1cycle_shade(void) {
+    for (unsigned t = 0; t < 60; t++) {
+        int32_t v[4], dx[4], de[4];
+        for (int c = 0; c < 4; c++) {
+            v[c] = (int32_t)rnd(256) << 16;
+            dx[c] = ((int32_t)rnd(81) - 40) * 32768; /* +-20, halves */
+            de[c] = ((int32_t)rnd(41) - 20) * 65536;
+        }
+        if (t == 0) { v[0] = 200 << 16; dx[0] = 30 << 16; de[0] = 0; } /* walks past 255 and 384 */
+        uint64_t w[12];
+        tri_words(w, 0x0C, 1, 6 << 2, 6 << 2, 1 << 2, PX(10), 0, PX(2), 0, PX(10), 0);
+        shade_words(w + 4, v, dx, de, de);
+        reset();
+        uint32_t a = 0x100;
+        uint64_t pre[4] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2), PASS_OM,
+                            c_combine(15, 15, 31, 4, 7, 7, 7, 4) };
+        for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 12; i++, a += 8) put64(ram, a, w[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        unsigned bad = 0;
+        for (unsigned y = 0; y < 7; y++)
+            for (unsigned x = 0; x < 12; x++) {
+                uint32_t want = 0;
+                if (y >= 1 && y <= 5 && x >= 2 && x <= 9) {
+                    int32_t ch[3];
+                    for (int c = 0; c < 3; c++) {
+                        int64_t val = (int64_t)v[c] + (int64_t)dx[c] * (int32_t)(x - 2) + (int64_t)de[c] * (int32_t)(y - 1);
+                        ch[c] = m_clamp((int32_t)(val >> 16));
+                    }
+                    want = (uint32_t)ch[0] << 24 | (uint32_t)ch[1] << 16 | (uint32_t)ch[2] << 8 | 0xE0u;
+                }
+                bad += px32(x, y) != want;
+            }
+        if (bad) printf("    shade %u: %u bad\n", t, bad);
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Dither (wiki "Set Other Modes": RGB modes magic square 0, Bayer 1, the
+   matrices indexed by x, y mod 4): a channel moves up to the next multiple
+   of 8 where its low 3 bits exceed the matrix value (angrylion's rule),
+   so for low bits l the pixel is rounded up exactly where matrix < l. */
+static void test_rdp_1cycle_dither_matrices(void) {
+    static const uint8_t mat[2][16] = { { 0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0 },
+                                        { 0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2 } };
+    static const int32_t col[3] = { 0x44, 0x41, 0x47 };
+    for (unsigned mode = 0; mode < 2; mode++) {
+        uint64_t c[3] = { c_om1(0, 0, 0, 0, mode, 3, 2, 0), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x444147FFu, 0) };
+        pipe_run(3, c, 3, 0, 0, 8 << 2, 8 << 2, 0);
+        for (unsigned y = 0; y < 8; y++)
+            for (unsigned x = 0; x < 8; x++) {
+                unsigned m = mat[mode][(y & 3) * 4 + (x & 3)];
+                uint32_t want = 0xE0;
+                for (int ch = 0; ch < 3; ch++)
+                    want |= (uint32_t)(m < (unsigned)(col[ch] & 7) ? 0x48 : col[ch]) << (24 - 8 * ch);
+                CHECK_EQ(px32(x, y), want);
+            }
+    }
+    /* noise (mode 2): each channel independently either kept or rounded up
+       (wiki: "the random sample is different per color channel") */
+    uint64_t c[3] = { c_om1(0, 0, 0, 0, 2, 3, 2, 0), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x444444FFu, 0) };
+    pipe_run(3, c, 3, 0, 0, 8 << 2, 8 << 2, 0);
+    unsigned ups = 0, differ = 0;
+    for (unsigned y = 0; y < 8; y++)
+        for (unsigned x = 0; x < 8; x++) {
+            uint32_t p = px32(x, y);
+            for (int ch = 0; ch < 3; ch++) {
+                uint32_t v = (p >> (24 - 8 * ch)) & 0xFF;
+                CHECK_EQ(v == 0x44 || v == 0x48, 1);
+                ups += v == 0x48;
+            }
+            differ += ((p >> 24) & 0xFF) != ((p >> 16) & 0xFF);
+        }
+    CHECK_EQ(ups > 20 && ups < 172, 1);
+    CHECK_EQ(differ > 0, 1);
+    /* 255 stays 255; 250 (low bits 2) rounds up to 255, not 256 */
+    uint64_t c2[3] = { c_om1(0, 0, 0, 0, 1, 3, 2, 0), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0xFAFFFAFFu, 0) };
+    pipe_run(3, c2, 3, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0), 0xFFFFFFE0u); /* Bayer (0,0) = 0 < 2 */
+}
+
+/* Alpha dither (wiki alpha modes: 0 same pattern as RGB, 1 inverse, 3 off),
+   seen through the blender: force blend P = white blend color, A = CC
+   alpha, M = 0, B = 0 gives 255 * (alpha >> 3) >> 5; CC alpha 0x47 + the
+   dither value reaches the next 8 (output 71) iff the value is >= 1; the
+   output then gets the RGB dither (magic square, which alpha modes 0 and 1
+   follow). */
+static void test_rdp_1cycle_alpha_dither(void) {
+    static const uint8_t magic[16] = { 0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0 };
+    for (unsigned am = 0; am < 4; am++) {
+        if (am == 2) continue;
+        uint64_t c[3] = { c_om1(2, 0, 0, 3, 3 * 0, am, 2, OM_FORCE_BLEND), c_combine(15, 15, 31, 7, 7, 7, 7, 3), c_prim(0x00000047u, 0) };
+        c[0] = c_om1(2, 0, 0, 3, 0, am, 2, OM_FORCE_BLEND);
+        uint64_t all[4] = { c[0], c[1], c[2], c_rgba(0x39, 0xFFFFFFFFu) };
+        pipe_run(3, all, 4, 0, 0, 4 << 2, 4 << 2, 0);
+        for (unsigned y = 0; y < 4; y++)
+            for (unsigned x = 0; x < 4; x++) {
+                unsigned m = magic[y * 4 + x], d = am == 0 ? m : am == 1 ? (~m & 7u) : 0;
+                unsigned base = d >= 1 ? 71u : 63u;
+                /* RGB dither (magic, as alpha modes 0/1 follow it) then
+                   rounds the output itself: up where m < its low bits */
+                unsigned want = m < (base & 7u) ? (base & 0xF8u) + 8 : base;
+                CHECK_EQ(px32(x, y) >> 24, want);
+            }
+    }
+}
+
+/* Coverage (angrylion's sample pattern; the wiki gives only the modes): 8
+   samples per pixel, two per quarter-line at quarter positions 0 and 2 on
+   even quarter-lines, 1 and 3 on odd ones. A left edge at fraction f
+   covers the samples at positions >= ceil(4f); a right edge, those below
+   ceil(4f). Written as coverage - 1 in "wrap" mode with no image read
+   (memory coverage reads 7). */
+static void test_rdp_1cycle_coverage_values(void) {
+    for (unsigned e = 0; e < 8; e++) {
+        /* left-major triangle, major (left) edge at 3 + e/8, right edge 7 */
+        uint64_t w[4];
+        tri_words(w, 0x08, 1, 1 << 2, 1 << 2, 0, PX(7), 0, PX(3) + (int32_t)e * 0x2000, 0, PX(7), 0);
+        reset();
+        uint32_t a = 0x100;
+        uint64_t pre[4] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2),
+                            c_om1(0, 0, 0, 0, 3, 3, 1, OM_AA), c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+        for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, w[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        unsigned c = (e + 1) / 2, n = 0; /* ceil(4f) with f = e/8, from eighths */
+        for (unsigned row = 0; row < 4; row++)
+            for (unsigned p = row & 1; p < 4; p += 2) n += p >= c;
+        if (n == 0) CHECK_EQ(px32(3, 0), 0);
+        else CHECK_EQ((px32(3, 0) >> 5) & 7u, (n - 1) & 7u);
+        CHECK_EQ((px32(4, 0) >> 5) & 7u, 7); /* interior: 8 - 1 */
+        /* right edge at 5 + e/8 (rectangle: exclusive right edge) */
+        uint64_t c2[2] = { c_om1(0, 0, 0, 0, 3, 3, 1, OM_AA), c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+        pipe_run(3, c2, 2, 2 << 2, 0, (5 << 2) | (e >> 1), 1 << 2, 0);
+        unsigned m = 0;
+        for (unsigned row = 0; row < 4; row++)
+            for (unsigned p = row & 1; p < 4; p += 2) m += p < (e >> 1);
+        if (m == 0) CHECK_EQ(px32(5, 0), 0);
+        else CHECK_EQ((px32(5, 0) >> 5) & 7u, (m - 1) & 7u);
+    }
+}
+
+/* Coverage destination modes (wiki): clamp, wrap, full, save, on interior
+   pixels (coverage 8) over memory coverage m (image read on, 32-bit low
+   byte m << 5), without blending: clamp writes coverage - 1 when not
+   blending (angrylion; the wiki describes the blended sum) = 7; wrap
+   (8 + m) mod 8 = m; full 7; save m. */
+static void test_rdp_1cycle_coverage_dest(void) {
+    for (unsigned mode = 0; mode < 4; mode++)
+        for (unsigned m = 0; m < 8; m++) {
+            reset();
+            ram[TIMG + 3] = (uint8_t)(m << 5);
+            /* a color with blue 0 so coverage spilling past 3 bits shows */
+            uint64_t c[3] = { c_om1(0, 0, 0, 0, 3, 3, mode, OM_IMAGE_READ), c_combine(15, 15, 31, 3, 7, 7, 7, 6), c_prim(0x123400FFu, 0) };
+            pipe_run(3, c, 3, 0, 0, 1 << 2, 1 << 2, 1);
+            unsigned want = mode == 0 ? 7 : mode == 1 ? m : mode == 2 ? 7 : m;
+            CHECK_EQ(px32(0, 0), 0x12340000u | want << 5);
+        }
+    /* save without image read acts like full (wiki hazard): memory
+       coverage reads 7 */
+    reset();
+    uint64_t c[2] = { c_om1(0, 0, 0, 0, 3, 3, 3, 0), c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+    pipe_run(3, c, 2, 0, 0, 1 << 2, 1 << 2, 1);
+    CHECK_EQ(px32(0, 0) & 0xFFu, 0xE0u);
+}
+
+/* 16-bit images (wiki: RGBA 5551 color image; coverage in the low bit plus
+   RDRAM's two hidden bits, angrylion): write r/g/b 5 bits each and
+   coverage bit 2 in bit 0, coverage bits 1:0 hidden; reading back gives
+   memory coverage from them. Sequence: wrap over memory coverage 0 -> 0;
+   then clamp, AA, no blend (coverage overflows: 8 + 0) -> 7; then wrap over
+   7 -> 7. */
+static void test_rdp_1cycle_16bit_and_hidden_bits(void) {
+    reset();
+    uint64_t c1[3] = { c_om1(0, 0, 0, 0, 3, 3, 1, OM_IMAGE_READ), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x8844CCFFu, 0) };
+    pipe_run(2, c1, 3, 0, 0, 1 << 2, 1 << 2, 1);
+    CHECK_EQ(px16(0, 0), (0x88 >> 3) << 11 | (0x44 >> 3) << 6 | (0xCC >> 3) << 1);
+    CHECK_EQ(hid[TIMG / 2], 0);
+    uint64_t c2[3] = { c_om1(0, 0, 0, 0, 3, 3, 0, OM_IMAGE_READ | OM_AA), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x8844CCFFu, 0) };
+    pipe_run(2, c2, 3, 0, 0, 1 << 2, 1 << 2, 1);
+    CHECK_EQ(px16(0, 0) & 1u, 1);
+    CHECK_EQ(hid[TIMG / 2], 3);
+    pipe_run(2, c1, 3, 0, 0, 1 << 2, 1 << 2, 1);
+    CHECK_EQ(px16(0, 0) & 1u, 1);
+    CHECK_EQ(hid[TIMG / 2], 3);
+    /* memory color from a 16-bit pixel: 5 bits shifted up (P = memory) */
+    reset();
+    ram[TIMG] = 0x8C; ram[TIMG + 1] = 0x63; /* r 10001 g 10001 b 10001 a 1 */
+    uint64_t c3[2] = { c_om1(1, 0, 0, 0, 3, 3, 1, OM_IMAGE_READ), c_combine(15, 15, 31, 7, 7, 7, 7, 7) }; /* wrap */
+    pipe_run(2, c3, 2, 0, 0, 1 << 2, 1 << 2, 1); /* the pixel over itself */
+    CHECK_EQ(px16(0, 0), 0x8C63);
+    /* clean hidden bits read as bit 0 repeated: pixel 0x8C63 has bit 0 = 1
+       -> memory coverage 7 -> wrap with 8 gives 7 */
+    CHECK_EQ(hid[TIMG / 2], 3);
+    /* IA 16-bit (format 3 here: not RGBA): intensity r in bits 15:8,
+       coverage in 7:5 */
+    reset();
+    uint64_t c4[4] = { 0x3Full << 56 | 3ull << 53 | 2ull << 51 | (uint64_t)(TW - 1) << 32 | TIMG,
+                       c_om1(0, 0, 0, 0, 3, 3, 2, 0), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x9A0000FFu, 0) };
+    pipe_run(2, c4, 4, 0, 0, 1 << 2, 1 << 2, 1);
+    CHECK_EQ(px16(0, 0), 0x9AE0);
+}
+
+/* Alpha compare (wiki: pixels below the threshold, the blend color's alpha,
+   are not written); with dither_alpha_en a random threshold
+   (NOT FROM HARDWARE: angrylion's generator), so only statistics. */
+static void test_rdp_1cycle_alpha_compare(void) {
+    for (unsigned t = 0; t < 100; t++) {
+        uint32_t al = rnd(256), th = rnd(256);
+        uint64_t c[4] = { c_om1(0, 0, 0, 0, 3, 3, 2, OM_ALPHA_COMPARE), c_combine(15, 15, 31, 6, 7, 7, 7, 3),
+                          c_prim(al, 0), c_rgba(0x39, th) };
+        pipe_run(3, c, 4, 0, 0, 1 << 2, 1 << 2, 0);
+        CHECK_EQ(px32(0, 0), al >= th ? 0xFFFFFFE0u : 0);
+    }
+    uint64_t c[3] = { c_om1(0, 0, 0, 0, 3, 3, 2, OM_ALPHA_COMPARE | OM_DITHER_ALPHA), c_combine(15, 15, 31, 6, 7, 7, 7, 3), c_prim(0x80, 0) };
+    pipe_run(3, c, 3, 0, 0, 16 << 2, 8 << 2, 0);
+    unsigned n = 0;
+    for (unsigned y = 0; y < 8; y++)
+        for (unsigned x = 0; x < 16; x++) n += px32(x, y) != 0;
+    CHECK_EQ(n > 32 && n < 96, 1);
+}
+
+/* color_on_cvg (wiki: write the blender output only if coverage overflowed,
+   otherwise the M input verbatim): memory coverage 0 (image read); the
+   interior pixel overflows (8 + 0) -> P (blend color); the half-covered
+   last pixel does not -> M (fog color). */
+static void test_rdp_1cycle_color_on_cvg(void) {
+    /* A = fog alpha 0x88, so blending the edge pixel would not give M */
+    uint64_t c[4] = { c_om1(2, 1, 3, 0, 3, 3, 2, OM_COLOR_ON_CVG | OM_IMAGE_READ | OM_AA), c_combine(15, 15, 31, 7, 7, 7, 7, 7),
+                      c_rgba(0x39, 0x11223344u), c_rgba(0x38, 0x55667788u) };
+    pipe_run(3, c, 4, 0, 0, (1 << 2) | 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0) & 0xFFFFFF00u, 0x11223300u);
+    CHECK_EQ(px32(1, 0) & 0xFFFFFF00u, 0x55667700u);
+}
+
+/* Coverage as alpha (wiki alpha_cvg_select, cvg_x_alpha), seen through the
+   blender as in the alpha dither test: interior pixel coverage 8 -> 256,
+   capped at 255 -> 247; half-covered pixel 4 -> 128 -> 127; times CC alpha
+   0x80: (0x80 * 8 + 4) >> 3 = 128 -> 127. */
+static void test_rdp_1cycle_coverage_alpha(void) {
+    uint64_t c[4] = { c_om1(2, 0, 0, 3, 3, 3, 2, OM_FORCE_BLEND | OM_ALPHA_CVG_SEL | OM_AA), c_combine(15, 15, 31, 7, 7, 7, 7, 3),
+                      c_prim(0x80, 0), c_rgba(0x39, 0xFFFFFFFFu) };
+    pipe_run(3, c, 4, 0, 0, (1 << 2) | 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0) >> 24, 247);
+    CHECK_EQ(px32(1, 0) >> 24, 127);
+    c[0] = c_om1(2, 0, 0, 3, 3, 3, 2, OM_FORCE_BLEND | OM_ALPHA_CVG_SEL | OM_CVG_X_ALPHA | OM_AA);
+    pipe_run(3, c, 4, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0) >> 24, 127);
+}
+
+/* NOISE (wiki: 9-bit, top 3 bits random, bottom 6 = 0x20): (NOISE - 0) *
+   PRIM_ALPHA(0xFF) + 0 gives one of eight values, the same in r, g, b;
+   several of them over 128 pixels. Which value a pixel gets is NOT FROM
+   HARDWARE (angrylion's generator). */
+static void test_rdp_1cycle_noise(void) {
+    uint64_t c[3] = { PASS_OM, c_combine(7, 8, 10, 7, 7, 7, 7, 7), c_prim(0xFF, 0) };
+    pipe_run(3, c, 3, 0, 0, 16 << 2, 8 << 2, 0);
+    unsigned seen = 0;
+    for (unsigned y = 0; y < 8; y++)
+        for (unsigned x = 0; x < 16; x++) {
+            uint32_t p = px32(x, y), r = p >> 24;
+            CHECK_EQ((p >> 16) & 0xFF, r);
+            CHECK_EQ((p >> 8) & 0xFF, r);
+            int ok = 0;
+            for (int32_t k = 0; k < 8; k++) {
+                int32_t v = m_clamp((((m_ext(k << 6 | 0x20)) * 255 + 0x80) & 0x1FFFF) >> 8);
+                if ((uint32_t)v == r) { ok = 1; seen |= 1u << k; }
+            }
+            CHECK_EQ(ok, 1);
+        }
+    unsigned n = 0;
+    for (int k = 0; k < 8; k++) n += (seen >> k) & 1u;
+    CHECK_EQ(n >= 4, 1);
+}
+
+/* Chroma key (wiki "Set Key R/GB", key_en): the color written is the
+   combiner's A input; the alpha is the keying result (angrylion's
+   arithmetic, NOT FROM THE WIKI: per channel width << 4 minus the
+   combiner's 17-bit result, which includes the 0x80 rounding, the minimum
+   of the three, 0..255). PRIM at the key center, scale 0, width 8 (0.5):
+   128 - 128 = 0 -> alpha 0; width 16: 256 - 128 = 128. Alpha seen through
+   the blender. */
+static void test_rdp_1cycle_chroma_key(void) {
+    for (unsigned wdt = 8; wdt <= 16; wdt += 8) {
+        uint64_t c[6] = { c_om1(2, 0, 0, 3, 3, 3, 2, OM_FORCE_BLEND | (1ull << 40)), c_combine(3, 6, 6, 7, 7, 7, 7, 3),
+                          c_prim(0x406080FFu, 0), c_rgba(0x39, 0xFFFFFFFFu),
+                          0x2Bull << 56 | (uint64_t)wdt << 16 | 0x40ull << 8,
+                          0x2Aull << 56 | (uint64_t)wdt << 44 | (uint64_t)wdt << 32 | 0x60ull << 24 | 0x80ull << 8 };
+        pipe_run(3, c, 6, 0, 0, 1 << 2, 1 << 2, 0);
+        /* blender: P = 255 weighted a >> 3, M = the pixel color (here PRIM
+           r 0x40) weighted (B >> 3) + 1 = 1 even for B = 0 (angrylion's
+           integer form; the wiki's m*b would be 0): (255 * (a >> 3) + 0x40) >> 5 */
+        CHECK_EQ(px32(0, 0) >> 24, wdt == 8 ? (0x40u >> 5) : ((255u * 16 + 0x40) >> 5));
+        /* the color itself (blender P = combiner color) is A = PRIM */
+        c[0] = c_om1(0, 0, 0, 0, 3, 3, 2, 1ull << 40);
+        pipe_run(3, c, 6, 0, 0, 1 << 2, 1 << 2, 0);
+        CHECK_EQ(px32(0, 0), 0x406080E0u);
+    }
+}
+
+/* What 1-cycle does not draw yet (later steps): texture inputs, Z, 8-bit
+   images. Counted, nothing written. A texture input that cannot affect the
+   result (C when A = B) does not count. */
+static void test_rdp_1cycle_not_yet(void) {
+    uint64_t cases[3][2] = { { PASS_OM, c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
+                             { PASS_OM | (1u << 4), c_combine(15, 15, 31, 6, 7, 7, 7, 6) },
+                             { PASS_OM | (1u << 5), c_combine(15, 15, 31, 6, 7, 7, 7, 6) } };
+    for (int k = 0; k < 3; k++) {
+        pipe_run(3, cases[k], 2, 0, 0, 2 << 2, 2 << 2, 0);
+        CHECK_EQ(rdp.not_drawn, 1);
+        CHECK_EQ(px32(0, 0), 0);
+    }
+    uint64_t c8[2] = { PASS_OM, c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+    pipe_run(1, c8, 2, 0, 0, 2 << 2, 2 << 2, 0);
+    CHECK_EQ(rdp.not_drawn, 1);
+    uint64_t c9[2] = { PASS_OM, c_combine(5, 5, 1, 6, 7, 7, 7, 6) }; /* C = TEX0 but A = B */
+    pipe_run(3, c9, 2, 0, 0, 2 << 2, 2 << 2, 0);
+    CHECK_EQ(rdp.not_drawn, 0);
+    CHECK_EQ(px32(0, 0), 0xFFFFFFE0u);
+}
+
+/* Gaps found by mutation testing (3c-1), each on one rule:
+   - clamp mode without blending writes coverage - 1 also on a partly
+     covered pixel (4 -> 3; AA on, no image read so the coverage overflows
+     and nothing blends);
+   - blending needs AA or force_blend (wiki: "only when ... anti-aliasing
+     is enabled"): AA off, no overflow, no force -> P verbatim;
+   - without AA a pixel is drawn by one sample, bit 7 of the mask (row 0,
+     position 0; angrylion's cvbit): a left edge at x + 0.25 leaves it out
+     (pixel not drawn), at x + 0 not;
+   - alpha compare passes at equality (wiki: "below the threshold" are not
+     written);
+   - CC alpha 0xFF counts as 256 in coverage x alpha: (256 * 8 + 4) >> 3 =
+     256 -> coverage 8 (wrap over 7 -> 7), not 255 -> 255 -> 7 (-> 6);
+   - coverage x alpha rounds: (127 * 4 + 4) >> 3 = 64 (not 63);
+   - partial reject: A = CC alpha, B = 1 - A, alpha 0xFF: no blending even
+     on an edge pixel -> P exactly;
+   - 16-bit coverage 3 (011): bit 0 of the pixel is coverage bit 2 (0), the
+     hidden bits 1:0 (3);
+   - the red key width has 12 bits (0x100 = 1.0 -> 4096 - 128: alpha 255);
+   - FILL mode writes the hidden bits as bit 0 repeated (angrylion). */
+static void test_rdp_1cycle_mutation_gaps(void) {
+    /* clamp, partial pixel */
+    uint64_t c1[2] = { c_om1(0, 0, 0, 0, 3, 3, 0, OM_AA), c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+    pipe_run(3, c1, 2, 0, 0, (1 << 2) | 2, 1 << 2, 0);
+    CHECK_EQ((px32(1, 0) >> 5) & 7u, 3);
+    /* AA off, no overflow, no force: P (blend color) verbatim */
+    reset();
+    for (unsigned i = 0; i < 3; i++) ram[TIMG + 4 + i] = 0x10;
+    uint64_t c2[4] = { c_om1(2, 1, 1, 0, 3, 3, 0, OM_IMAGE_READ), c_combine(15, 15, 31, 7, 7, 7, 7, 7),
+                       c_rgba(0x39, 0xC0C0C0FFu), c_rgba(0x38, 0x00000080u) };
+    pipe_run(3, c2, 4, 1 << 2, 0, (1 << 2) | 2, 1 << 2, 1);
+    CHECK_EQ(px32(1, 0) >> 8, 0xC0C0C0u);
+    /* non-AA: sample bit 7 decides */
+    for (unsigned e = 0; e < 2; e++) {
+        uint64_t w[4];
+        tri_words(w, 0x08, 1, 1 << 2, 1 << 2, 0, PX(7), 0, PX(3) + (int32_t)e * 0x4000, 0, PX(7), 0);
+        reset();
+        uint32_t a = 0x100;
+        uint64_t pre[4] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2),
+                            c_om1(0, 0, 0, 0, 3, 3, 2, 0), c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+        for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, w[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        CHECK_EQ(px32(3, 0) != 0, e == 0);
+        CHECK_EQ(px32(4, 0) != 0, 1);
+    }
+    /* alpha compare at equality */
+    uint64_t c3[4] = { c_om1(0, 0, 0, 0, 3, 3, 2, OM_ALPHA_COMPARE), c_combine(15, 15, 31, 6, 7, 7, 7, 3), c_prim(0x5A, 0), c_rgba(0x39, 0x5A) };
+    pipe_run(3, c3, 4, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0), 0xFFFFFFE0u);
+    /* CC alpha 0xFF as 256 in coverage x alpha */
+    uint64_t c4[3] = { c_om1(0, 0, 0, 0, 3, 3, 1, OM_CVG_X_ALPHA), c_combine(15, 15, 31, 6, 7, 7, 7, 3), c_prim(0xFF, 0) };
+    pipe_run(3, c4, 3, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ((px32(0, 0) >> 5) & 7u, 7); /* (8 + 7) & 7 */
+    /* coverage x alpha rounding: half-covered pixel (4), alpha 127 */
+    uint64_t c5[4] = { c_om1(2, 0, 0, 3, 3, 3, 2, OM_FORCE_BLEND | OM_ALPHA_CVG_SEL | OM_CVG_X_ALPHA | OM_AA),
+                       c_combine(15, 15, 31, 7, 7, 7, 7, 3), c_prim(127, 0), c_rgba(0x39, 0xFFFFFFFFu) };
+    pipe_run(3, c5, 4, 0, 0, (1 << 2) | 2, 1 << 2, 0);
+    CHECK_EQ(px32(1, 0) >> 24, (255u * 8) >> 5);
+    /* partial reject: edge pixel, A = CC alpha 0xFF, B = 1 - A -> P exactly */
+    reset();
+    for (unsigned i = 0; i < 3; i++) ram[TIMG + 4 + i] = 0x10;
+    uint64_t c6[4] = { c_om1(2, 0, 1, 0, 3, 3, 0, OM_IMAGE_READ | OM_AA), c_combine(15, 15, 31, 7, 7, 7, 7, 3),
+                       c_prim(0xFF, 0), c_rgba(0x39, 0xC8C8C8FFu) };
+    pipe_run(3, c6, 4, 1 << 2, 0, (1 << 2) | 2, 1 << 2, 1);
+    CHECK_EQ(px32(1, 0) >> 8, 0xC8C8C8u);
+    /* 16-bit coverage 3: memory coverage 3 = pixel bit 0 clear, hidden 3;
+       wrap over it with coverage 8 writes 3 again */
+    reset();
+    ram[TIMG] = 0x8C; ram[TIMG + 1] = 0x62; hid[TIMG / 2] = 3;
+    uint64_t c7[2] = { c_om1(1, 0, 0, 0, 3, 3, 1, OM_IMAGE_READ), c_combine(15, 15, 31, 7, 7, 7, 7, 7) };
+    pipe_run(2, c7, 2, 0, 0, 1 << 2, 1 << 2, 1);
+    CHECK_EQ(px16(0, 0), 0x8C62);
+    CHECK_EQ(hid[TIMG / 2], 3);
+    /* key width 12 bits */
+    uint64_t c8[6] = { c_om1(2, 0, 0, 3, 3, 3, 2, OM_FORCE_BLEND | (1ull << 40)), c_combine(3, 6, 6, 7, 7, 7, 7, 3),
+                       c_prim(0x406080FFu, 0), c_rgba(0x39, 0xFFFFFFFFu),
+                       0x2Bull << 56 | 0x100ull << 16 | 0x40ull << 8,
+                       0x2Aull << 56 | 0x100ull << 44 | 0x100ull << 32 | 0x60ull << 24 | 0x80ull << 8 };
+    pipe_run(3, c8, 6, 0, 0, 1 << 2, 1 << 2, 0);
+    CHECK_EQ(px32(0, 0) >> 24, (255u * 31 + 0x40) >> 5);
+    /* FILL mode hidden bits */
+    uint32_t r[4] = { 0, 0, 1 << 2, 0 };
+    fill(2, 0xFFFE0001u, full_sc_fill, r, 3);
+    CHECK_EQ(hid[0x4000 / 2], 0);
+    CHECK_EQ(hid[0x4002 / 2], 3);
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -661,4 +1352,23 @@ void run_rdp_tests(void) {
     RUN(test_rdp_triangle_extra_words);
     RUN(test_rdp_triangle_not_fill_mode);
     RUN(test_rdp_triangle_span_samples);
+    RUN(test_rdp_1cycle_rect_edges);
+    RUN(test_rdp_1cycle_combiner_vs_model);
+    RUN(test_rdp_1cycle_combiner_wiki_values);
+    RUN(test_rdp_1cycle_combined_previous_pixel);
+    RUN(test_rdp_1cycle_blender_force);
+    RUN(test_rdp_1cycle_blend_divider);
+    RUN(test_rdp_1cycle_shade);
+    RUN(test_rdp_1cycle_dither_matrices);
+    RUN(test_rdp_1cycle_alpha_dither);
+    RUN(test_rdp_1cycle_coverage_values);
+    RUN(test_rdp_1cycle_coverage_dest);
+    RUN(test_rdp_1cycle_16bit_and_hidden_bits);
+    RUN(test_rdp_1cycle_alpha_compare);
+    RUN(test_rdp_1cycle_color_on_cvg);
+    RUN(test_rdp_1cycle_coverage_alpha);
+    RUN(test_rdp_1cycle_noise);
+    RUN(test_rdp_1cycle_chroma_key);
+    RUN(test_rdp_1cycle_not_yet);
+    RUN(test_rdp_1cycle_mutation_gaps);
 }

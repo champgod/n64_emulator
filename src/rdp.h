@@ -7,9 +7,15 @@
  * SET_OTHER_MODES cycle type, SET_FILL_COLOR, FILL_RECTANGLE).
  * Step 3b: the triangle edge walker (all eight triangle commands; the
  * shade/texture/depth words are parsed but not used yet), drawn in FILL mode.
- * Every other drawing command and every other cycle type is parsed and
- * counted in not_drawn, not drawn yet (later steps); for triangles the edge
- * walker still runs, so its spans can be inspected.
+ * Step 3c-1: the 1-cycle pixel pipeline for triangles and rectangles
+ * without textures or Z: shade interpolation, coverage, the color combiner
+ * (second-cycle configuration, chroma key), the blender (first-cycle
+ * configuration), alpha compare, dithering, and 16/32-bit color image reads
+ * and writes with coverage (including RDRAM's hidden bits).
+ * Every other drawing command, cycle type and feature (textures, Z, 2-cycle,
+ * COPY, 4/8-bit color images in 1-cycle) is parsed and counted in
+ * not_drawn, not drawn yet (later steps); for triangles the edge walker still
+ * runs, so its spans can be inspected.
  *
  * Sources, in order: n64brew wiki "Reality Display Processor/Interface" and
  * "Reality Display Processor/Commands"; nemu64-test's RDP tests (hardware)
@@ -32,12 +38,19 @@ enum {
     RDP_ST_START_PENDING = 1u << 10
 };
 
+#define RDP_HIDDEN_CLEAN 0x80u
+
 typedef struct RdpBus {
     void *ctx;
     uint8_t *rdram;       /* big-endian bytes */
     uint32_t rdram_size;
     uint8_t *dmem;        /* 0x1000 bytes */
     void (*interrupt)(void *ctx); /* SYNC_FULL: raise the MI DP interrupt */
+    /* RDRAM's hidden ninth bits, as the RDP sees them: one entry per 16-bit
+       halfword holding its two hidden bits (bits 1:0), or RDP_HIDDEN_CLEAN
+       if the RDP never wrote it (it then reads as bit 0 of the halfword
+       repeated, angrylion). rdram_size / 2 entries; NULL: always clean. */
+    uint8_t *hidden;
 } RdpBus;
 
 /* One scanline as produced by the edge walker (angrylion's span): the pixel
@@ -47,10 +60,16 @@ typedef struct RdpBus {
    primitive. */
 typedef struct RdpSpan {
     int32_t lx, rx;
+    int32_t unscrx;           /* major edge x before scissoring (integer) */
+    int32_t r, g, b, a, z;    /* shade/depth at the span's start (s15.16 etc.) */
     int valid;
     int32_t majorx[4], minorx[4];
     int invalid[4];
 } RdpSpan;
+
+typedef struct RdpColor {
+    int32_t r, g, b, a;
+} RdpColor;
 
 #define RDP_SPANS 1025 /* scanlines 0..1023, plus one the walker may touch */
 
@@ -73,6 +92,18 @@ typedef struct Rdp {
     uint64_t other_modes;
     uint32_t fill_color;
     uint64_t not_drawn;   /* drawing commands not emulated yet */
+    RdpColor prim, env, blend, fog;   /* SET_*_COLOR */
+    uint32_t prim_lod_frac, prim_min_level;
+    uint32_t prim_z, prim_dz;         /* SET_PRIM_DEPTH */
+    uint64_t combine;                 /* SET_COMBINE_MODE word */
+    int32_t key_width[3], key_center[3], key_scale[3]; /* SET_KEY_R/GB: r, g, b */
+    int32_t k4, k5;                   /* SET_CONVERT (9 bits each) */
+    /* Pipeline state that carries from pixel to pixel (hardware: COMBINED
+       in 1-cycle mode reads the previous pixel's output, wiki RH#003) */
+    RdpColor combined, pixel, shade, memory;
+    int32_t noise, blender_shade_alpha;
+    uint32_t rseed;                   /* noise generator (NOT FROM HARDWARE) */
+    uint8_t cvgbuf[1024];             /* coverage masks of the current line */
     RdpSpan span[RDP_SPANS]; /* spans of the last triangle */
     int32_t span_y0, span_y1; /* scanlines handed to the span renderer */
     uint64_t commands;    /* commands executed */

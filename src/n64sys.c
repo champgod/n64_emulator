@@ -689,7 +689,8 @@ static void rsp_run(N64Sys *s, uint32_t cpu_steps) {
 int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     memset(s, 0, sizeof *s);
     s->rdram = calloc(1, N64_RDRAM_SIZE);
-    if (!s->rdram)
+    s->rdram_hidden = malloc(N64_RDRAM_SIZE / 2);
+    if (!s->rdram || !s->rdram_hidden)
         return -1;
     s->rom = rom;
     s->rom_size = rom_size;
@@ -707,6 +708,10 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     s->rdp_bus.rdram_size = N64_RDRAM_SIZE;
     s->rdp_bus.dmem = s->spmem;
     s->rdp_bus.interrupt = rdp_interrupt;
+    /* Hidden bits only change on RDP writes; until then they read as bit 0
+       repeated (angrylion; CPU writes do not touch them: NOT FROM THE WIKI) */
+    if (s->rdram_hidden) memset(s->rdram_hidden, RDP_HIDDEN_CLEAN, N64_RDRAM_SIZE / 2);
+    s->rdp_bus.hidden = s->rdram_hidden;
     rdp_init(&s->rdp, &s->rdp_bus);
     s->sp_rd_len = s->sp_wr_len = 0xFF8u;
     vr4300_cold_reset(&s->cpu, 0);
@@ -715,6 +720,7 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
 
 void n64sys_free(N64Sys *s) {
     free(s->rdram);
+    free(s->rdram_hidden);
     s->rdram = NULL;
 }
 
