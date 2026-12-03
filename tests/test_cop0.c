@@ -400,13 +400,22 @@ static void test_tlbp(void) { /* p.532 */
     cpu.cp0_entryhi = 0x00808001ull;
     CHECK_EQ(run1(TLBP), VR4300_OK);
     CHECK_EQ(cpu.cp0_index >> 31, 1);
-    /* The 64-bit Operation compares VPN2 (EntryHi 39:13) and ASID, not R */
+    /* R (EntryHi 63:62). CONTRADICTS THE MANUAL (user-approved: follow
+       hardware). The 64-bit Operation compares VPN2 and ASID only; hardware
+       also compares R. History: expected a hit (index 10) with R = 0 in
+       EntryHi against R = 3 in the entry. */
     tlb_put(10, 0xC000000000A00001ull, 0, 0, 0);
     cpu.cp0_entryhi = 0x0000000000A00001ull;
     CHECK_EQ(run1(TLBP), VR4300_OK);
+    CHECK_EQ(cpu.cp0_index >> 31, 1);
+    cpu.cp0_entryhi = 0x4000000000A00001ull; /* R = 1: still no match */
+    CHECK_EQ(run1(TLBP), VR4300_OK);
+    CHECK_EQ(cpu.cp0_index >> 31, 1);
+    cpu.cp0_entryhi = 0xC000000000A00001ull; /* matching R */
+    CHECK_EQ(run1(TLBP), VR4300_OK);
     CHECK_EQ(cpu.cp0_index, 10);
     /* bit 39 is compared */
-    cpu.cp0_entryhi = 0x0000008000A00001ull;
+    cpu.cp0_entryhi = 0xC000008000A00001ull;
     CHECK_EQ(run1(TLBP), VR4300_OK);
     CHECK_EQ(cpu.cp0_index >> 31, 1);
 }

@@ -530,3 +530,34 @@ manual, which does not cover the RCP.
 - C (6 contradictions, approved: hardware).
 - D (48 silent cases, approved: hardware, marked NOT FROM THE MANUAL).
 - E (RE user mode; TagLo/TagHi/PErr/CacheErr).
+
+## The six approved contradictions: switched to hardware (2026-12-03)
+
+The user approved following hardware for all six. Each change is marked
+"CONTRADICTS THE MANUAL (user-approved: follow hardware)" in code and tests,
+and keeps a history comment.
+
+| Change | Manual | Hardware (now) | Source |
+|---|---|---|---|
+| DIV by zero, Lo | 0x7FFFFFFF / 0x80000001 (App. B.1.6 VR4300 row) | -1 for dividend >= 0, +1 for < 0; Hi = dividend | arithmetic/div.rs |
+| MULT operands | rs[31:0] × rt[31:0] | rs as 64-bit, rt as 35-bit signed, low 64 bits of product, HI/LO sext32 | arithmetic/mul.rs (comment states the model) |
+| LWR | always (temp31)^32 ‖ temp | sign-extend only when the whole word is loaded (vAddr&3 == 3); otherwise keep rt[63:32]. LWL unchanged (always sign-extends), as ares | tlb64/mod.rs, rdram/mod.rs, ares |
+| FCR0 | Imp 0x0B | 0x00000A00 | CFC1 / CTC1 (index 0) |
+| BC1 with rt 4..31 | "*" = RI | FPE, Cause E (other reserved COP1 encodings already did this) | exception_instructions/reserved.rs |
+| TLBP | compares VPN2, ASID | also compares R (EntryHi 63:62) | "TLB: Use and match via TLBP" |
+
+**Tests:**
+- Changed expectations: test_div_by_zero_appendix_b (all 7 lines, old Lo in a comment), the last test_mult line, the LWR line in test_lwl_lwr_sign_extension, the FCR0 checks in test_cfc1_ctc1, the BC1 loop in test_unimplemented_operation, and the R case in test_tlbp (also given R = 3 in the bit-39 case so that case still isolates bit 39).
+- New: test_mult_hardware_operands (16 nemu64 vectors) and test_lwr_keeps_upper_hardware. Both also add nemu64 DIV vectors.
+- Revert check: putting back each old behavior fails its tests (DIV0 9, MULT 16, LWR 4, FCR0 2, BC1 56, TLBP 2 failures).
+
+**Results:**
+- nemu64-test: **Failed 427 of 4637** (was 484; the 57 bucket-C failures are fixed).
+- Dillon's ROMs: 26 of 26.
+- Unit tests: 472,019 checks, 0 failures.
+
+**Unresolved: a new contradiction, not changed, to ask the user.**
+- CVT.S.D and CVT.D.S of infinity or a quiet NaN (12 nemu64-test cases, "COP1: CVT.S.fmt"/"CVT.D.fmt").
+- Manual 8.2.7 "Restrictions": a NaN, infinity or denormal operand raises an unimplemented operation (FPE, E). That is what the code does now.
+- Hardware: infinity converts to infinity with no flags; a quiet NaN gives the default NaN with V set (no trap while V is disabled).
+- This is outside the six approved, so per the standing rule it waits for the user.

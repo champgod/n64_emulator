@@ -193,7 +193,29 @@ static void test_lwl_lwr_sign_extension(void) {
     CHECK_EQ(load(OP_LWR, D + 3, 0), 0xFFFFFFFF80018203ull);
     /* Upper register bits are replaced by the sign of bit 31 of the merged word */
     CHECK_EQ(load(OP_LWL, D + 3, 0xFFFFFFFF00000000ull), 0x0000000003000000ull);
-    CHECK_EQ(load(OP_LWR, D, 0x0000000080000000ull), 0xFFFFFFFF80000080ull);
+    /* LWR partial (vAddr & 3 != 3). CONTRADICTS THE MANUAL (user-approved:
+       follow hardware): bits 63..32 of rt are kept. History: expected
+       0xFFFFFFFF80000080 (manual's (temp31)^32 || temp). */
+    CHECK_EQ(load(OP_LWR, D, 0x0000000080000000ull), 0x0000000080000080ull);
+}
+
+/* CONTRADICTS THE MANUAL (user-approved: follow hardware). nemu64-test
+   tlb64/mod.rs do_all_loads: rt = 0xBEEF000001020304, memory BA DD EC AF.
+   LWR at offsets 0..2 keeps rt's upper 32 bits; offset 3 (whole word)
+   sign-extends. LWL always sign-extends. */
+static void test_lwr_keeps_upper_hardware(void) {
+    static const uint8_t mem[4] = { 0xBA, 0xDD, 0xEC, 0xAF };
+    const uint64_t seed = 0xBEEF000001020304ull;
+    static const uint64_t lwr[4] = { 0xBEEF0000010203BAull, 0xBEEF00000102BADDull,
+                                     0xBEEF000001BADDECull, 0xFFFFFFFFBADDECAFull };
+    static const uint64_t lwl[4] = { 0xFFFFFFFFBADDECAFull, 0xFFFFFFFFDDECAF04ull,
+                                     0xFFFFFFFFECAF0304ull, 0xFFFFFFFFAF020304ull };
+    setup(ST_KERNEL);
+    tmem_put_bytes(D, mem, 4);
+    for (unsigned i = 0; i < 4; i++) {
+        CHECK_EQ(load(OP_LWR, D + i, seed), lwr[i]);
+        CHECK_EQ(load(OP_LWL, D + i, seed), lwl[i]);
+    }
 }
 
 static void test_unaligned_word_pair(void) {
@@ -515,6 +537,7 @@ void run_ldst_tests(void) {
     RUN(test_lwl_lwr_manual_examples);
     RUN(test_lwl_lwr_all_offsets);
     RUN(test_lwl_lwr_sign_extension);
+    RUN(test_lwr_keeps_upper_hardware);
     RUN(test_unaligned_word_pair);
     RUN(test_ldl_ldr_manual_examples);
     RUN(test_ldl_ldr_all_offsets);

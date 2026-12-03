@@ -365,7 +365,34 @@ static void test_mult(void) { /* pp.479-480 */
     muldiv(F_MULT, 0xFFFFFFFF80000000ull, 0xFFFFFFFF80000000ull, 0x40000000, 0);
     muldiv(F_MULT, 0xFFFFFFFF80000000ull, 1, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFF80000000ull);
     muldiv(F_MULT, 0x10000, 0x8000, 0, 0xFFFFFFFF80000000ull); /* LO word sign-extended */
-    muldiv(F_MULT, 0x0000000100000002ull, 3, 0, 6);            /* uses rs31..0 only */
+    /* History: expected HI 0 / LO 6 ("uses rs31..0 only", p.479). Changed to
+       hardware (user-approved contradiction): rs is used as a 64-bit value,
+       0x100000002 * 3 = 0x300000006. See test_mult_hardware_operands. */
+    muldiv(F_MULT, 0x0000000100000002ull, 3, 3, 6);
+}
+
+/* CONTRADICTS THE MANUAL (user-approved: follow hardware). nemu64-test
+   arithmetic/mul.rs vectors (rs, rt, HI, LO): rs is a 64-bit and rt a 35-bit
+   signed value, the low 64 bits of the product are split into HI/LO and each
+   sign-extended from bit 31. Every case here fails with the manual's
+   GPR[rs]31..0 * GPR[rt]31..0. */
+static void test_mult_hardware_operands(void) {
+    muldiv(F_MULT, 0xFFFFFFFFull, 0x10, 0xF, 0xFFFFFFFFFFFFFFF0ull);
+    muldiv(F_MULT, 0xEEFFFFFFFFull, 0x10, 0xEEF, 0xFFFFFFFFFFFFFFF0ull);
+    muldiv(F_MULT, 0x10, 0xEEFFFFFFFFull, 0xFFFFFFFFFFFFFFEFull, 0xFFFFFFFFFFFFFFF0ull);
+    muldiv(F_MULT, 0xFF012345678ull, 0x12334, 0x12212175, 0x30EBF860);
+    muldiv(F_MULT, 0xF70000001ull, 0x10, 0xF7, 0x10);
+    muldiv(F_MULT, 0x10, 0xF70000001ull, 0xFFFFFFFFFFFFFFF7ull, 0x10);
+    muldiv(F_MULT, 0xF00000000ull, 0x10, 0xF0, 0);
+    muldiv(F_MULT, 0x10, 0xF00000000ull, 0xFFFFFFFFFFFFFFF0ull, 0);
+    muldiv(F_MULT, 0xC00000000ull, 1, 0xC, 0);
+    muldiv(F_MULT, 1, 0xC00000000ull, 0xFFFFFFFFFFFFFFFCull, 0);
+    muldiv(F_MULT, 0x200000000ull, 1, 2, 0);
+    muldiv(F_MULT, 1, 0x200000000ull, 2, 0);
+    muldiv(F_MULT, 0x400000000ull, 1, 4, 0);
+    muldiv(F_MULT, 1, 0x400000000ull, 0xFFFFFFFFFFFFFFFCull, 0); /* rt bit 34 = sign */
+    muldiv(F_MULT, 0x800000000ull, 1, 8, 0);
+    muldiv(F_MULT, 1, 0x800000000ull, 0, 0);                     /* rt bit 35 ignored */
 }
 
 static void test_multu(void) { /* pp.481-482 */
@@ -446,19 +473,28 @@ static void test_ddivu(void) { /* p.414 */
     muldiv(F_DDIVU, 0x8000000000000000ull, 0xFFFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0);
 }
 
-/* DIV by zero: Appendix B.1.6 (p.631), VR4300 row: Lo = 0x7FFFFFFF for a
-   dividend >= 0, 0x80000001 for a dividend < 0, Hi = dividend (each held
-   sign-extended). History: until the FPU phase these three DIV cases lived in
-   test_div_by_zero_not_from_manual with guessed Lo values -1 / +1 (which are
-   the table's VR4400 row); found the appendix and replaced them. */
+/* DIV by zero. CONTRADICTS THE MANUAL (user-approved: follow hardware).
+   Hi = dividend; Lo = -1 for a dividend >= 0, +1 for a dividend < 0
+   (nemu64-test arithmetic/div.rs, e.g. (0x1234567, 0) -> Lo -1,
+   (0xFFFFFFFFF1234567, 0) -> Lo 1).
+   History:
+   - Until the FPU phase these cases lived in test_div_by_zero_not_from_manual
+     with Lo -1 / +1 (the divide-algorithm guess).
+   - Then Appendix B.1.6 (p.631) was found, and its VR4300 row gave Lo =
+     0x7FFFFFFF (>= 0) / 0x80000001 (< 0). Those were the expected values until
+     the nemu64-test triage showed hardware gives -1 / +1, which is the table's
+     VR4400 row. Each line keeps the old Lo in a comment. */
 static void test_div_by_zero_appendix_b(void) {
-    muldiv(F_DIV, 5, 0, 5, 0x7FFFFFFF);
-    muldiv(F_DIV, 0xFFFFFFFFFFFFFFFBull, 0, 0xFFFFFFFFFFFFFFFBull, 0xFFFFFFFF80000001ull);
-    muldiv(F_DIV, 7, 0xFFFFFFFF00000000ull, 7, 0x7FFFFFFF); /* rt31..0 == 0 */
-    muldiv(F_DIV, 0, 0, 0, 0x7FFFFFFF);                      /* 0 is ">= 0" */
-    muldiv(F_DIV, 0x7FFFFFFF, 0, 0x7FFFFFFF, 0x7FFFFFFF);
-    muldiv(F_DIV, 0xFFFFFFFF80000000ull, 0, 0xFFFFFFFF80000000ull, 0xFFFFFFFF80000001ull);
-    muldiv(F_DIV, 0xFFFFFFFFFFFFFFFFull, 0, 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFF80000001ull);
+    muldiv(F_DIV, 5, 0, 5, 0xFFFFFFFFFFFFFFFFull);                    /* was 0x7FFFFFFF */
+    muldiv(F_DIV, 0xFFFFFFFFFFFFFFFBull, 0, 0xFFFFFFFFFFFFFFFBull, 1); /* was 0x..80000001 */
+    muldiv(F_DIV, 7, 0xFFFFFFFF00000000ull, 7, 0xFFFFFFFFFFFFFFFFull); /* rt31..0 == 0; was 0x7FFFFFFF */
+    muldiv(F_DIV, 0, 0, 0, 0xFFFFFFFFFFFFFFFFull);                    /* 0 is ">= 0"; was 0x7FFFFFFF */
+    muldiv(F_DIV, 0x7FFFFFFF, 0, 0x7FFFFFFF, 0xFFFFFFFFFFFFFFFFull);  /* was 0x7FFFFFFF */
+    muldiv(F_DIV, 0xFFFFFFFF80000000ull, 0, 0xFFFFFFFF80000000ull, 1); /* was 0x..80000001 */
+    muldiv(F_DIV, 0xFFFFFFFFFFFFFFFFull, 0, 0xFFFFFFFFFFFFFFFFull, 1); /* was 0x..80000001 */
+    /* nemu64-test vectors */
+    muldiv(F_DIV, 0x1234567, 0, 0x1234567, 0xFFFFFFFFFFFFFFFFull);
+    muldiv(F_DIV, 0xFFFFFFFFF1234567ull, 0, 0xFFFFFFFFF1234567ull, 1);
 }
 
 /* Manual: result undefined, no exception. Only the "no exception, no GPR
@@ -695,6 +731,7 @@ void run_alu_tests(void) {
     RUN(test_ddiv);
     RUN(test_ddivu);
     RUN(test_div_by_zero_appendix_b);
+    RUN(test_mult_hardware_operands);
     RUN(test_div_by_zero_not_from_manual);
     RUN(test_hilo_moves);
     RUN(test_r0_is_zero);

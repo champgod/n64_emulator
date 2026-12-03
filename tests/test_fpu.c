@@ -297,7 +297,10 @@ static void test_cp1_usability(void) { /* CU1, Coprocessor Unusable with CE = 1 
 static void test_cfc1_ctc1(void) { /* pp.571-572, Figure 7-2 */
     setup(ST_KERNEL);
     CHECK_EQ(vr4300_execute(&cpu, CFC1(1, 0)), VR4300_OK);
-    CHECK_EQ(cpu.gpr[1] >> 8, 0x0B); /* FCR0 Imp */
+    /* FCR0 Imp. CONTRADICTS THE MANUAL (user-approved: follow hardware).
+       Figure 7-4 gives 0x0B; hardware reads 0x0A (nemu64-test).
+       History: expected 0x0B. */
+    CHECK_EQ(cpu.gpr[1], 0x0A00);
     /* writable: FS, C, Cause, Enables, Flags, RM; bits 31:25 and 22:18 read 0 */
     cpu.gpr[2] = 0xFFFC0FFFu; /* no Cause bits set */
     CHECK_EQ(vr4300_execute(&cpu, CTC1(2, 31)), VR4300_OK);
@@ -328,7 +331,7 @@ static void test_cfc1_ctc1(void) { /* pp.571-572, Figure 7-2 */
     cpu.gpr[2] = 0;
     CHECK_EQ(vr4300_execute(&cpu, CTC1(2, 0)), VR4300_OK);
     CHECK_EQ(vr4300_execute(&cpu, CFC1(1, 0)), VR4300_OK);
-    CHECK_EQ(cpu.gpr[1] >> 8, 0x0B);
+    CHECK_EQ(cpu.gpr[1] >> 8, 0x0A); /* history: 0x0B (manual), see above */
     /* Flags can be cleared by CTC1 */
     cpu.fcr31 = 0x7Cu;
     cpu.gpr[2] = 0;
@@ -589,12 +592,19 @@ static void test_unimplemented_operation(void) { /* 8.2.7, Table 8-2, B.1.5 */
     const unsigned gamma_rs[] = { 3, 7, 9, 15, 18, 19, 22, 31 };
     for (unsigned i = 0; i < sizeof gamma_rs / sizeof gamma_rs[0]; i++)
         trap_s(0, gamma_rs[i], 0, 0, 0, E_);
-    /* BC with an rt code marked "*": Reserved Instruction */
+    /* BC with an rt code marked "*" in Figure 17-3. CONTRADICTS THE MANUAL
+       (user-approved: follow hardware). The manual reads this as Reserved
+       Instruction; hardware raises FPE with Cause E, an unimplemented
+       operation (nemu64-test reserved.rs, words 0x45040000..0x451F0000).
+       History: expected exc_code RI and cause() 0. */
     for (unsigned code = 4; code < 32; code++) {
         setup(ST_KERNEL);
+        uint64_t pc = cpu.pc;
         CHECK_EQ(vr4300_execute(&cpu, BC1(code, 1)), VR4300_EXCEPTION);
-        CHECK_EQ(cpu.exc_code, VR4300_EXC_RI);
-        CHECK_EQ(cause(), 0);
+        CHECK_EQ(cpu.exc_code, VR4300_EXC_FPE);
+        CHECK_EQ(cause(), E_);
+        CHECK_EQ(flags(), 0);
+        CHECK_EQ(cpu.pc != pc + 8, 1); /* not taken as a branch */
     }
 }
 

@@ -144,7 +144,10 @@ typedef struct {
 #define VR4300_FCR31_WRITABLE     0x0183FFFFu
 enum { VR4300_FPX_I = 1, VR4300_FPX_U = 2, VR4300_FPX_O = 4, VR4300_FPX_Z = 8,
        VR4300_FPX_V = 16, VR4300_FPX_E = 32 };
-#define VR4300_FCR0 0x00000B00u /* Imp 0x0B (Figure 7-4); Rev not given, 0 */
+/* FCR0: Imp 0x0A, Rev 0. CONTRADICTS THE MANUAL (user-approved: follow
+   hardware). Figure 7-4 gives Imp 0x0B; hardware reads 0x00000A00 (nemu64-test
+   "CFC1 / CTC1 (index 0)"). History: was 0x00000B00. */
+#define VR4300_FCR0 0x00000A00u
 
 typedef struct {
     uint64_t gpr[32]; /* gpr[0] always reads as zero */

@@ -91,7 +91,8 @@ static void div_signed(uint64_t a, uint64_t b, uint64_t mask, uint64_t sign,
  * divide algorithm with a zero divisor (every quotient bit set, remainder =
  * dividend, then signs applied as above): quotient = -1 for a non-negative
  * dividend and +1 for a negative signed dividend; remainder = dividend.
- * This has NOT been verified against hardware.
+ * nemu64-test (arithmetic/div.rs) confirms these values for DIV on
+ * hardware, and DIV now uses them. DIVU/DDIV/DDIVU passed there unchanged.
  */
 static void divide_by_zero(uint64_t a, int is_signed, uint64_t mask, uint64_t sign,
                            uint64_t *q, uint64_t *r) {
@@ -293,7 +294,14 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
 
     /* -- multiply / divide (pp.413-418, 421-422, 479-482) -- */
     case 0x18: { /* MULT: t <- GPR[rs]31..0 * GPR[rt]31..0 (signed) */
-        uint64_t t = sext32(a32) * sext32(b32); /* exact: |product| < 2^63 */
+        /* CONTRADICTS THE MANUAL (user-approved: follow hardware). The manual
+           uses bits 31..0 of each operand. Hardware (nemu64-test
+           arithmetic/mul.rs) multiplies rs as a 64-bit and rt as a 35-bit
+           signed value, keeping the low 64 bits of the product. For
+           sign-extended operands, the case the manual defines, the result
+           is the same. History: was sext32(a32) * sext32(b32). */
+        uint64_t rt35 = (b & 0x3FFFFFFFFull) | ((b & 0x400000000ull) ? ~0x3FFFFFFFFull : 0);
+        uint64_t t = a * rt35; /* wraps mod 2^64 */
         cpu->lo = sext32((uint32_t)t);
         cpu->hi = sext32((uint32_t)(t >> 32));
         return VR4300_OK;
@@ -307,10 +315,13 @@ static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
     case 0x1A: { /* DIV (32-bit, signed) */
         uint64_t q, r;
         if (b32 == 0) {
-            /* Appendix B.1.6 (p.631), VR4300 row: Lo = 0x7FFFFFFF if the
-               dividend >= 0, 0x80000001 if < 0; Hi = dividend. */
-            q = (a32 & 0x80000000u) ? 0x80000001u : 0x7FFFFFFFu;
-            r = a32;
+            /* CONTRADICTS THE MANUAL (user-approved: follow hardware).
+               Appendix B.1.6 (p.631), VR4300 row, gives Lo = 0x7FFFFFFF
+               (dividend >= 0) or 0x80000001 (< 0). Hardware (nemu64-test
+               arithmetic/div.rs) gives Lo = -1 or +1 (the table's VR4400 row);
+               Hi = dividend in both. History: Appendix B values until the
+               nemu64-test triage. */
+            divide_by_zero(a32, 1, 0xFFFFFFFFu, 0x80000000u, &q, &r);
         } else {
             div_signed(a32, b32, 0xFFFFFFFFu, 0x80000000u, &q, &r);
         }
@@ -586,7 +597,11 @@ static void tlb_probe(Vr4300 *cpu) { /* TLBP (p.532), 64-bit Operation line */
     unsigned asid = (unsigned)(cpu->cp0_entryhi & 0xFFu);
     for (unsigned i = 0; i < VR4300_TLB_ENTRIES; i++) {
         const Vr4300TlbEntry *e = &cpu->tlb[i];
-        uint64_t m = VPN2_MASK & ~(uint64_t)e->mask; /* R is not compared */
+        /* CONTRADICTS THE MANUAL (user-approved: follow hardware). The
+           64-bit Operation compares only VPN2 and ASID; hardware also
+           compares R, EntryHi 63:62 (nemu64-test "TLB: Use and match via
+           TLBP", incorrect R gives no match). History: R was not compared. */
+        uint64_t m = (VPN2_MASK | 0xC000000000000000ull) & ~(uint64_t)e->mask;
         if (((e->hi ^ cpu->cp0_entryhi) & m) == 0 && (e->g || (e->hi & 0xFFu) == asid))
             cpu->cp0_index = i; /* loop has no exit: the last match wins */
     }
@@ -769,7 +784,15 @@ static Vr4300Result exec_load(Vr4300 *cpu, uint32_t instr) {
         k = (unsigned)(vaddr & 3);
         TRY(mem_read(cpu, vaddr, vaddr - k, k + 1, &m));
         uint32_t w = ((uint32_t)old & ~(uint32_t)low_mask(8 * (k + 1))) | (uint32_t)m;
-        set_gpr(cpu, rt, sext32(w)); /* 64-bit Operation line: (temp31)^32 || temp */
+        /* CONTRADICTS THE MANUAL (user-approved: follow hardware). The
+           manual's 64-bit Operation sign-extends: (temp31)^32 || temp.
+           Hardware (nemu64-test tlb64/mod.rs, rdram/mod.rs; ares) does so
+           only when the whole word is loaded (vAddr & 3 == 3). A partial
+           LWR keeps bits 63..32 of rt. History: was always sext32(w). */
+        if (k == 3)
+            set_gpr(cpu, rt, sext32(w));
+        else
+            set_gpr(cpu, rt, (old & 0xFFFFFFFF00000000ull) | w);
         return VR4300_OK;
     }
     case 0x1A: /* LDL */
@@ -1467,8 +1490,12 @@ static Vr4300Result exec_cop1(Vr4300 *cpu, uint32_t instr) {
         }
         return VR4300_OK; /* FCR0 is read-only; other FCRs undefined */
     case 0x08: { /* BC1F, BC1T, BC1FL, BC1TL (pp.561-564) */
+        /* rt codes 4..31 are "*" in Figure 17-3, which means Reserved Instruction.
+           CONTRADICTS THE MANUAL (user-approved: follow hardware). The FPU
+           decodes them and raises an unimplemented operation, FPE with Cause
+           E (nemu64-test exception_instructions/reserved.rs). History: was RI. */
         if (rt > 3)
-            return raise(cpu, VR4300_EXC_RI); /* "*" in Figure 17-3 */
+            return fp_commit(cpu, FX_E, 0, 0, FMT_S, 0);
         int c = (cpu->fcr31 & VR4300_FCR31_C) != 0;
         branch(cpu, (rt & 1u) ? c : !c, IMM(instr), (rt & 2u) != 0);
         return VR4300_OK;
