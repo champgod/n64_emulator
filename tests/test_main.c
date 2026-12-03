@@ -17,6 +17,8 @@ int main(void) {
     run_fpu_tests();
     printf("System layer: memory map, MI, SP/PI/SI DMA, VI, ISViewer, HLE boot\n");
     run_n64sys_tests();
+    printf("RSP: scalar unit\n");
+    run_rsp_tests();
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

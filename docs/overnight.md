@@ -665,3 +665,50 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 472,885 checks, 0 failures (-Werror, ASan/UBSan).
 
 **Open:** the remaining nemu64 failures are caches, RSP/RDP and other system features (from the earlier triage; this run's full list hasn't been re-sorted).
+
+## RSP step 1: scalar unit and system wiring (2026-12-03)
+
+**Sources:**
+- Documented: n64brew wiki "Reality Signal Processor/CPU Core" and "/Interface". Where the wiki defers to "standard MIPS documentation", the VR4300 manual's 32-bit instruction pages.
+- Hardware: nemu64-test's RSP tests.
+- Raw wiki pages are saved in the scratchpad (dl/n64brew).
+
+**Implemented** (`src/rsp.c`, `src/rsp.h`):
+- Every scalar-unit instruction. ADD/SUB never trap, and LWU behaves like LW (hardware).
+- 12-bit PC that wraps at 0xFFC; branch and jump targets and links are 12-bit.
+- Delay slots, including BREAK in a delay slot.
+- DMEM accesses use bits 11:0, may be misaligned, and wrap 0xFFF → 0x000.
+- MFC0/MTC0: c0–c7 are the SP registers and c8–c15 the DP registers, shared with the CPU.
+
+**System** (`src/n64sys.c`):
+- SP_PC is the RSP's PC. Writing it discards a pending branch; a halt keeps it.
+- Clearing HALT runs the RSP. BREAK sets HALTED and BROKE, plus the SP interrupt if INTBREAK is set.
+- The RSP can halt itself through SP_STATUS, which sets HALTED without BROKE.
+- SSTEP halts after one instruction.
+- The RSP can start SP DMAs and use the semaphore.
+- History: starting the RSP used to fake an immediate BREAK. `test_sp_status` now runs a real BREAK at IMEM 0 (history comment) and also checks SP_PC.
+
+**Tests:**
+- `tests/test_rsp.c`: 8 suites; nemu64 vectors are reproduced for LW/LWU/SW, J/JAL/JR/JALR, BREAK and wrap-around.
+- `test_n64sys.c`: 5 new system suites — CPU↔RSP signalling in parallel, RSP self-halt, single-step, RSP-driven DMA/semaphore/DP registers, clock ratio.
+- Mutation check: 25 planted bugs. One survived: running a missing opcode as ADDU went unnoticed because the test's encodings had rd = 0. I strengthened the test; all 25 are caught now.
+
+**Results:**
+- Unit tests: 473,485 checks, 0 failures (-Werror, ASan/UBSan).
+- Dillon's: 26 of 26.
+- nemu64-test: **Failed 209 of 4637**, down from 350: 142 fixed, 1 new.
+  - The new one, "RSP VRNDN (accumulator itself overflowed)", is a vector test that passed before only because the fake BREAK left its expected values untouched. It belongs to step 2.
+- Every non-vector RSP scalar test passes. The remaining RSP failures are:
+  - the vector unit (step 2);
+  - "RSP hidden flag register" and the RCP/RSQ tables (step 2);
+  - "RSP STATUS: start-valid", which checks that the RDP freezes (RDP step).
+
+**Uncertainties (no source either way, marked NOT FROM THE WIKI):**
+- Opcodes the wiki lists as missing (MULT/DIV family, traps, SYSCALL, likely branches, 64-bit, LWL/LWR...) run as no-ops. No hardware test covers them.
+- MFC0/MTC0 with rd 16–31 use rd & 15.
+- Clock ratio: 2 RSP instructions per 3 CPU steps (62.5 vs 93.75 MHz); RSP stalls are not modelled.
+
+**For the user: wiki vs hardware.**
+- SP_SEMAPHORE: the wiki says the bit "behaves normally on reads and writes" (so writing 1 would leave it set).
+- nemu64-test (rsp/registers.rs): "If Semaphore is written to (value doesn't matter), the next read will return 0".
+- The code has followed hardware since the system-layer work; `test_rsp_cop0_registers` pins it.

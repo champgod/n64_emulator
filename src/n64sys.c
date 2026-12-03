@@ -158,15 +158,12 @@ static void sp_dma(N64Sys *s, uint32_t lenreg, int to_rdram) {
  * broke (2), clear/set interrupt (3/4), sstep (5/6), intbreak (7/8),
  * signals 0-7 (9/10 ... 23/24).
  *
- * The RSP is not emulated. Starting it (clearing halt) is treated as if it
- * executed BREAK at once: halted and broke are set, and the SP interrupt is
- * raised when "interrupt on break" is set. RSP tests then fail rather than
- * hang waiting for the RSP.
+ * Clearing halt lets the RSP run from SP_PC (n64sys_step). History: before
+ * the RSP core existed, starting it acted as an immediate BREAK.
  */
 static void sp_status_write(N64Sys *s, uint32_t v) {
     uint32_t st = s->sp_status;
-    int start = 0;
-    if ((v & 1u) && !(v & 2u)) { st &= ~N64_SP_HALTED; start = 1; }
+    if ((v & 1u) && !(v & 2u)) st &= ~N64_SP_HALTED;
     if ((v & 2u) && !(v & 1u)) st |= N64_SP_HALTED;
     if (v & 4u) st &= ~N64_SP_BROKE;
     if ((v & 8u) && !(v & 16u)) mi_clear(s, N64_MI_SP);
@@ -180,12 +177,16 @@ static void sp_status_write(N64Sys *s, uint32_t v) {
         if ((v & clr) && !(v & set)) st &= ~bit;
         if ((v & set) && !(v & clr)) st |= bit;
     }
-    if (start) { /* immediate BREAK (see above) */
-        st |= N64_SP_HALTED | N64_SP_BROKE;
-        if (st & N64_SP_INTBREAK)
-            mi_raise(s, N64_MI_SP);
-    }
     s->sp_status = st;
+}
+
+/* BREAK (n64brew Interface, SP_STATUS): sets BROKE and HALTED; with
+   INTBREAK set, also raises the SP interrupt. */
+static void rsp_break(void *ctx) {
+    N64Sys *s = ctx;
+    s->sp_status |= N64_SP_HALTED | N64_SP_BROKE;
+    if (s->sp_status & N64_SP_INTBREAK)
+        mi_raise(s, N64_MI_SP);
 }
 
 static uint32_t sp_reg_read(N64Sys *s, uint32_t a) {
@@ -366,7 +367,7 @@ static uint32_t mmio_read32(N64Sys *s, uint32_t a) {
     if (a >= SP_REG_BASE && a < SP_PC_BASE)
         return sp_reg_read(s, a);
     if (a >= SP_PC_BASE && a < DP_BASE)
-        return (a & 4u) ? 0 : s->sp_pc;
+        return (a & 4u) ? 0 : s->rsp.pc;
     if (a >= DP_BASE && a < DP_BASE + 0x100000u) {
         switch ((a & 0x1Fu) >> 2) {
         case 0: return s->dpc_start;
@@ -408,7 +409,7 @@ static void mmio_write32(N64Sys *s, uint32_t a, uint32_t v) {
         sp_reg_write(s, a, v);
     } else if (a >= SP_PC_BASE && a < DP_BASE) {
         if (!(a & 4u))
-            s->sp_pc = v & 0xFFCu;
+            rsp_set_pc(&s->rsp, v);
     } else if (a >= DP_BASE && a < DP_BASE + 0x100000u) {
         /* RDP not emulated: a command list is "processed" at once and the DP
            interrupt raised, so code waiting on it does not hang. */
@@ -656,6 +657,41 @@ void n64sys_tick(N64Sys *s, uint32_t pclocks) {
     }
 }
 
+/* ---- RSP ------------------------------------------------------------------------- */
+
+/* The RSP's COP0 registers are the VR4300-visible SP registers (c0-c7,
+   0x04040000) and DP command registers (c8-c15, 0x04100000) (n64brew
+   Interface: "The exact same physical registers are also exposed as COP0
+   registers to RSP itself"). */
+static uint32_t rsp_cop0_read(void *ctx, unsigned reg) {
+    N64Sys *s = ctx;
+    return mmio_read32(s, (reg < 8 ? SP_REG_BASE : DP_BASE) + 4u * (reg & 7u));
+}
+
+static void rsp_cop0_write(void *ctx, unsigned reg, uint32_t v) {
+    N64Sys *s = ctx;
+    mmio_write32(s, (reg < 8 ? SP_REG_BASE : DP_BASE) + 4u * (reg & 7u), v);
+}
+
+/*
+ * Run the RSP for `cpu_steps` CPU steps' worth of RCP cycles (2 per 3), one
+ * instruction per cycle while not halted. SSTEP: "whenever SSTEP is set
+ * while the RSP is running, RSP will pause itself before next instruction by
+ * setting the HALT flag" (Interface). The cycle ratio is an approximation:
+ * the RSP's own stalls are not modelled.
+ */
+static void rsp_run(N64Sys *s, uint32_t cpu_steps) {
+    s->rsp_clock += 2u * cpu_steps;
+    while (s->rsp_clock >= 3u) {
+        s->rsp_clock -= 3u;
+        if (s->sp_status & N64_SP_HALTED)
+            continue;
+        rsp_step(&s->rsp);
+        if (s->sp_status & N64_SP_SSTEP)
+            s->sp_status |= N64_SP_HALTED;
+    }
+}
+
 /* ---- setup ------------------------------------------------------------------------- */
 
 int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
@@ -669,6 +705,11 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     s->bus.read = bus_read;
     s->bus.write = bus_write;
     s->sp_status = N64_SP_HALTED; /* RSP halted at power-on */
+    s->rsp_bus.ctx = s;
+    s->rsp_bus.cop0_read = rsp_cop0_read;
+    s->rsp_bus.cop0_write = rsp_cop0_write;
+    s->rsp_bus.brk = rsp_break;
+    rsp_init(&s->rsp, s->spmem, s->spmem + 0x1000, &s->rsp_bus);
     s->sp_rd_len = s->sp_wr_len = 0xFF8u;
     vr4300_cold_reset(&s->cpu, 0);
     return 0;
@@ -709,5 +750,6 @@ void n64sys_hle_boot(N64Sys *s) {
 Vr4300Result n64sys_step(N64Sys *s) {
     Vr4300Result r = vr4300_step_and_handle(&s->cpu, &s->bus);
     n64sys_tick(s, 1);
+    rsp_run(s, 1);
     return r;
 }

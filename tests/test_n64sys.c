@@ -29,6 +29,21 @@ static void wr(uint32_t a, unsigned size, uint64_t v) {
     CHECK_EQ(sys.bus.write(&sys, a, size, v), 0);
 }
 
+/* After the HLE boot the CPU runs from DMEM 0x40: park it in a loop there
+   (BEQ zero, zero, -1; NOP) so n64sys_step can drive the RSP. */
+static void park_cpu(void) {
+    n64sys_hle_boot(&sys);
+    wr(0x04000040, 4, 0x1000FFFFu);
+    wr(0x04000044, 4, 0);
+}
+
+static void steps(unsigned n) {
+    unsigned bad = 0;
+    for (unsigned i = 0; i < n; i++)
+        bad += n64sys_step(&sys) != VR4300_OK;
+    CHECK_EQ(bad, 0);
+}
+
 static void test_memory_map(void) {
     boot_sys();
     wr(0x00001000, 4, 0x11223344);
@@ -164,16 +179,29 @@ static void test_sp_status(void) {
     CHECK_EQ(rd(0x04040010, 4), N64_SP_HALTED | (1u << 7) | (1u << 14));
     wr(0x04040010, 4, 1u << 9);
     CHECK_EQ(rd(0x04040010, 4), N64_SP_HALTED | (1u << 14));
-    /* Starting the RSP: not emulated, behaves as an immediate BREAK */
+    /* Starting the RSP runs IMEM from SP_PC; a BREAK there halts it with
+       BROKE and, with interrupt-on-break, the SP interrupt. History: before
+       the RSP core this block expected the same status right after the
+       write (starting acted as an immediate BREAK); it now runs a real
+       BREAK at IMEM 0. */
+    park_cpu();
+    wr(0x04001000, 4, 0x0000000Du); /* BREAK */
+    wr(0x04080000, 4, 0);           /* SP_PC */
     wr(0x0430000C, 4, 0x0002); /* unmask SP */
     wr(0x04040010, 4, 0x100);  /* set interrupt on break */
     wr(0x04040010, 4, 0x005);  /* clear halt, clear broke */
+    CHECK_EQ(rd(0x04040010, 4) & 0x43, N64_SP_INTBREAK); /* running */
+    steps(3);
     CHECK_EQ(rd(0x04040010, 4) & 0x43, N64_SP_HALTED | N64_SP_BROKE | N64_SP_INTBREAK);
     CHECK_EQ(rd(0x04300008, 4), N64_MI_SP);
+    CHECK_EQ(rd(0x04080000, 4), 4); /* SP_PC: after the BREAK */
     wr(0x04040010, 4, 0x008); /* clear SP interrupt */
     CHECK_EQ(rd(0x04300008, 4), 0);
     /* Without interrupt-on-break: no interrupt */
+    wr(0x04080000, 4, 0);
     wr(0x04040010, 4, 0x080 | 0x004 | 0x001);
+    steps(3);
+    CHECK_EQ(rd(0x04040010, 4) & 0x43, N64_SP_HALTED | N64_SP_BROKE);
     CHECK_EQ(rd(0x04300008, 4), 0);
     /* Set interrupt directly */
     wr(0x04040010, 4, 0x010);
@@ -623,11 +651,168 @@ static void test_hle_boot(void) {
     CHECK_EQ(sys.cpu.pc, 0xFFFFFFFFA4000044ull);
 }
 
+
+/* ---- RSP in the system (rsp.c core; n64brew "Reality Signal Processor/
+   Interface"; nemu64-test rsp/mod.rs, rsp/registers.rs) ---- */
+
+#define R_MTC0(rt, rd) (0x40800000u | ((rt) << 16) | ((rd) << 11))
+#define R_MFC0(rt, rd) (0x40000000u | ((rt) << 16) | ((rd) << 11))
+#define R_ORI(rt, rs, imm) (0x34000000u | ((rs) << 21) | ((rt) << 16) | (imm))
+#define R_SW(rt, off) (0xAC000000u | ((rt) << 16) | (off))
+#define R_BREAK 0x0000000Du
+
+/* Load a program at IMEM 0, SP_PC = 0, clear halt and broke. */
+static void rsp_start(const uint32_t *prog, unsigned n) {
+    for (unsigned i = 0; i < n; i++)
+        wr(0x04001000 + 4 * i, 4, prog[i]);
+    wr(0x04080000, 4, 0);
+    wr(0x04040010, 4, 0x005);
+}
+
+/* Step until the RSP halts (at most `max` CPU steps); returns steps taken. */
+static unsigned until_halted(unsigned max) {
+    unsigned n = 0;
+    while (n < max && !(rd(0x04040010, 4) & N64_SP_HALTED)) {
+        steps(1);
+        n++;
+    }
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_HALTED, N64_SP_HALTED);
+    return n;
+}
+
+/* nemu64-test "RSP running in parallel to the CPU": signals both ways */
+static void test_rsp_parallel_signals(void) {
+    static const uint32_t prog[] = {
+        R_ORI(4, 0, 0x400),         /* 0x00 a0 = SET_SIG0 */
+        R_MTC0(4, 4),               /* 0x04 SP_STATUS */
+        R_ORI(17, 0, 1000),         /* 0x08 s1 = iterations */
+        R_MFC0(16, 4),              /* 0x0C loop: s0 = SP_STATUS */
+        0x32100100u,                /* 0x10 ANDI s0, s0, SIG1 (bit 8) */
+        0x16000004u,                /* 0x14 BNE s0, zero, 0x28 */
+        0,                          /* 0x18 */
+        0x2631FFFFu,                /* 0x1C ADDIU s1, s1, -1 */
+        0x1E20FFFAu,                /* 0x20 BGTZ s1, 0x0C */
+        0,                          /* 0x24 */
+        R_SW(17, 0x800),            /* 0x28 */
+        R_BREAK };
+    boot_sys();
+    park_cpu();
+    rsp_start(prog, sizeof prog / sizeof *prog);
+    unsigned n = 0;
+    while (n < 100 && !(rd(0x04040010, 4) & 0x80u)) { steps(1); n++; } /* SIG0 */
+    CHECK_EQ(rd(0x04040010, 4) & 0x80u, 0x80u);
+    steps(30); /* the RSP spins: 20 instructions, 3 or 4 loop iterations */
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_HALTED, 0); /* still running */
+    wr(0x04040010, 4, 0x1000); /* SET_SIG1 */
+    until_halted(500);
+    uint32_t left = (uint32_t)rd(0x04000800, 4);
+    CHECK_EQ(left != 0, 1);              /* the RSP saw SIG1 (nemu64 check) */
+    CHECK_EQ(left >= 995 && left <= 997, 1); /* after spinning a few times */
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_BROKE, N64_SP_BROKE);
+}
+
+/* The RSP halting itself through SP_STATUS sets HALTED but not BROKE
+   (nemu64-test rsp/registers.rs: "The RSP can stop itself by setting
+   STATUS.HALT. When doing this, Status.broke will not be set") */
+static void test_rsp_self_halt(void) {
+    static const uint32_t prog[] = { R_ORI(1, 0, 0x2), R_MTC0(1, 4), R_ORI(2, 0, 7), R_BREAK };
+    boot_sys();
+    park_cpu();
+    rsp_start(prog, 4);
+    until_halted(50);
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_BROKE, 0);
+    CHECK_EQ(sys.rsp.r[2], 0);          /* stopped after the MTC0 */
+    CHECK_EQ(rd(0x04080000, 4), 8);     /* SP_PC: the next instruction */
+    wr(0x04040010, 4, 0x001);           /* resume */
+    until_halted(50);
+    CHECK_EQ(sys.rsp.r[2], 7);
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_BROKE, N64_SP_BROKE);
+}
+
+/* SSTEP: "RSP auto-halts itself after a single opcode is run" (Interface) */
+static void test_rsp_single_step(void) {
+    static const uint32_t prog[] = { R_ORI(1, 0, 1), R_ORI(2, 0, 2), R_ORI(3, 0, 3), R_BREAK };
+    boot_sys();
+    park_cpu();
+    wr(0x04040010, 4, 0x40); /* SET_SSTEP */
+    rsp_start(prog, 4);
+    until_halted(10);
+    CHECK_EQ(sys.rsp.r[1], 1);
+    CHECK_EQ(sys.rsp.r[2], 0);
+    CHECK_EQ(rd(0x04080000, 4), 4);
+    wr(0x04040010, 4, 0x001);
+    until_halted(10);
+    CHECK_EQ(sys.rsp.r[2], 2);
+    CHECK_EQ(sys.rsp.r[3], 0);
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_BROKE, 0);
+    wr(0x04040010, 4, 0x20 | 0x001); /* CLR_SSTEP, run to the BREAK */
+    until_halted(20);
+    CHECK_EQ(sys.rsp.r[3], 3);
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_BROKE, N64_SP_BROKE);
+}
+
+/* COP0 c0-c3: the RSP starts an SP DMA itself (RDRAM 0x1000 -> DMEM 0x800);
+   c2 reads 0xFF8 after it (Interface: SP_DMA_RDLEN). c7: the shared
+   semaphore. c8: DPC_START. */
+static void test_rsp_cop0_registers(void) {
+    static const uint32_t dma[] = {
+        R_ORI(8, 0, 0x0800), R_MTC0(8, 0), R_ORI(8, 0, 0x1000), R_MTC0(8, 1),
+        R_ORI(8, 0, 7), R_MTC0(8, 2), R_MFC0(9, 2), R_SW(9, 0x900), R_BREAK };
+    boot_sys();
+    park_cpu();
+    wr(0x00001000, 4, 0x01020304u);
+    wr(0x00001004, 4, 0x05060708u);
+    rsp_start(dma, sizeof dma / sizeof *dma);
+    until_halted(50);
+    CHECK_EQ(rd(0x04000800, 4), 0x01020304u);
+    CHECK_EQ(rd(0x04000804, 4), 0x05060708u);
+    CHECK_EQ(rd(0x04000900, 4), 0xFF8u);
+    /* Semaphore: an RSP read returns 0 and sets it; the CPU then reads 1.
+       Any write clears it (nemu64-test rsp/registers.rs: "If Semaphore is
+       written to (value doesn't matter), the next read will return 0";
+       see docs/overnight.md for the wiki wording). */
+    static const uint32_t sem[] = { R_MFC0(8, 7), R_SW(8, 0x900), R_BREAK };
+    wr(0x0404001C, 4, 0);
+    rsp_start(sem, 3);
+    until_halted(50);
+    CHECK_EQ(rd(0x04000900, 4), 0);
+    CHECK_EQ(rd(0x0404001C, 4), 1);
+    static const uint32_t semw[] = { R_ORI(8, 0, 1), R_MTC0(8, 7), R_BREAK };
+    rsp_start(semw, 3);
+    until_halted(50);
+    CHECK_EQ(rd(0x0404001C, 4), 0);
+    static const uint32_t dp[] = { R_ORI(8, 0, 0x2348), R_MTC0(8, 8), R_MFC0(9, 8), R_SW(9, 0x900), R_BREAK };
+    rsp_start(dp, 5);
+    until_halted(50);
+    CHECK_EQ(rd(0x04100000, 4), 0x2348u);
+    CHECK_EQ(rd(0x04000900, 4), 0x2348u);
+}
+
+/* NOT FROM THE WIKI: 2 RSP instructions per 3 CPU steps (RCP 62.5 MHz vs
+   VR4300 93.75 MHz; RSP stalls not modelled). 30 steps over NOPs: 20. */
+static void test_rsp_clock_ratio_not_from_wiki(void) {
+    boot_sys();
+    park_cpu();
+    wr(0x04080000, 4, 0);
+    wr(0x04040010, 4, 0x005);
+    steps(30);
+    CHECK_EQ(rd(0x04040010, 4) & N64_SP_HALTED, 0);
+    wr(0x04040010, 4, 0x002); /* SET_HALT */
+    CHECK_EQ(rd(0x04080000, 4), 20u * 4u);
+    steps(9);
+    CHECK_EQ(rd(0x04080000, 4), 20u * 4u); /* halted: no progress */
+}
+
 void run_n64sys_tests(void) {
     RUN(test_memory_map);
     RUN(test_mi);
     RUN(test_sp_dma);
     RUN(test_sp_status);
+    RUN(test_rsp_parallel_signals);
+    RUN(test_rsp_self_halt);
+    RUN(test_rsp_single_step);
+    RUN(test_rsp_cop0_registers);
+    RUN(test_rsp_clock_ratio_not_from_wiki);
     RUN(test_pi_dma);
     RUN(test_isviewer);
     RUN(test_si);

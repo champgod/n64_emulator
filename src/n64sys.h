@@ -7,8 +7,10 @@
  * manual, which does not cover the RCP. Behaviour that is simplified or
  * uncertain is listed in docs/overnight.md ("System layer").
  *
- * Not emulated: RSP execution, RDP, audio, joybus/controllers, caches,
- * cycle-accurate DMA timing (all DMAs complete instantly).
+ * The RSP scalar unit runs alongside the CPU (rsp.c); its vector unit is not
+ * emulated yet. Not emulated: RSP vector unit, RDP, audio,
+ * joybus/controllers, caches, cycle-accurate DMA timing (all DMAs complete
+ * instantly).
  */
 #ifndef N64SYS_H
 #define N64SYS_H
@@ -16,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "rsp.h"
 #include "vr4300.h"
 
 #define N64_RDRAM_SIZE 0x800000u /* 8 MiB (expansion pak fitted) */
@@ -52,7 +55,12 @@ typedef struct N64Sys {
     uint8_t isv_buf[0x200]; /* ISViewer buffer at cart 0x03FF0020 */
 
     /* SP interface (0x04040000) */
-    uint32_t sp_mem_addr, sp_dram_addr, sp_rd_len, sp_wr_len, sp_status, sp_semaphore, sp_pc;
+    uint32_t sp_mem_addr, sp_dram_addr, sp_rd_len, sp_wr_len, sp_status, sp_semaphore;
+    /* RSP core (SP_PC is rsp.pc). Runs at the RCP clock, 62.5 MHz, against
+       the CPU's 93.75 MHz: 2 RSP instructions per 3 CPU steps. */
+    Rsp rsp;
+    RspBus rsp_bus;
+    uint32_t rsp_clock;
     /* DP command (0x04100000) */
     uint32_t dpc_start, dpc_end, dpc_current, dpc_status;
     /* MI (0x04300000) */
