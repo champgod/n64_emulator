@@ -830,7 +830,10 @@ Every changed expectation keeps its old value in a history comment. New tests fa
   - Hidden-register sequences with nemu64's hardware constants.
 - The oracle is nemu64's own rcp()/rsq() with its own table layout, a formulation independent of the implementation.
 - Note: nemu64's "read high VRCPL/VRSQL" values depend on the VRSQH that ends the previous test on hardware. The unit test reproduces that state explicitly.
-- **Mutation check for 2d: NOT DONE yet** (the session's usage limit was reached). To do next.
+- Mutation check for 2d (done after the first commit): 17 planted bugs, all caught. "Negated input off by one" is caught by UBSan (signed overflow abort).
+  - "VRCP/VRSQ use the latched high half" was first written as an equivalent mutation (it didn't change which ops use the latch).
+  - Rewritten as "every op uses the latch", it was caught once a new test was added: VRCP/VRSQ after VRCPH give the 16-bit result. Hardware basis: in nemu64's "VRCPH register combinations", each run ends with VRCPH and the next run's VRCP still gives the 16-bit result.
+  - Unit tests now: 4,414,210 checks, 0 failures.
 
 **Results:**
 - Unit tests: 4,414,204 checks, 0 failures.

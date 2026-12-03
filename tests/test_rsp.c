@@ -1322,6 +1322,18 @@ static void test_rsp_vu_rcp_hidden_registers_not_from_wiki(void) {
         exec1(sl(0x36, 4, 0, 0, 8)); exec1(sl(0x36, 5, 0, 0, 8));
         for (unsigned r = 2; r <= 5; r++) CHECK_EQ(vlane(rsp.vr[r], 0), h[k].hi);
     }
+    /* VRCP/VRSQ ignore a latched high half (16-bit input). Hardware: in
+       nemu64-test "VRCPH register combinations" every run ends with VRCPH
+       (latch valid) and the next run's VRCP still gives the 16-bit result. */
+    for (unsigned k = 0; k < 2; k++) {
+        reset();
+        vset(rsp.vr[0], 0, 0x0001); vset(rsp.vr[0], 1, 0x0002);
+        exec1(sl(0x32, 31, 0, 0, 8));
+        exec1(sl(k ? 0x34u : 0x30u, 2, 0, 0, 9));
+        CHECK_EQ(vlane(rsp.vr[2], 0), (uint16_t)n_rcp_rsq(2, (int)k));
+        CHECK_EQ(rsp.div_out, (uint16_t)(n_rcp_rsq(2, (int)k) >> 16));
+        CHECK_EQ(rsp.div_dp, 0);
+    }
     /* "Valid" is a separate flag, not a special value: after VRCPH with
        high half 0, VRCPL of 0x8000 is the 32-bit 0x00008000, and the next
        VRCPL (flag cleared) is the 16-bit -32768. */
