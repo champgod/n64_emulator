@@ -1816,3 +1816,15 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Mutation spot-check: alpha D "1" → 0 was caught. C = SHADE → ENV survived, because the combiner model test leaves SHADE out. Added test_rdp_1cycle_combiner_shade_inputs: a flat-shaded triangle with A/B/D from PRIM/SHADE/ENV and C from SHADE, SHADE_ALPHA, PRIM or ENV. It catches that mutant.
 - MM 600 fields: 18.0 s → 12.1–13.0 s (about 80% of full speed), with the final frame byte-identical (cmp).
 - Results: unit tests 4,480,840 checks, 0 failures; nemu64 same 46; Dillon's 26/26.
+
+## Front end audio: pacing and underrun cushion (2026-12-04)
+
+The user reported choppy audio, better after the RDP speedup but still choppy. There were two causes in tools/n64run.c:
+- Emulation ran uncapped. In light scenes the queue grew past 1 s and was then cleared, causing a dropout.
+- There was no cushion. In heavy scenes (below full speed) the device ran dry for a short gap every field.
+
+Fix:
+- The emulator waits while more than 80 ms is queued, so it is paced by the audio device.
+- After the device drains, it stays paused until 50 ms is queued again.
+
+This doesn't change emulation: the headless MM 600-field frame is byte-identical, and headless runs never call it. It is not testable here (no audio output in the harness); the user judges it by ear. Below full speed, some gaps remain unavoidable; the real fix is more speed.

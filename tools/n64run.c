@@ -89,9 +89,17 @@ static uint32_t pixels[VI_MAX_W * VI_MAX_H];
 static uint8_t save_shadow[SAVE_FLASH_SIZE];
 
 /* Audio: samples from the AI collect here and go to an SDL audio stream
-   once per VI field, at the AI's current rate. */
+   once per VI field, at the AI's current rate.
+   Pacing: the emulator waits while more than AUDIO_HIGH_MS of sound is
+   queued, so running faster than real time no longer piles up audio.
+   Underruns: when the device has drained (emulation behind real time), it
+   is paused until AUDIO_CUSHION_MS has queued again, which gives a few
+   short gaps instead of crackle on every field. */
+#define AUDIO_HIGH_MS    80u
+#define AUDIO_CUSHION_MS 50u
 static int16_t abuf[2 * 16384];
 static unsigned an;
+static int audio_paused;
 static void on_sample(void *ctx, int16_t l, int16_t r) {
     (void)ctx;
     if (an + 2 <= sizeof abuf / sizeof abuf[0]) { abuf[an++] = l; abuf[an++] = r; }
@@ -102,16 +110,27 @@ static void audio_flush(SDL_AudioStream **st, uint32_t rate, uint32_t *cur_rate)
     SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, (int)rate };
     if (!*st) {
         *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-        if (*st) SDL_ResumeAudioStreamDevice(*st);
-        else fprintf(stderr, "audio: %s\n", SDL_GetError());
+        if (!*st) fprintf(stderr, "audio: %s\n", SDL_GetError());
+        audio_paused = 1; /* starts once the cushion is queued */
         *cur_rate = rate;
     } else if (rate != *cur_rate) {
         SDL_SetAudioStreamFormat(*st, &spec, NULL);
         *cur_rate = rate;
     }
     if (*st) {
-        if (SDL_GetAudioStreamQueued(*st) > (int)(rate * 4u)) SDL_ClearAudioStream(*st); /* over 1 s behind */
+        uint64_t bytes_per_ms = (uint64_t)rate * 4u / 1000u;
+        int queued = SDL_GetAudioStreamQueued(*st);
+        if (queued > (int)(rate * 4u)) SDL_ClearAudioStream(*st), queued = 0; /* over 1 s behind */
+        if (!audio_paused && queued == 0) { SDL_PauseAudioStreamDevice(*st); audio_paused = 1; }
         SDL_PutAudioStreamData(*st, abuf, (int)(an * sizeof abuf[0]));
+        queued += (int)(an * sizeof abuf[0]);
+        if (audio_paused && (uint64_t)queued >= bytes_per_ms * AUDIO_CUSHION_MS) {
+            SDL_ResumeAudioStreamDevice(*st);
+            audio_paused = 0;
+        }
+        /* pacing: wait for the device while it has plenty queued */
+        while (!audio_paused && (uint64_t)SDL_GetAudioStreamQueued(*st) > bytes_per_ms * AUDIO_HIGH_MS)
+            SDL_DelayNS(1000000);
     }
     an = 0;
 }
