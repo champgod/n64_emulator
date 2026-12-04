@@ -1933,3 +1933,32 @@ Mutation check:
 exec_vu has one loop per multiply opcode instead of selecting VMUL/VMAC inside the loop, a table for the broadcast modifier, and lanes_get/lanes_put (16-byte copy plus byte swap). rsp_step fetches with one 32-bit load. The arithmetic is unchanged.
 
 **Measured: no measurable change.** Single-thread CPU time over 2,400 MM fields was 71.5–74.4 s for both old and new. The compiler was already handling the old form well; scalar dispatch in rsp_step costs more than the vector math. Kept because results are identical (unit tests; nemu64: the same 46 failures, its RSP tests included; MM 3,600 frames identical) and the code is no harder to read.
+
+## Speed, step 3: RSP decoded-instruction cache, block copies, cheaper accumulate (2026-12-04)
+
+**Measured first.** An RSP PC histogram over MM fields 1700–2400 showed no polling loop: about 600k real microcode instructions per field, spread over the code. A replay benchmark runs rsp_step from two RSP snapshots (IMEM, DMEM, registers at fields 1800 and 2100) with a stub bus. It measured 13.3 ns per instruction, dominated by two-level switch dispatch, byte-by-byte vector loads and the broadcast gather.
+
+**Changes (rsp.c):**
+- **Decoded-instruction cache.** Each IMEM slot keeps its decoded word and a handler for that exact opcode. The handlers are the existing code with the opcode as a constant (the `*_k` always-inline functions), so each folds to one case. The word is checked against IMEM every step and re-decoded on mismatch, so IMEM writes (DMA, CPU, tests) need no hooks. Added to Rsp (rsp.h): `dec_word`, `dec_fn`.
+- **Block copies.** LBV/LSV/LLV/LDV and SBV/SSV/SLV/SDV use a fixed-size copy when neither DMEM nor the register wraps. LQV/SQV do one 16-byte copy when aligned with e = 0. All other cases take the byte loops as before.
+- **Broadcast.** Computed per form, with no gather.
+- **Accumulate.** `sext48(acc) + p` mod 2^48 is computed as `(acc + p)` mod 2^48.
+
+**Tests.** Unit tests: 4,481,146 checks, 0 failures (threaded build too). New checks in test_rsp_vu_accumulator_wraps: bits 63:48 stay zero (the rsp.h representation), and 0 + (−1·1)<<16 gives 0xFFFFFFFF0000.
+
+Mutation check, all caught:
+- never re-decoding;
+- the LQV and SQV fast paths ignoring e;
+- the LDV fast path ignoring the DMEM wrap (caught by an ASan overflow);
+- the SDV fast path ignoring the register wrap;
+- the accumulate without its mask (caught only once the new direct check was added);
+- both broadcast forms.
+
+**Results:**
+- Replay: 13.3 → 9.0 ns per RSP instruction, same checksum.
+- MM 3,600 fields: identical frame hashes.
+- MM game seconds 16–60: average 49.1 → 53.5 fps; worst second 25.4 → 35.8.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+
+**Next.** The multiply-accumulate handlers compile to scalar code (256 instructions for VMADH, no SIMD), and the VR4300 has the same nested-switch dispatch.

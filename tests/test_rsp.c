@@ -801,6 +801,17 @@ static void test_rsp_vu_accumulator_wraps(void) {
     emit(0x0D);
     run(0);
     CHECK_EQ(veq(2, r2), 1); CHECK_EQ(veq(3, h2), 1); CHECK_EQ(veq(4, m2), 1); CHECK_EQ(veq(5, l), 1);
+    /* representation (rsp.h): the 48 bits are held with bits 63:48 zero,
+       also after wrapping (added with the speed change to the accumulate
+       step, whose missing mask no other check saw) */
+    for (unsigned i = 0; i < 8; i++) CHECK_EQ(rsp.acc[i] >> 48, 0);
+    /* 0 + (-1 * 1) << 16 wraps below zero: 0xFFFFFFFF0000 in 48 bits */
+    static const uint16_t one[8] = { 1, 1, 1, 1, 1, 1, 1, 1 },
+                          neg[8] = { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+    reset();
+    vload(0, one); vload(1, neg);
+    exec1(vop(0x0F, 2, 1, 0, 0)); /* VMADH v2, v1(vs), v0(vt) */
+    for (unsigned i = 0; i < 8; i++) CHECK_EQ(rsp.acc[i], 0xFFFFFFFF0000ull);
 }
 
 /* Broadcast modifier: the wiki's table, lane by lane (VOR with vs = 0

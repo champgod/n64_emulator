@@ -51,6 +51,10 @@ typedef struct Rsp {
        the high half of the last result (div_out). */
     uint16_t div_in, div_out;
     uint8_t div_dp;
+    /* speed: decoded-instruction cache, one entry per IMEM word (rsp.c):
+       the word decoded and its handler; checked against IMEM every step */
+    uint32_t dec_word[RSP_MEM_SIZE / 4];
+    void (*dec_fn[RSP_MEM_SIZE / 4])(struct Rsp *rsp, uint32_t instr, uint32_t cur);
 } Rsp;
 
 void rsp_init(Rsp *rsp, uint8_t *dmem, uint8_t *imem, const RspBus *bus);

@@ -17,6 +17,8 @@
 static uint32_t sext16(uint32_t v) { return (uint32_t)(int32_t)(int16_t)(uint16_t)v; }
 
 static void build_tables(void);
+typedef void (*RspOp)(Rsp *rsp, uint32_t instr, uint32_t cur);
+static RspOp rsp_decode(uint32_t w);
 
 void rsp_init(Rsp *rsp, uint8_t *dmem, uint8_t *imem, const RspBus *bus) {
     memset(rsp, 0, sizeof *rsp);
@@ -24,6 +26,7 @@ void rsp_init(Rsp *rsp, uint8_t *dmem, uint8_t *imem, const RspBus *bus) {
     rsp->dmem = dmem;
     rsp->imem = imem;
     rsp->bus = bus;
+    for (unsigned i = 0; i < 1024; i++) rsp->dec_fn[i] = rsp_decode(0); /* dec_word 0 */
 }
 
 /* "The PC register is 12-bit" (wiki); SP_PC bits 1:0 read 0 (Interface). */
@@ -68,10 +71,10 @@ static void branch(Rsp *rsp, uint32_t cur, int cond, uint32_t instr) {
         take(rsp, cur + 4u + (sext16(IMM(instr)) << 2));
 }
 
-static void exec_special(Rsp *rsp, uint32_t instr, uint32_t cur) {
+static inline __attribute__((always_inline)) void exec_special_k(Rsp *rsp, uint32_t instr, uint32_t cur, unsigned funct) {
     uint32_t s = rsp->r[RS(instr)], t = rsp->r[RT(instr)];
     unsigned rd = RD(instr), sa = SA(instr);
-    switch (FUNCT(instr)) {
+    switch (funct) {
     case 0x00: set_r(rsp, rd, t << sa); break;                                  /* SLL */
     case 0x02: set_r(rsp, rd, t >> sa); break;                                  /* SRL */
     case 0x03: set_r(rsp, rd, (uint32_t)((int32_t)t >> sa)); break;             /* SRA */
@@ -187,8 +190,8 @@ static void exec_cop2_move(Rsp *rsp, uint32_t instr) {
  * findings, algorithm as ares). LWV "doesn't exist - it does nothing"
  * (nemu64-test). Unassigned opcodes: no-op (NOT FROM THE WIKI, untested).
  */
-static void exec_lwc2(Rsp *rsp, uint32_t instr) {
-    unsigned vt = RT(instr), e = E(instr), op = VOP(instr);
+static inline __attribute__((always_inline)) void exec_lwc2_k(Rsp *rsp, uint32_t instr, unsigned op) {
+    unsigned vt = RT(instr), e = E(instr);
     int32_t off = (int32_t)((instr & 0x7Fu) ^ 0x40u) - 0x40;
     uint8_t *v = rsp->vr[vt];
     uint32_t base = rsp->r[RS(instr)];
@@ -200,13 +203,21 @@ static void exec_lwc2(Rsp *rsp, uint32_t instr) {
     case 0x00: case 0x01: case 0x02: case 0x03: { /* LBV, LSV, LLV, LDV */
         /* "When element+access_size is bigger than 15, fewer bytes are
            processed" */
-        unsigned n = scale[op];
+        unsigned n = scale[op]; /* a constant in each handler: fixed-size copy */
+        if (e + n <= 16 && (a & 0xFFFu) + n <= 0x1000u) { /* speed: no wrap, same bytes */
+            memcpy(v + e, rsp->dmem + (a & 0xFFFu), n);
+            break;
+        }
         for (unsigned i = e; i < e + n && i < 16; i++)
             v[i] = dm(rsp, a++);
         break;
     }
     case 0x04: { /* LQV: up to the end of the 16-byte block, from byte e */
         unsigned n = 16u - (a & 15u);
+        if (n == 16 && e == 0) { /* speed: an aligned whole register */
+            memcpy(v, rsp->dmem + (a & 0xFFFu), 16);
+            break;
+        }
         for (unsigned i = e; i < e + n && i < 16; i++)
             v[i] = dm(rsp, a++);
         break;
@@ -261,8 +272,8 @@ static void exec_lwc2(Rsp *rsp, uint32_t instr) {
  * the vector and a full-size store is always performed", wiki, scalar
  * stores; nemu64-test rsp/op_vector_stores.rs findings for the others).
  */
-static void exec_swc2(Rsp *rsp, uint32_t instr) {
-    unsigned vt = RT(instr), e = E(instr), op = VOP(instr);
+static inline __attribute__((always_inline)) void exec_swc2_k(Rsp *rsp, uint32_t instr, unsigned op) {
+    unsigned vt = RT(instr), e = E(instr);
     int32_t off = (int32_t)((instr & 0x7Fu) ^ 0x40u) - 0x40;
     const uint8_t *v = rsp->vr[vt];
     uint32_t base = rsp->r[RS(instr)];
@@ -272,11 +283,19 @@ static void exec_swc2(Rsp *rsp, uint32_t instr) {
     uint32_t a = base + (uint32_t)(off * (int32_t)scale[op]);
     switch (op) {
     case 0x00: case 0x01: case 0x02: case 0x03: /* SBV, SSV, SLV, SDV */
+        if (e + scale[op] <= 16 && (a & 0xFFFu) + scale[op] <= 0x1000u) { /* speed: no wrap either side */
+            memcpy(rsp->dmem + (a & 0xFFFu), v + e, scale[op]);
+            break;
+        }
         for (unsigned i = 0; i < scale[op]; i++)
             dm_w(rsp, a + i, v[(e + i) & 15u]);
         break;
     case 0x04: { /* SQV: to the end of the 16-byte block */
         unsigned n = 16u - (a & 15u);
+        if (n == 16 && e == 0) { /* speed: an aligned whole register */
+            memcpy(rsp->dmem + (a & 0xFFFu), v, 16);
+            break;
+        }
         for (unsigned i = 0; i < n; i++)
             dm_w(rsp, a + i, v[(e + i) & 15u]);
         break;
@@ -455,13 +474,16 @@ static void exec_single_lane(Rsp *rsp, uint32_t instr) {
     set_lane(rsp->vr[VD_(instr)], de, out);
 }
 
-static void exec_vu(Rsp *rsp, uint32_t instr) {
-    unsigned op = instr & 63u, e = VE(instr);
+static inline __attribute__((always_inline)) void exec_vu_k(Rsp *rsp, uint32_t instr, unsigned op) {
+    unsigned e = VE(instr);
     uint16_t s[8], t[8], d[8], tr[8];
     lanes_get(rsp->vr[VS_(instr)], s);
     lanes_get(rsp->vr[VT_(instr)], tr);
+    /* speed: bsel(e, i) per form, without a gather */
     if (e < 2) memcpy(t, tr, sizeof t);
-    else for (unsigned i = 0; i < 8; i++) t[i] = tr[bsel_tab[e][i]];
+    else if (e >= 8) { uint16_t x = tr[e & 7u]; for (unsigned i = 0; i < 8; i++) t[i] = x; }
+    else if (e < 4) for (unsigned i = 0; i < 8; i++) t[i] = tr[(i & ~1u) | (e & 1u)];
+    else for (unsigned i = 0; i < 8; i++) t[i] = tr[(i & ~3u) | (e & 3u)];
     uint64_t *acc = rsp->acc;
     switch (op) {
     /* Multiplies (wiki table; exact accumulator arithmetic per hardware,
@@ -471,7 +493,8 @@ static void exec_vu(Rsp *rsp, uint32_t instr) {
 #define MULOP(EXPR_P, ACCUM, OUT)                                         \
         for (unsigned i = 0; i < 8; i++) {                                \
             int64_t p = (EXPR_P);                                         \
-            acc[i] = (ACCUM) ? acc48(sext48(acc[i]) + p) : acc48(p);      \
+            /* sext48(acc) + p, mod 2^48, is acc + p mod 2^48 */          \
+            acc[i] = (ACCUM) ? acc48((int64_t)(acc[i] + (uint64_t)p)) : acc48(p); \
             d[i] = (OUT);                                                 \
         }
     case 0x00: /* VMULF */
@@ -677,33 +700,12 @@ static void exec_vu(Rsp *rsp, uint32_t instr) {
     lanes_put(rsp->vr[VD_(instr)], d);
 }
 
-static void exec_cop2(Rsp *rsp, uint32_t instr) {
-    if (instr & (1u << 25))
-        exec_vu(rsp, instr);
-    else
-        exec_cop2_move(rsp, instr);
-}
 
-void rsp_step(Rsp *rsp) {
-    uint32_t cur = rsp->pc;
-    uint32_t instr;
-    memcpy(&instr, rsp->imem + cur, 4);
-    instr = __builtin_bswap32(instr); /* big-endian word */
-    /* "When PC reaches the last opcode (at 0xFFC), execution continues to
-       the first opcode in IMEM". A branch taken by the previous instruction
-       redirects after this one (its delay slot). */
-    uint32_t next = (cur + 4u) & 0xFFCu;
-    if (rsp->branch_pending) {
-        next = rsp->branch_target;
-        rsp->branch_pending = 0;
-    }
-    rsp->pc = next;
-
+static inline __attribute__((always_inline)) void exec_main_k(Rsp *rsp, uint32_t instr, uint32_t cur, unsigned opc) {
     uint32_t s = rsp->r[RS(instr)], t = rsp->r[RT(instr)];
     uint32_t addr = (s + sext16(IMM(instr))) & 0xFFFu;
     unsigned rt = RT(instr);
-    switch (OP(instr)) {
-    case 0x00: exec_special(rsp, instr, cur); break;
+    switch (opc) {
     case 0x01: exec_regimm(rsp, instr, cur); break;
     case 0x02: take(rsp, (instr & 0x03FFFFFFu) << 2); break;                         /* J */
     case 0x03: take(rsp, (instr & 0x03FFFFFFu) << 2); set_r(rsp, 31, (cur + 8u) & 0xFFFu); break; /* JAL */
@@ -729,9 +731,70 @@ void rsp_step(Rsp *rsp) {
     case 0x28: dmem_write(rsp, addr, 1, t); break;                                   /* SB */
     case 0x29: dmem_write(rsp, addr, 2, t); break;                                   /* SH */
     case 0x2B: dmem_write(rsp, addr, 4, t); break;                                   /* SW */
-    case 0x12: exec_cop2(rsp, instr); break;                                         /* COP2 */
-    case 0x32: exec_lwc2(rsp, instr); break;                                         /* LWC2 */
-    case 0x3A: exec_swc2(rsp, instr); break;                                         /* SWC2 */
+    /* SPECIAL, COP2, LWC2, SWC2: their own handlers (rsp_decode) */
     default: break; /* see exec_special */
     }
+}
+
+/*
+ * Speed: decoded-instruction cache. Each IMEM slot keeps the word it was
+ * decoded from and a handler for that word's exact opcode (the code above
+ * with the opcode a constant, so each handler is one case), replacing the
+ * nested switches with one indirect call. A slot whose word in IMEM no
+ * longer matches is decoded again before it runs, so IMEM writes by DMA,
+ * the CPU or tests need no notification.
+ */
+#define RSP_N64(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31) X(32) X(33) X(34) X(35) X(36) X(37) X(38) X(39) X(40) X(41) X(42) X(43) X(44) X(45) X(46) X(47) X(48) X(49) X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59) X(60) X(61) X(62) X(63)
+#define H_MAIN(n) static void h_main_##n(Rsp *r, uint32_t i, uint32_t c) { exec_main_k(r, i, c, n); }
+#define H_SPEC(n) static void h_spec_##n(Rsp *r, uint32_t i, uint32_t c) { exec_special_k(r, i, c, n); }
+#define H_VU(n)   static void h_vu_##n(Rsp *r, uint32_t i, uint32_t c) { (void)c; exec_vu_k(r, i, n); }
+#define H_LWC2(n) static void h_lwc2_##n(Rsp *r, uint32_t i, uint32_t c) { (void)c; exec_lwc2_k(r, i, n); }
+#define H_SWC2(n) static void h_swc2_##n(Rsp *r, uint32_t i, uint32_t c) { (void)c; exec_swc2_k(r, i, n); }
+RSP_N64(H_MAIN)
+RSP_N64(H_SPEC)
+RSP_N64(H_VU)
+RSP_N64(H_LWC2)
+RSP_N64(H_SWC2)
+static void h_cop2_move(Rsp *r, uint32_t i, uint32_t c) { (void)c; exec_cop2_move(r, i); }
+#define T_MAIN(n) h_main_##n,
+#define T_SPEC(n) h_spec_##n,
+#define T_VU(n)   h_vu_##n,
+#define T_LWC2(n) h_lwc2_##n,
+#define T_SWC2(n) h_swc2_##n,
+static RspOp const main_tab[64] = { RSP_N64(T_MAIN) };
+static RspOp const spec_tab[64] = { RSP_N64(T_SPEC) };
+static RspOp const vu_tab[64] = { RSP_N64(T_VU) };
+static RspOp const lwc2_tab[64] = { RSP_N64(T_LWC2) }; /* VOP is 5 bits: 32 used */
+static RspOp const swc2_tab[64] = { RSP_N64(T_SWC2) };
+
+static RspOp rsp_decode(uint32_t w) {
+    switch (OP(w)) {
+    case 0x00: return spec_tab[FUNCT(w)];
+    case 0x12: return (w & (1u << 25)) ? vu_tab[w & 63u] : h_cop2_move;
+    case 0x32: return lwc2_tab[VOP(w)];
+    case 0x3A: return swc2_tab[VOP(w)];
+    default:   return main_tab[OP(w)];
+    }
+}
+
+void rsp_step(Rsp *rsp) {
+    uint32_t cur = rsp->pc;
+    uint32_t instr;
+    memcpy(&instr, rsp->imem + cur, 4);
+    instr = __builtin_bswap32(instr); /* big-endian word */
+    unsigned slot = cur >> 2;
+    if (rsp->dec_word[slot] != instr) {
+        rsp->dec_word[slot] = instr;
+        rsp->dec_fn[slot] = rsp_decode(instr);
+    }
+    /* "When PC reaches the last opcode (at 0xFFC), execution continues to
+       the first opcode in IMEM". A branch taken by the previous instruction
+       redirects after this one (its delay slot). */
+    uint32_t next = (cur + 4u) & 0xFFCu;
+    if (rsp->branch_pending) {
+        next = rsp->branch_target;
+        rsp->branch_pending = 0;
+    }
+    rsp->pc = next;
+    rsp->dec_fn[slot](rsp, instr, cur);
 }
