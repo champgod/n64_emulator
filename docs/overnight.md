@@ -1413,3 +1413,48 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,465,152 checks, 0 failures.
 - nemu64-test: the same 46 failures by name.
 - Dillon's: 26 of 26.
+
+## RDP step 3d-4b: texture LOD in 2-cycle (2026-12-03)
+
+**What's in it:** texture LOD (tile selection, detail, sharpen, the LOD fraction in either cycle) in 2-cycle mode. Every texture mode now draws in 1- and 2-cycle. Still not drawn (counted): Z compare/update, COPY mode, 4/8-bit colour images in 1/2-cycle.
+
+**From the wiki:**
+- L = 32 · 2^(N − base);
+- TEX1 is the tile after LOD plus one.
+
+**From angrylion (tclod_2cycle, tclod_2cycle_next, render_spans_2cycle_complete), NOT FROM THE WIKI:**
+- **The LOD:** the larger difference between the pixel's coordinate and the next pixel's (+d/dx along the span) or the next line's (+d/dy, the triangle's DsDy field with its low 15 bits dropped). There is no "far" position as in 1-cycle. Any of the three positions overflowing makes it distant.
+- **Tiles without detail:** TEX0 = base + level; TEX1 = one more, unless distant or magnified without sharpen.
+- **Tiles with detail:** TEX0 = one more when not magnified; TEX1 = one beyond that unless distant or magnified.
+- **Span ends:** where the next line's start is sampled (3d-4a), the next pixel's LOD fraction and TEX0 tile come from the next line's start against its +d/dy. The next-line sample's tile comes from the larger of that and its +d/dx. The wiki's alpha compare bug makes both visible.
+- Each pixel's cycle 2 reads its own LOD fraction.
+
+**Test-model corrections (my mistakes, not emulator changes):**
+- **Right-major line start:** this step's tests are the first to use d/dy ≠ d/de. The edge walker's right-major line start then adds the 3b offset, 3/4 (d/de − d/dy), and the model now includes it. For vertical edges this applies to right-major only (do_offset = !flip).
+- **Left-major span end:** a left-major span ends at the uncovered pixel min(xb, scissor) (as in 3d-3b), so the span-end rule never reaches a drawn left-major pixel.
+- **Zero expected value:** a fraction of 0 was briefly read as "not drawn"; it now has a separate flag.
+
+**Test history:** `test_rdp_2cycle_not_yet` and `test_rdp_tex_rect_modes_not_yet` keep their LOD cases and now add Z compare/update (not drawn for the Z), with history comments. The harmless case still draws.
+
+**Tests:**
+- `lod2_random`: 500 triangles × 7 combiner set-ups:
+  - TEX0 tile;
+  - TEX1 tile;
+  - LOD fraction (cycle 1);
+  - cycle-2 TEX1 (the next pixel's tile, from the next line at span ends);
+  - alpha compare on TEX1 alpha;
+  - alpha compare on the LOD fraction;
+  - LOD fraction in cycle 2 only.
+
+  The runs vary LOD on/off, detail, sharpen, min and max level, left/right major, the right scissor, separate d/de and d/dy, affine and perspective, including w near 0. Every tile appeared for TEX0 and TEX1, 386 span ends used the next line, and 7,168 fractions fell strictly between levels.
+- `lod2_hand`: 8 wiki-formula cases (for example 2 texels/px gives tiles 3/4; 3 texels gives fraction 128; d/dy 4 texels per line dominates d/dx 1).
+- `lod2_clamps`: one overflowing position at a time (+d/dy, the pixel itself, the next line's +d/dx).
+
+**Mutation check:**
+- First run: 29 mutants, 20 caught; one didn't compile (rewritten).
+- Added the alpha-compare and cycle-2 passes, the w-near-0 runs, and `lod2_clamps`. Now 29 of 29 are caught.
+
+**Results:**
+- Unit tests: 4,472,212 checks, 0 failures.
+- nemu64-test: the same 46 failures by name.
+- Dillon's: 26 of 26.

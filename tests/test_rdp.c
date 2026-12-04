@@ -1553,14 +1553,18 @@ static void test_rdp_2cycle_alpha_compare_next_pixel(void) {
    an input where it can't affect the result (C with A = B) draws.
    History: until 3d-4a the cases were TEX0 in cycle 1, TEX0 in cycle 2 and
    TEX1 alpha (D) in cycle 2; 2-cycle textures draw from 3d-4a on (tests
-   "test_rdp_tex2_*"), so they are now the LOD fraction as RGB C in cycle 1
-   and in cycle 2 and as alpha C in cycle 2, still not drawn (3d-4b). */
+   "test_rdp_tex2_*"), so they became the LOD fraction as RGB C in cycle 1
+   and in cycle 2 and as alpha C in cycle 2. Every 2-cycle texture input
+   draws from 3d-4b on (tests "test_rdp_lod2_*"), so the same three cases
+   now also enable Z compare (case 0, 2: bit 4) or Z update (case 1: bit 5),
+   not drawn for the Z; case 3 (harmless, no Z) still draws. */
 static void test_rdp_2cycle_not_yet(void) {
     unsigned plain[8] = { 15, 15, 31, 3, 7, 7, 7, 6 }, tex0[8] = { 3, 15, 13, 3, 7, 7, 7, 6 } /* (PRIM - 0) * LOD + PRIM */;
     unsigned tex1a[8] = { 15, 15, 31, 7, 6, 7, 0, 7 } /* alpha 1 * LOD */, harmless[8] = { 3, 3, 1, 3, 7, 7, 7, 6 };
     const unsigned *cases[4][2] = { { tex0, plain }, { plain, tex0 }, { plain, tex1a }, { harmless, harmless } };
     for (unsigned i = 0; i < 4; i++) {
-        uint64_t c[3] = { PASS_OM2, c_combine2(cases[i][0], cases[i][1]), c_prim(0x123456FFu, 0) };
+        uint64_t zb = i == 3 ? 0 : i == 1 ? 1u << 5 : 1u << 4;
+        uint64_t c[3] = { PASS_OM2 | zb, c_combine2(cases[i][0], cases[i][1]), c_prim(0x123456FFu, 0) };
         pipe_run(3, c, 3, 0, 0, 2 << 2, 1 << 2, 0);
         CHECK_EQ(rdp.not_drawn, i == 3 ? 0u : 1u);
         CHECK_EQ(px32(0, 0) != 0, i == 3);
@@ -2262,7 +2266,9 @@ static void test_rdp_tex_rect_position(void) {
    are not drawn yet; case 5 was already 2-cycle. From 3d-4a 2-cycle
    textures draw without LOD (tests "test_rdp_tex2_*"), so cases 0 and 1
    became sharpen and detail with LOD (bits 48), and case 5 (2-cycle TEX0)
-   became 2-cycle TEX0 with Z compare (bit 4). */
+   became 2-cycle TEX0 with Z compare (bit 4). From 3d-4b every 2-cycle
+   texture mode draws (tests "test_rdp_lod2_*"), so cases 0-4 also enable Z
+   compare, not drawn for the Z. */
 static void test_rdp_tex_rect_modes_not_yet(void) {
     reset();
     uint64_t r[2];
@@ -2279,7 +2285,7 @@ static void test_rdp_tex_rect_modes_not_yet(void) {
     const uint64_t flags[5] = { 1ull << 48 | 1ull << 49, 1ull << 48 | 1ull << 50, 1ull << 48 | 1ull << 50, 1ull << 48, 0 };
     for (unsigned k = 0; k < 6; k++) {
         reset();
-        uint64_t om = k < 5 ? (PASS_OM2 | 1ull << 43 | flags[k]) : PASS_OM2 | 1u << 4;
+        uint64_t om = k < 5 ? (PASS_OM2 | 1ull << 43 | flags[k] | 1u << 4) : PASS_OM2 | 1u << 4;
         unsigned ft[8] = { 15, 15, 31, 1, 7, 7, 7, 1 }, fl[8] = { 1, 8, 13, 7, 7, 7, 7, 1 }; /* TEX0; C = LOD fraction */
         uint64_t comb = k == 4 ? c_combine2(fl, fl) : c_combine2(ft, ft);
         uint64_t c3[6] = { om, comb, I8_TILE(0), r[0], r[1] };
@@ -3669,6 +3675,315 @@ static void test_rdp_tex2_convert_bilerp(void) {
     }
 }
 
+/* ---- step 3d-4b: texture LOD in 2-cycle -------------------------------------- */
+
+/* Model (angrylion tclod_2cycle / tclod_2cycle_next, NOT FROM THE WIKI
+   beyond L = 32 * 2^(N - base) and "TEX1: the tile after texture LOD, plus
+   one"): the LOD at a pixel is the larger difference between its
+   coordinate and the next pixel's (+d/dx along the span) or the next
+   line's (+d/dy, the low 15 bits of d/dy dropped); signals as in 1-cycle
+   (m_lod); tiles: TEX0 base + level (+1 with detail unless magnified),
+   TEX1 one more unless distant or magnified without sharpen (detail: one
+   more unless distant or magnified). */
+static int32_t m_rawd(const int32_t a[3], const int32_t b[3], int persp, int *clamp) {
+    int fa0, fa1, fb0, fb1;
+    int32_t as = m_raw(a[0], a[2], persp, &fa0), at = m_raw(a[1], a[2], persp, &fa1);
+    int32_t bs = m_raw(b[0], b[2], persp, &fb0), bt = m_raw(b[1], b[2], persp, &fb1);
+    *clamp |= fa0 || fa1 || fb0 || fb1;
+    int32_t ds = bs - as, dt = bt - at;
+    if (ds < 0) ds = -ds - 1;
+    if (dt < 0) dt = -dt - 1;
+    return ds > dt ? ds : dt;
+}
+static int32_t m_lodf(int32_t d) { return d >= 0x4000 ? (d & 0x7FFF) | 0x4000 : d; }
+static void m_sig(const MLod *m, int clamp, int32_t lod, unsigned *l, int *magnify, int *distant, int32_t *lf) {
+    *l = 0; *magnify = 0;
+    if (clamp || lod >= 0x4000) { *distant = 1; *lf = 0xFF; }
+    else if (lod < (int32_t)m->min_level || lod < 32) {
+        *magnify = 1; *distant = m->max_level == 0;
+        int32_t b = lod < (int32_t)m->min_level ? (int32_t)m->min_level : lod;
+        *lf = (!m->sharpen && !m->detail) ? (*distant ? 0xFF : 0) : (b * 8 | (m->sharpen ? 0x100 : 0));
+    } else {
+        uint32_t q = ((uint32_t)lod >> 5) & 0xFFu;
+        for (unsigned b = 1; b < 8; b++) if (q >> b & 1u) *l = b;
+        *distant = m->max_level ? (lod >= 0x2000 || *l >= m->max_level) : 1;
+        *lf = (!m->sharpen && !m->detail && *distant) ? 0xFF : ((lod * 8) >> *l) & 0xFF;
+    }
+    if (*distant) *l = m->max_level;
+}
+/* full 32-bit coordinates at pixel x of line y. The walker's line start
+   (3b; angrylion): for vertical edges the offset towards the pixel grid
+   applies to right-major triangles only (do_offset = !flip), adding
+   3/4 (d/de - d/dy) (high bits), then the low 10 bits are dropped; d/dy
+   differs from d/de only in these tests. */
+static int32_t m_diff(int32_t de, int32_t dy) {
+    int32_t a = (int32_t)((uint32_t)de & ~0x1FFu), b = (int32_t)((uint32_t)dy & ~0x1FFu);
+    return a - (a >> 2) - b + (b >> 2);
+}
+static void m_full_w(const int32_t v[3], const int32_t dx[3], const int32_t de[3], const int32_t dy[3], unsigned lft, int32_t xh,
+                     int32_t x, int32_t y, int32_t o[3]) {
+    for (int c = 0; c < 3; c++) {
+        uint32_t base = (uint32_t)v[c] + (uint32_t)de[c] * (uint32_t)(y - 1);
+        if (!lft) base = ((base & ~0x1FFu) + (uint32_t)m_diff(de[c], dy[c])) & ~0x3FFu;
+        else base &= ~0x3FFu;
+        o[c] = (int32_t)(base + (uint32_t)dx[c] * (uint32_t)(x - xh));
+    }
+}
+static void m_hi(const int32_t f[3], const int32_t add[3], int32_t o[3]) {
+    for (int c = 0; c < 3; c++) o[c] = (int32_t)((uint32_t)f[c] + (uint32_t)add[c]) >> 16;
+}
+static void m_lod2(const MLod *m, const int32_t f[3], const int32_t inc[3], const int32_t dy[3], int persp, unsigned *t1, unsigned *t2, int32_t *lf) {
+    int32_t z[3] = { 0, 0, 0 }, cur[3], nx[3], ny[3], dym[3];
+    for (int c = 0; c < 3; c++) dym[c] = (int32_t)((uint32_t)dy[c] & ~0x7FFFu);
+    m_hi(f, z, cur); m_hi(f, inc, nx); m_hi(f, dym, ny);
+    int clamp = 0;
+    int32_t da = m_rawd(cur, nx, persp, &clamp), db = m_rawd(cur, ny, persp, &clamp);
+    int32_t la = m_lodf(da), lod = m_lodf(db > la ? db : la);
+    if (clamp) lod = 0;
+    unsigned l; int mag, dist;
+    m_sig(m, clamp, lod, &l, &mag, &dist, lf);
+    if (!m->lod_en) { *t1 = m->prim_tile; *t2 = (m->prim_tile + 1) & 7u; return; }
+    if (!m->detail) {
+        *t1 = (m->prim_tile + l) & 7u;
+        *t2 = (dist || (!m->sharpen && mag)) ? *t1 : (*t1 + 1u) & 7u;
+    } else {
+        *t1 = (m->prim_tile + l + (mag ? 0u : 1u)) & 7u;
+        *t2 = (m->prim_tile + l + (!dist && !mag ? 2u : 1u)) & 7u;
+    }
+}
+/* At a span's end from the next line's start (tclod_2cycle_next): the
+   LOD fraction and the TEX0 tile from its +d/dy; the next-line sample's
+   tile (t3) from the larger of that and its +d/dx (the span's direction),
+   either position overflowing making it distant */
+static void m_lod2_next(const MLod *m, const int32_t f[3], const int32_t inc[3], const int32_t dy[3], int persp, unsigned *t1, unsigned *t3,
+                        int32_t *lf) {
+    int32_t z[3] = { 0, 0, 0 }, cur[3], ny[3], nx[3], dym[3];
+    for (int c = 0; c < 3; c++) dym[c] = (int32_t)((uint32_t)dy[c] & ~0x7FFFu);
+    m_hi(f, z, cur); m_hi(f, dym, ny); m_hi(f, inc, nx);
+    int clamp = 0;
+    int32_t lod = m_lodf(m_rawd(cur, ny, persp, &clamp));
+    if (clamp) lod = 0;
+    unsigned l; int mag, dist;
+    m_sig(m, clamp, lod, &l, &mag, &dist, lf);
+    *t1 = m->lod_en ? (m->prim_tile + l + (m->detail && !mag ? 1u : 0u)) & 7u : m->prim_tile;
+    int c2 = clamp;
+    int32_t dxd = m_rawd(cur, nx, persp, &c2);
+    if (!c2) lod = m_lodf(dxd > lod ? dxd : lod);
+    int32_t junk;
+    m_sig(m, c2, lod, &l, &mag, &dist, &junk);
+    *t3 = m->lod_en ? (m->prim_tile + l + (m->detail && !mag ? 1u : 0u)) & 7u : m->prim_tile;
+}
+static uint32_t lod2_blend_a; /* blend color alpha: the alpha compare threshold */
+static void lod2_tri_draw(const int32_t v[3], const int32_t dx[3], const int32_t de[3], const int32_t dy[3], uint64_t om, uint64_t cc,
+                          unsigned lft, int32_t xa, int32_t xb, int32_t n, uint32_t sc, unsigned prim_tile, unsigned max_level, unsigned min_level) {
+    uint64_t w[12];
+    int32_t major = lft ? xa : xb, minor = lft ? xb : xa;
+    tri_words(w, 0x0A, (int)lft, (1 + n) * 4, (1 + n) * 4, 1 << 2, PX(minor), 0, PX(major), 0, PX(minor), 0);
+    w[0] |= (uint64_t)prim_tile << 48 | (uint64_t)max_level << 51;
+    const int32_t v4[4] = { v[0], v[1], v[2], 0 }, dx4[4] = { dx[0], dx[1], dx[2], 0 }, de4[4] = { de[0], de[1], de[2], 0 },
+                  dy4[4] = { dy[0], dy[1], dy[2], 0 };
+    shade_words(w + 4, v4, dx4, de4, dy4);
+    uint64_t c[34];
+    tmem_lod_tiles(c);
+    c[16] = c_scissor(0, 0, sc << 2, TH << 2);
+    c[17] = om | 3ull << 42;
+    c[18] = cc;
+    c[19] = 0x3Aull << 56 | (uint64_t)min_level << 40;
+    c[20] = c_rgba(0x39, lod2_blend_a);
+    for (int i = 0; i < 12; i++) c[21 + i] = w[i];
+    tex_draw(c, 33);
+}
+
+/* Random 2-cycle triangles with LOD on/off, detail, sharpen, prim tile,
+   max/min level, left/right major, widths 1..12, the scissor's right edge
+   (cutting a right-major span's start), separate d/de and d/dy, affine and
+   perspective. Per pixel against the model, through 4 combiner set-ups:
+   cycle 1 TEX0 (tile 1), cycle 1 TEX1 (tile 2), the LOD fraction (cycle 1
+   C), and cycle 2 TEX1 = the next pixel's TEX0, whose tile is the next
+   pixel's LOD - or, at a span's end with the next line drawn and 3+
+   pixels with the scissor offset, from the next line's start (m_lod2_next).
+   Three more set-ups added after the 3d-4b mutation run: alpha compare on
+   cycle 1's TEX1 alpha and on the LOD fraction (the wiki's bug: the next
+   pixel's first cycle, so at a span's end the next-line sample's tile and
+   LOD), and the LOD fraction read in cycle 2 only; with runs of w near 0
+   so single positions overflow. */
+static void test_rdp_lod2_random(void) {
+    unsigned seen1 = 0, seen2 = 0, nlcases = 0, frac_mid = 0;
+    for (unsigned t = 0; t < 500; t++) {
+        MLod m = { rnd(t % 4 ? 8 : 32), rnd(8), rnd(8), t % 5 != 4, rnd(3) == 0, rnd(3) == 0 };
+        unsigned lft = rnd(2), persp = t % 6 == 5;
+        int32_t xa = 2, xb = 3 + (int32_t)rnd(12), n = 1 + (int32_t)rnd(5);
+        uint32_t sc = rnd(4) == 0 ? (uint32_t)xb - 1 - rnd(3) : TW - 1;
+        int32_t v[3], dx[3], de[3], dy[3];
+        int32_t scale = (int32_t)(1u << rnd(12));
+        for (int c = 0; c < 2; c++) {
+            v[c] = (int32_t)(rnd(0x400) << 16);
+            dx[c] = ((int32_t)rnd(0x200) - 0x100) * scale * 64;
+            de[c] = ((int32_t)rnd(0x200) - 0x100) * 4096;
+            dy[c] = ((int32_t)rnd(0x200) - 0x100) * scale * 64 + (int32_t)rnd(0x8000);
+        }
+        v[2] = (int32_t)((0x2000 + rnd(0x6000)) << 16);
+        dx[2] = ((int32_t)rnd(0x200) - 0x100) * 8192;
+        de[2] = ((int32_t)rnd(0x200) - 0x100) * 8192;
+        dy[2] = ((int32_t)rnd(0x200) - 0x100) * 8192 + (int32_t)rnd(0x8000);
+        if (persp && t % 12 == 11) { /* w near 0: some positions over/underflow (distant) */
+            v[2] = (int32_t)(rnd(0x200) << 16);
+            dx[2] = ((int32_t)rnd(0x80) - 0x40) * 65536;
+            dy[2] = ((int32_t)rnd(0x400) - 0x200) * 65536;
+            de[2] = dy[2] + ((int32_t)rnd(0x40) - 0x20) * 65536;
+        }
+        uint64_t om = PASS_OM2 | (uint64_t)m.lod_en << 48 | (uint64_t)m.sharpen << 49 | (uint64_t)m.detail << 50 | (uint64_t)persp << 51;
+        int32_t xh = lft ? xa : xb, inc = lft ? 1 : -1;
+        const int32_t incv[3] = { inc * dx[0], inc * dx[1], inc * dx[2] };
+        unsigned bad = 0;
+        for (unsigned pass = 0; pass < 7; pass++) {
+            unsigned f0[8] = { 15, 15, 31, 1, 7, 7, 7, 1 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+            if (pass == 1) { f0[3] = 2; f0[7] = 2; }
+            if (pass == 2) { f0[0] = 6; f0[1] = 8; f0[2] = 13; f0[3] = 7; } /* (1 - 0) * LOD + 0 */
+            if (pass == 3) { f1[3] = 2; f1[7] = 2; }
+            if (pass == 4) f0[7] = 2;                                        /* alpha TEX1: alpha compare */
+            if (pass == 5) { f0[4] = 6; f0[5] = 7; f0[6] = 0; f0[7] = 7; }   /* alpha 1 * LOD: alpha compare */
+            if (pass == 6) { f1[0] = 6; f1[1] = 8; f1[2] = 13; f1[3] = 7; }  /* LOD in cycle 2 only */
+            uint32_t th = pass == 4 ? 14 + 28 * rnd(8) : rnd(256);
+            uint64_t omp = om | (pass == 4 || pass == 5 ? (uint64_t)OM_ALPHA_COMPARE : 0);
+            reset();
+            lod2_blend_a = th;
+            lod2_tri_draw(v, dx, de, dy, omp, c_combine2(f0, f1), lft, xa, xb, n, sc, m.prim_tile, m.max_level, m.min_level);
+            for (int32_t y = 0; y < 8; y++)
+                for (int32_t x = 0; x < 16; x++) {
+                    uint32_t want = 0;
+                    if (y >= 1 && y <= n && x >= xa && x < xb && x < (int32_t)sc) {
+                        int32_t f[3];
+                        unsigned t1, t2; int32_t lf;
+                        m_full_w(v, dx, de, dy, lft, xh, x, y, f);
+                        m_lod2(&m, f, incv, dy, (int)persp, &t1, &t2, &lf);
+                        uint32_t val;
+                        val = 0;
+                        int drawn = 1;
+                        if (pass == 0 || pass == 4 || pass == 5) { val = (t1 + 1) * 28; seen1 |= 1u << t1; }
+                        else if (pass == 1) { val = (t2 + 1) * 28; seen2 |= 1u << t2; }
+                        else if (pass == 2 || pass == 6) { val = (uint32_t)m_c9(lf); frac_mid += lf > 0 && lf < 0xFF; }
+                        if (pass >= 3 && pass <= 5) {
+                            /* the span's last pixel and the length class */
+                            /* left-major spans end at the uncovered pixel min(xb,
+                               scissor) (3d-3b), so a drawn pixel is never their
+                               last; right-major spans end at xa, starting one
+                               before the major edge xb or the scissor */
+                            int32_t hi = xb < (int32_t)sc ? xb : (int32_t)sc;
+                            int32_t last = lft ? hi : xa;
+                            int32_t length = lft ? hi - xa : hi - 1 - xa, scd = lft ? 0 : xb - (hi - 1);
+                            /* the next pixel: its TEX0 tile (cycle 2 TEX1); its
+                               TEX1 tile and LOD fraction (its first cycle: the
+                               alpha compare value) */
+                            unsigned nt1, nt2;
+                            int32_t nlf;
+                            int32_t fn[3];
+                            if (x == last && y < n && length + scd >= 3) {
+                                m_full_w(v, dx, de, dy, lft, xh, xh, y + 1, fn);
+                                m_lod2_next(&m, fn, incv, dy, (int)persp, &nt1, &nt2, &nlf);
+                                nlcases += pass == 3;
+                            } else {
+                                m_full_w(v, dx, de, dy, lft, xh, x + inc, y, fn);
+                                m_lod2(&m, fn, incv, dy, (int)persp, &nt1, &nt2, &nlf);
+                            }
+                            if (pass == 3) val = (nt1 + 1) * 28;
+                            else {
+                                int32_t ac = pass == 4 ? (int32_t)(nt2 + 1) * 28 : m_c9(nlf);
+                                if (ac == 0xFF) ac = 0x100;
+                                if (ac < (int32_t)th) drawn = 0;
+                            }
+                        }
+                        want = drawn ? val * 0x01010100u | 0xE0u : 0;
+                    }
+                    bad += px32((unsigned)x, (unsigned)y) != want;
+                }
+            if (bad) { printf("    lod2 %u pass %u: lft %u xb %d n %d sc %u persp %u lod_en %u det %u sharp %u min %u max %u: %u bad\n",
+                              t, pass, lft, xb, n, sc, persp, m.lod_en, m.detail, m.sharpen, m.min_level, m.max_level, bad); bad = 0; CHECK_EQ(1, 0); }
+            CHECK_EQ(rdp.not_drawn, 0);
+        }
+    }
+    printf("    lod2: tiles seen %02x / %02x, %u next-line ends, %u fractions strictly between\n", seen1, seen2, nlcases, frac_mid);
+    CHECK_EQ(seen1, 0xFFu);
+    CHECK_EQ(seen2, 0xFFu);
+    CHECK_EQ(nlcases > 100, 1);
+    CHECK_EQ(frac_mid > 500, 1);
+}
+
+/* Hand values, 2-cycle (wiki: L = 32 * 2^(N - base); TEX1 "after texture
+   LOD ... plus one"; the d/dy part, distant and magnified TEX1 tiles, and
+   detail from angrylion, NOT FROM THE WIKI): base tile 2, a left-major
+   triangle stepping s by kx texels per pixel and ky per line (d/dy), read
+   at pixel (5, 1):
+   - kx 2: TEX0 tile 3, TEX1 4, fraction 0;
+   - kx 1, ky 4 (the larger: 128): 4, 5;
+   - kx 3 (96): 3, 4, fraction 128;
+   - kx 1/2 (16, magnified): 2, 2 (no sharpen), fraction 0;
+   - the same with sharpen: 2, 3;
+   - kx 16 with maximum level 2 (distant): 4, 4, fraction 0xFF;
+   - detail, kx 4: 5, 6; detail magnified (kx 1/2): 2, 3, fraction
+     16 * 8 = 128. */
+static void test_rdp_lod2_hand(void) {
+    static const struct { int32_t kx64, ky64; unsigned max_level, sharpen, detail, t1, t2; int32_t lf; } cs[] = {
+        { 128, 0, 7, 0, 0, 3, 4, 0 }, { 64, 256, 7, 0, 0, 4, 5, 0 }, { 192, 0, 7, 0, 0, 3, 4, 128 }, { 32, 0, 7, 0, 0, 2, 2, 0 },
+        { 32, 0, 7, 1, 0, 2, 3, -1 }, { 1024, 0, 2, 0, 0, 4, 4, 0xFF }, { 256, 0, 7, 0, 1, 5, 6, 0 }, { 32, 0, 7, 0, 1, 2, 3, 128 },
+    };
+    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+        const int32_t v[3] = { 0, 0, 0x4000 << 16 }, dx[3] = { cs[i].kx64 << 15, 0, 0 }, de[3] = { 0, 0, 0 }, dy[3] = { cs[i].ky64 << 15, 0, 0 };
+        uint64_t om = PASS_OM2 | 1ull << 48 | (uint64_t)cs[i].sharpen << 49 | (uint64_t)cs[i].detail << 50;
+        for (unsigned pass = 0; pass < 3; pass++) {
+            if (pass == 2 && cs[i].lf < 0) continue;
+            unsigned f0[8] = { 15, 15, 31, pass ? 2 : 1, 7, 7, 7, 1 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+            if (pass == 2) { f0[0] = 6; f0[1] = 8; f0[2] = 13; f0[3] = 7; }
+            reset();
+            lod2_tri_draw(v, dx, de, dy, om, c_combine2(f0, f1), 1, 2, 13, 3, TW - 1, 2, cs[i].max_level, 0);
+            uint32_t want = pass == 2 ? (uint32_t)cs[i].lf : ((pass ? cs[i].t2 : cs[i].t1) + 1) * 28;
+            if (red(5, 1) != want) printf("    lod2_hand case %u pass %u: %u, want %u\n", i, pass, red(5, 1), want);
+            CHECK_EQ(red(5, 1), want);
+        }
+    }
+}
+
+/* Single-position overflow in 2-cycle LOD (angrylion: any of the
+   positions over/underflowing the divide makes the LOD distant; NOT FROM
+   THE WIKI). Perspective, s = t = 0 everywhere, so every in-range
+   coordinate is 0 and the LOD would be 0 (magnified, base tile 2,
+   fraction 0) without the clamp; distant: tile 2 + maximum level, fraction
+   0xFF. w <= 0 at exactly one position (raw value 0, flagged):
+   A. the next line's (+d/dy) only: w 0x1000 everywhere, d/dy -0x1000
+      (left-major: no line-start offset), max level 7: tile 1, 0xFF;
+   B. the pixel's own only: w 0 at x 5 rising 0x1000 per pixel, d/dy
+      +0x1000, read at (5, 1): tile 1, 0xFF;
+   C. at a span's end, the next line's start + d/dx only (feeds the
+      next-line sample's tile, seen through the alpha compare bug):
+      right-major 2..9, w 0x80 + 0x100 (x - 10) + 0x80 (y - 1) (d/dy =
+      d/de: no offset), so the next line's start has w 0x100, +d/dx (x 9)
+      0, +d/dy 0x180; max level 3: tile 5 (alpha 168 >= threshold 100,
+      drawn) - unclamped tile 2 (84) would reject (2, 1). */
+static void test_rdp_lod2_clamps(void) {
+    for (unsigned k = 0; k < 2; k++) {
+        const int32_t v[3] = { 0, 0, k ? -0x3000 * 65536 : 0x1000 * 65536 }, dx[3] = { 0, 0, k ? 0x1000 * 65536 : 0 }, de[3] = { 0, 0, 0 },
+                      dy[3] = { 0, 0, k ? 0x1000 * 65536 : -0x1000 * 65536 };
+        for (unsigned pass = 0; pass < 2; pass++) {
+            unsigned f0[8] = { 15, 15, 31, 1, 7, 7, 7, 1 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+            if (pass) { f0[0] = 6; f0[1] = 8; f0[2] = 13; f0[3] = 7; }
+            reset();
+            lod2_blend_a = 0;
+            lod2_tri_draw(v, dx, de, dy, PASS_OM2 | 1ull << 48 | 1ull << 51, c_combine2(f0, f1), 1, 2, 13, 3, TW - 1, 2, 7, 0);
+            uint32_t want = pass ? 0xFFu : 2u * 28;
+            if (red(5, 1) != want) printf("    lod2_clamps %c pass %u: %u want %u\n", 'A' + k, pass, red(5, 1), want);
+            CHECK_EQ(red(5, 1), want);
+        }
+    }
+    const int32_t v[3] = { 0, 0, 0x80 * 65536 }, dx[3] = { 0, 0, 0x100 * 65536 }, de[3] = { 0, 0, 0x80 * 65536 }, dy[3] = { 0, 0, 0x80 * 65536 };
+    unsigned f0[8] = { 15, 15, 31, 1, 7, 7, 7, 2 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+    reset();
+    lod2_blend_a = 100;
+    lod2_tri_draw(v, dx, de, dy, PASS_OM2 | 1ull << 48 | 1ull << 51 | OM_ALPHA_COMPARE, c_combine2(f0, f1), 0, 2, 10, 3, TW - 1, 2, 3, 0);
+    lod2_blend_a = 0;
+    if (px32(2, 1) == 0) printf("    lod2_clamps C: (2,1) rejected\n");
+    CHECK_EQ(px32(2, 1) != 0, 1);
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -3753,4 +4068,7 @@ void run_rdp_tests(void) {
     RUN(test_rdp_tex2_span_end);
     RUN(test_rdp_tex2_filters);
     RUN(test_rdp_tex2_convert_bilerp);
+    RUN(test_rdp_lod2_random);
+    RUN(test_rdp_lod2_hand);
+    RUN(test_rdp_lod2_clamps);
 }

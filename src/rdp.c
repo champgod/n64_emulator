@@ -120,6 +120,7 @@ typedef struct Derivs {
     int32_t drdy, dgdy, dbdy, dady;   /* d/dy for coverage correction */
     int32_t dzpix;
     int32_t ds, dt, dw;               /* texture coordinates d/dx along a span */
+    int32_t dsdy, dtdy, dwdy;         /* texture coordinates d/dy (2-cycle LOD; low 15 bits dropped, angrylion) */
 } Derivs;
 
 static int32_t normalize_dzpix(int32_t sum) {
@@ -162,6 +163,7 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
     int32_t dsde = join(e, 32, 36, 1), dtde = join(e, 32, 36, 0), dwde = join(e, 33, 37, 1);
     int32_t dsdy = join(e, 34, 38, 1), dtdy = join(e, 34, 38, 0), dwdy = join(e, 35, 39, 1);
     dv->ds = dsdx & ~0x1F; dv->dt = dtdx & ~0x1F; dv->dw = dwdx & ~0x1F;
+    dv->dsdy = dsdy & ~0x7FFF; dv->dtdy = dtdy & ~0x7FFF; dv->dwdy = dwdy & ~0x7FFF;
 
     dv->dr = drdx & ~0x1F; dv->dg = dgdx & ~0x1F; dv->db = dbdx & ~0x1F; dv->da = dadx & ~0x1F; dv->dz = dzdx;
     dv->drdy = sext((uint32_t)(drdy >> 14), 13); dv->dgdy = sext((uint32_t)(dgdy >> 14), 13);
@@ -833,12 +835,13 @@ static void tc_div_raw(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32_t 
    "distant"; which pixels depends on the position in the span (near the
    end: one behind, or the next line's start); the fraction and tile rules
    below. */
-static int32_t lod_4x17(int32_t scurr, int32_t snext, int32_t tcurr, int32_t tnext) {
+static int32_t lod_4x17(int32_t scurr, int32_t snext, int32_t tcurr, int32_t tnext, int32_t previous) {
     int32_t ds = ((snext & 0x1FFFF) ^ 0x10000) - 0x10000 - (((scurr & 0x1FFFF) ^ 0x10000) - 0x10000);
     if (ds & 0x20000) ds = ~ds & 0x1FFFF;
     int32_t dt = ((tnext & 0x1FFFF) ^ 0x10000) - 0x10000 - (((tcurr & 0x1FFFF) ^ 0x10000) - 0x10000);
     if (dt & 0x20000) dt = ~dt & 0x1FFFF;
     int32_t d = ds > dt ? ds : dt;
+    if (previous > d) d = previous; /* 2-cycle: the larger of two pairs */
     int32_t lod = d & 0x7FFF;
     if (d & 0x1C000) lod |= 0x4000;
     return lod;
@@ -866,7 +869,7 @@ static void lod_signals(const Rdp *rdp, int lodclamp, int32_t lod, unsigned *l_t
    and, with tex_lod_en, the tile */
 static void lod_apply(const Rdp *rdp, int32_t ns, int32_t nt, int32_t fs, int32_t ft, unsigned prim_tile, unsigned *tile, int32_t *lf) {
     int lodclamp = ((fs | ft | ns | nt) & 0x60000) != 0;
-    int32_t lod = lodclamp ? 0 : lod_4x17(ns, fs, nt, ft);
+    int32_t lod = lodclamp ? 0 : lod_4x17(ns, fs, nt, ft, 0);
     unsigned l_tile; int magnify, distant;
     lod_signals(rdp, lodclamp, lod, &l_tile, &magnify, &distant, lf);
     if ((rdp->other_modes >> 48) & 1u) {
@@ -874,6 +877,66 @@ static void lod_apply(const Rdp *rdp, int32_t ns, int32_t nt, int32_t fs, int32_
         unsigned detail = (unsigned)((rdp->other_modes >> 50) & 1u);
         *tile = (prim_tile + l_tile + (detail && !magnify ? 1u : 0u)) & 7u;
     }
+}
+/* 2-cycle LOD (angrylion tclod_2cycle, NOT FROM THE WIKI): from the
+   pixel's coordinate against the next pixel's (+d/dx) and the next line's
+   (+d/dy), the larger difference; tiles: without detail, TEX0 base + level
+   and TEX1 one further unless distant or magnified (without sharpen);
+   with detail, TEX0 one further when not magnified and TEX1 one beyond
+   that when neither distant nor magnified. (s, t, w): the pixel's full
+   coordinates; (rs, rt) its raw divided ones. */
+static void lod2_tiles(const Rdp *rdp, unsigned l_tile, int magnify, int distant, unsigned prim_tile, unsigned *t1, unsigned *t2) {
+    uint64_t om = rdp->other_modes;
+    if (distant) l_tile = rdp->max_level;
+    if (!((om >> 50) & 1u)) {
+        *t1 = (prim_tile + l_tile) & 7u;
+        *t2 = (distant || (!((om >> 49) & 1u) && magnify)) ? *t1 : (*t1 + 1u) & 7u;
+    } else {
+        *t1 = (prim_tile + l_tile + (magnify ? 0u : 1u)) & 7u;
+        *t2 = (prim_tile + l_tile + (!distant && !magnify ? 2u : 1u)) & 7u;
+    }
+}
+static void lod2_pixel(Rdp *rdp, const Derivs *dv, int32_t s, int32_t t, int32_t w, int32_t rs, int32_t rt, int32_t dsinc, int32_t dtinc,
+                       int32_t dwinc, unsigned prim_tile, unsigned *t1, unsigned *t2, int32_t *lf) {
+    int32_t ns, nt, ys, yt;
+    tc_div_raw(rdp, (int32_t)((uint32_t)s + (uint32_t)dsinc) >> 16, (int32_t)((uint32_t)t + (uint32_t)dtinc) >> 16,
+               (int32_t)((uint32_t)w + (uint32_t)dwinc) >> 16, &ns, &nt);
+    tc_div_raw(rdp, (int32_t)((uint32_t)s + (uint32_t)dv->dsdy) >> 16, (int32_t)((uint32_t)t + (uint32_t)dv->dtdy) >> 16,
+               (int32_t)((uint32_t)w + (uint32_t)dv->dwdy) >> 16, &ys, &yt);
+    int lodclamp = ((rs | rt | ns | nt | ys | yt) & 0x60000) != 0;
+    int32_t lod = 0;
+    if (!lodclamp) lod = lod_4x17(rs, ys, rt, yt, lod_4x17(rs, ns, rt, nt, 0));
+    unsigned l_tile; int magnify, distant;
+    lod_signals(rdp, lodclamp, lod, &l_tile, &magnify, &distant, lf);
+    if ((rdp->other_modes >> 48) & 1u) lod2_tiles(rdp, l_tile, magnify, distant, prim_tile, t1, t2);
+}
+/* 2-cycle LOD at a span's end when the next line's start is sampled
+   (angrylion tclod_2cycle_next): the LOD fraction and TEX0's tile from
+   the next line's start against its +d/dy; the next-line sample's tile
+   from the larger of that and its +d/dx. (rs2, rt2): the next line's start
+   divided. */
+static void lod2_next(Rdp *rdp, const Derivs *dv, const RdpSpan *nl, int32_t rs2, int32_t rt2, int32_t dsinc, int32_t dtinc, int32_t dwinc,
+                      unsigned prim_tile, unsigned *t1, unsigned *t3, int32_t *lf) {
+    uint64_t om = rdp->other_modes;
+    int32_t ys, yt;
+    tc_div_raw(rdp, (int32_t)((uint32_t)nl->s + (uint32_t)dv->dsdy) >> 16, (int32_t)((uint32_t)nl->t + (uint32_t)dv->dtdy) >> 16,
+               (int32_t)((uint32_t)nl->w + (uint32_t)dv->dwdy) >> 16, &ys, &yt);
+    int lodclamp = ((rs2 | rt2 | ys | yt) & 0x60000) != 0;
+    int32_t lod = lodclamp ? 0 : lod_4x17(rs2, ys, rt2, yt, 0);
+    unsigned l_tile; int magnify, distant;
+    lod_signals(rdp, lodclamp, lod, &l_tile, &magnify, &distant, lf);
+    if (!((om >> 48) & 1u)) return;
+    unsigned detail = (unsigned)((om >> 50) & 1u);
+    if (distant) l_tile = rdp->max_level;
+    *t1 = (prim_tile + l_tile + (detail && !magnify ? 1u : 0u)) & 7u;
+    int32_t ns, nt, dummy;
+    tc_div_raw(rdp, (int32_t)((uint32_t)nl->s + (uint32_t)dsinc) >> 16, (int32_t)((uint32_t)nl->t + (uint32_t)dtinc) >> 16,
+               (int32_t)((uint32_t)nl->w + (uint32_t)dwinc) >> 16, &ns, &nt);
+    lodclamp = lodclamp || ((ns | nt) & 0x60000);
+    if (!lodclamp) lod = lod_4x17(rs2, ns, rt2, nt, lod);
+    lod_signals(rdp, lodclamp, lod, &l_tile, &magnify, &distant, &dummy);
+    if (distant) l_tile = rdp->max_level;
+    *t3 = (prim_tile + l_tile + (detail && !magnify ? 1u : 0u)) & 7u;
 }
 static void tc_coord(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32_t *os, int32_t *ot) {
     tc_div_raw(rdp, s, t, w, os, ot);
@@ -1376,14 +1439,18 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
        the next line is drawn and the span has 3+ pixels with the scissor
        offset, the next pixel's TEX1 (read only by the overlapped cycle 1 of
        the pixel past the end: alpha compare, shade alpha) comes from the
-       next line's start, tile prim_tile, first-filter settings (angrylion
-       render_spans_2cycle_complete, NOT FROM THE WIKI). */
+       next line's start, tile prim_tile (with LOD: from lod2_next),
+       first-filter settings (angrylion render_spans_2cycle_complete, NOT
+       FROM THE WIKI). The LOD fraction moves with the samples: cycle 2 of
+       a pixel reads its own (3d-4b). */
     int tex = cc_uses_tex(f0) || cc_uses_tex(f1);
     int bl0 = (int)((rdp->other_modes >> 43) & 1u), bl1 = (int)((rdp->other_modes >> 42) & 1u);
     int conv = (int)((rdp->other_modes >> 41) & 1u);
     unsigned tile1 = rdp->prim_tile, tile2 = (rdp->prim_tile + 1u) & 7u, tile3 = rdp->prim_tile;
     int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
     RdpColor next0 = { 0, 0, 0, 0 }, next1 = { 0, 0, 0, 0 };
+    int dolod = ((rdp->other_modes >> 48) & 1u) || cc_uses_lod(f0) || cc_uses_lod(f1);
+    int32_t prelodfrac = 0;
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
@@ -1404,9 +1471,11 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
         const RdpSpan *nl = (i + 1 < RDP_SPANS && rdp->span[i + 1].valid) ? &rdp->span[i + 1] : NULL;
         for (int32_t j = 0; j <= length; j++) {
             if (j == 0) { /* the first pixel's first cycle */
-                if (tex) {
-                    int32_t cs, ct;
-                    tc_coord(rdp, ts >> 16, tt >> 16, tw >> 16, &cs, &ct);
+                if (tex || dolod) {
+                    int32_t rs, rt;
+                    tc_div_raw(rdp, ts >> 16, tt >> 16, tw >> 16, &rs, &rt);
+                    if (dolod) lod2_pixel(rdp, dv, ts, tt, tw, rs, rt, dsinc, dtinc, dwinc, rdp->prim_tile, &tile1, &tile2, &rdp->lod_frac);
+                    int32_t cs = tc_sat(rs), ct = tc_sat(rt);
                     tex_sample(rdp, &rdp->texel0, cs, ct, tile1, bl0, NULL);
                     tex_sample(rdp, &rdp->texel1, cs, ct, tile2, bl1, conv ? &rdp->texel0 : NULL);
                 }
@@ -1417,14 +1486,19 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
             }
             ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc); tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc);
             tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc);
-            if (tex) { /* the next pixel's samples */
-                int32_t cs, ct;
-                tc_coord(rdp, ts >> 16, tt >> 16, tw >> 16, &cs, &ct);
-                tex_sample(rdp, &next0, cs, ct, tile1, bl0, NULL);
-                if (j < length || !nl || lodlength < 3) tex_sample(rdp, &next1, cs, ct, tile2, bl1, conv ? &next0 : NULL);
-                else {
-                    tc_coord(rdp, nl->s >> 16, nl->t >> 16, nl->w >> 16, &cs, &ct);
-                    tex_sample(rdp, &next1, cs, ct, tile3, bl0, NULL);
+            if (tex || dolod) { /* the next pixel's samples */
+                int32_t rs, rt;
+                tc_div_raw(rdp, ts >> 16, tt >> 16, tw >> 16, &rs, &rt);
+                if (j < length || !nl || lodlength < 3) {
+                    if (dolod) lod2_pixel(rdp, dv, ts, tt, tw, rs, rt, dsinc, dtinc, dwinc, rdp->prim_tile, &tile1, &tile2, &prelodfrac);
+                    tex_sample(rdp, &next0, tc_sat(rs), tc_sat(rt), tile1, bl0, NULL);
+                    tex_sample(rdp, &next1, tc_sat(rs), tc_sat(rt), tile2, bl1, conv ? &next0 : NULL);
+                } else {
+                    int32_t rs2, rt2;
+                    tc_div_raw(rdp, nl->s >> 16, nl->t >> 16, nl->w >> 16, &rs2, &rt2);
+                    if (dolod) lod2_next(rdp, dv, nl, rs2, rt2, dsinc, dtinc, dwinc, rdp->prim_tile, &tile1, &tile3, &prelodfrac);
+                    tex_sample(rdp, &next0, tc_sat(rs), tc_sat(rt), tile1, bl0, NULL);
+                    tex_sample(rdp, &next1, tc_sat(rs2), tc_sat(rt2), tile3, bl0, NULL);
                 }
                 /* second cycle: TEX0 is this pixel's TEX1, TEX1 the next pixel's TEX0 */
                 rdp->texel0 = rdp->texel1; rdp->texel1 = next0;
@@ -1451,7 +1525,7 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
             uint32_t ncvg;
             cvmask_info(j < length ? rdp->cvgbuf[x & 1023] : 0, &ncvg, &cvbit, &offx, &offy);
             shade_pixel(rdp, dv, rgba, ncvg, offx, offy);
-            if (tex) { rdp->texel0 = next0; rdp->texel1 = next1; }
+            if (tex || dolod) { rdp->texel0 = next0; rdp->texel1 = next1; rdp->lod_frac = prelodfrac; }
             cc_cycle0(rdp, f0, &p, adith, ncvg, &acalpha);
             if (wen) wen = alpha_compare(rdp, &p, acalpha);
             if (wen) {
@@ -1479,15 +1553,11 @@ static void render_fill(Rdp *rdp, int flip) {
 }
 
 /* What the 1-cycle pipeline cannot draw yet (later steps) */
-static int pipeline_supported(const Rdp *rdp, int two_cycle) {
+static int pipeline_supported(const Rdp *rdp) {
     uint64_t om = rdp->other_modes;
     if (rdp->ci_size != 2 && rdp->ci_size != 3) return 0;          /* 4/8-bit images */
     if ((om >> 4) & 3u) return 0;                                   /* Z compare/update */
-    if (two_cycle) { /* texture LOD in 2-cycle: a later step (3d-4b) */
-        if (((om >> 48) & 1u) || cc_uses_lod(cc_fields(rdp->combine, 1)) || cc_uses_lod(cc_fields(rdp->combine, 0))) return 0;
-        return 1;
-    }
-    return 1; /* 1-cycle: every texture mode (3d-3c) */
+    return 1; /* every texture mode, 1- and 2-cycle (3d-4b) */
 }
 
 static void draw_primitive(Rdp *rdp, const int32_t *e) {
@@ -1499,9 +1569,9 @@ static void draw_primitive(Rdp *rdp, const int32_t *e) {
     rdp->max_level = ((uint32_t)e[0] >> 19) & 7u;
     if (cycle == 3 && rdp->ci_size != 0)
         render_fill(rdp, flip);
-    else if (cycle == 0 && pipeline_supported(rdp, 0))
+    else if (cycle == 0 && pipeline_supported(rdp))
         render_1cycle(rdp, &dv, flip);
-    else if (cycle == 1 && pipeline_supported(rdp, 1))
+    else if (cycle == 1 && pipeline_supported(rdp))
         render_2cycle(rdp, &dv, flip);
     else
         rdp->not_drawn++;

@@ -28,6 +28,7 @@
  * Step 3d-3c: texture LOD in 1-cycle (tile selection, detail, sharpen, LOD fraction).
  * Step 3d-4a: textures in 2-cycle mode without LOD (per-cycle tiles and filters,
  * convert_one, the cycle-2 TEX0/TEX1 overlap).
+ * Step 3d-4b: texture LOD in 2-cycle (d/dx and d/dy, per-cycle tiles).
  * Every other drawing command, cycle type and feature (textures, Z, COPY,
  * 4/8-bit color images in 1/2-cycle) is parsed and counted in
  * not_drawn, not drawn yet (later steps); for triangles the edge walker still
