@@ -1256,3 +1256,45 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,453,192 checks, 0 failures.
 - nemu64-test: 46, unchanged (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3d-3b: perspective correction, textured triangles (2026-12-03)
+
+**What's in it:** persp_tex_en (other modes bit 51) in 1-cycle. The renderer now carries w (start, per-pixel step, scissor offset, and the next line's w for TEX1) alongside s and t. Textured triangles (s, t, w from the triangle's texture block) are now tested end to end. Before this step only rectangles were.
+
+**From the wiki:**
+- Bit 51 enables perspective correction.
+- The texture block's s, t, w are s10.21 at (xh, floor(yh)), with d/dx, d/de, d/dy.
+
+**From angrylion (tcoord.c tcdiv_persp, tcoord_init_lut, tclod_tcclamp; rasterizer.c), NOT FROM THE WIKI:**
+- The divide:
+  - w's low 15 bits are normalized, and the reciprocal is the hardware's 64-entry point/slope table interpolated linearly;
+  - coordinate = s·rcp >> (13 − shift);
+  - 16-bit overflow saturates to 0x7FFF / 0x8000, and w ≤ 0 gives 0x7FFF.
+- The result is within about 1% of s·0x8000/w and exact at powers of two: w = 0x4000 doubles s, and 0x7FFF gives rcp 2^13 exactly, so s is unchanged.
+- Texture rectangles have no w, so with perspective on every coordinate saturates.
+- The test model states the divide in its own form. A separate Python transcription of angrylion matched it on 851,968 cases (every 16-bit w with 13 s values).
+- The transcription's sign quirk (a product below −2^29 counts as positive overflow) can't be reached, because rcp ≤ 0x4000, so the model leaves it out.
+
+**Observed and pinned (consistent with 3d-2a):** a left-major span with an integer minor edge ends at the minor-edge pixel itself. That pixel is uncovered and not drawn (walker span lx = xb). So the last drawn pixel's TEX1 is the next pixel along, and the next-line rule shows only for right-major spans here, or with a fractional right edge.
+
+**Test history:** in `test_rdp_tex_rect_modes_not_yet`, flags[2] was perspective (bit 51). It is now LOD with detail (bits 48 and 50), still not drawn, with a history comment.
+
+**Corrections made before the tests counted:**
+- My hand value for w = 0x7FFF (texel 9) was wrong. The worked arithmetic gives rcp = 2^13, so the answer is texel 10. The test comment says so.
+- The random generators had left shifts of negative values (UBSan). Replaced with multiplication.
+
+**Tests:**
+- `persp_triangles`: 400 random triangles, with and without perspective. 16,000 pixels, 3,356 saturated, 1,142 with w ≤ 0. Each pixel's sampled texel is read back from a (u, v)-encoded RGBA16 texture.
+- `persp_hand`: 8 worked values.
+- `persp_rect`.
+- `persp_mutation_gaps`: right-major, left scissor, TEX1 in perspective including the next-line w, and w = 1 (the shift-14 doubling, seen through mask 10 with mirror).
+
+**Mutation check:**
+- First run: 22 mutants, 17 caught. Four survived: shift-14, w scissor offset, the next line's w, and the w step direction. One didn't compile.
+- Added `persp_mutation_gaps` and rewrote the non-compiling one; now 22 of 22 caught.
+- One mutant (the table shift) is counted through its test failure, because the sanitizer also stops it.
+
+**Results:**
+- Unit tests: 4,454,669 checks, 0 failures.
+- nemu64-test: 46, unchanged (cache only).
+- Dillon's: 26 of 26.

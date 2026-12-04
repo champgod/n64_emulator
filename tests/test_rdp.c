@@ -2249,7 +2249,9 @@ static void test_rdp_tex_rect_position(void) {
    History: until step 3d-2b flags[1] was TLUT (bit 47); TLUT draws from
    3d-2b on (tests "test_rdp_tlut_*"), so it is now detail texture (bit 50),
    still not drawn. Likewise flags[0] was bilinear (bit 45) until 3d-3a
-   (tests "test_rdp_bilerp_*"); it is now sharpen (bit 49). */
+   (tests "test_rdp_bilerp_*"); it is now sharpen (bit 49). flags[2] was
+   perspective (bit 51) until 3d-3b (tests "test_rdp_persp_*"); it is now
+   LOD with detail (bits 48 and 50). */
 static void test_rdp_tex_rect_modes_not_yet(void) {
     reset();
     uint64_t r[2];
@@ -2263,7 +2265,7 @@ static void test_rdp_tex_rect_modes_not_yet(void) {
     uint64_t cc[3] = { c_modes(2), r[0], r[1] };
     tex_draw(cc, 3);
     CHECK_EQ(rdp.not_drawn, 1);
-    const uint64_t flags[5] = { 1ull << 49, 1ull << 50, 1ull << 51, 1ull << 48, 0 };
+    const uint64_t flags[5] = { 1ull << 49, 1ull << 50, 1ull << 48 | 1ull << 50, 1ull << 48, 0 };
     for (unsigned k = 0; k < 6; k++) {
         reset();
         uint64_t om = k < 5 ? (PASS_OM | 1ull << 43 | flags[k]) : PASS_OM2;
@@ -2733,6 +2735,264 @@ static void test_rdp_bilerp_edges(void) {
     CHECK_EQ(differ > 20, 1);
 }
 
+/* ---- step 3d-3b: perspective correction, textured triangles ------------------ */
+
+/* Model of the perspective divide (NOT FROM THE WIKI: angrylion
+   tcdiv_persp + tclod_tcclamp, restated): w's low 15 bits normalized
+   (shift = 14 - the top set bit, at most 14), the reciprocal
+   point[m >> 8] + slope[m >> 8] * (m & 0xFF) / 256 by linear interpolation
+   in the hardware tables (m the 14 bits below the top bit; slopes stored as
+   0x400 - 1 - slope), coordinate = s * rcp >> (13 - shift), saturated to 16
+   bits; w <= 0 (as 16 bits signed) gives 0x7FFF. So w = 0x4000 (0.5)
+   doubles s exactly. A separate Python transcription of angrylion agrees
+   with this statement for every w and 13 s values each (851968 cases). */
+static const int32_t m_point[64] = {
+    0x4000, 0x3f04, 0x3e10, 0x3d22, 0x3c3c, 0x3b5d, 0x3a83, 0x39b1, 0x38e4, 0x381c, 0x375a, 0x369d, 0x35e5, 0x3532, 0x3483, 0x33d9,
+    0x3333, 0x3291, 0x31f4, 0x3159, 0x30c3, 0x3030, 0x2fa1, 0x2f15, 0x2e8c, 0x2e06, 0x2d83, 0x2d03, 0x2c86, 0x2c0b, 0x2b93, 0x2b1e,
+    0x2aab, 0x2a3a, 0x29cc, 0x2960, 0x28f6, 0x288e, 0x2828, 0x27c4, 0x2762, 0x2702, 0x26a4, 0x2648, 0x25ed, 0x2594, 0x253d, 0x24e7,
+    0x2492, 0x243f, 0x23ee, 0x239e, 0x234f, 0x2302, 0x22b6, 0x226c, 0x2222, 0x21da, 0x2193, 0x214d, 0x2108, 0x20c5, 0x2082, 0x2041 };
+static const int32_t m_slope[64] = {
+    0xf03, 0xf0b, 0xf11, 0xf19, 0xf20, 0xf25, 0xf2d, 0xf32, 0xf37, 0xf3d, 0xf42, 0xf47, 0xf4c, 0xf50, 0xf55, 0xf59,
+    0xf5d, 0xf62, 0xf64, 0xf69, 0xf6c, 0xf70, 0xf73, 0xf76, 0xf79, 0xf7c, 0xf7f, 0xf82, 0xf84, 0xf87, 0xf8a, 0xf8c,
+    0xf8e, 0xf91, 0xf93, 0xf95, 0xf97, 0xf99, 0xf9b, 0xf9d, 0xf9f, 0xfa1, 0xfa3, 0xfa4, 0xfa6, 0xfa8, 0xfa9, 0xfaa,
+    0xfac, 0xfae, 0xfaf, 0xfb0, 0xfb2, 0xfb3, 0xfb5, 0xfb5, 0xfb7, 0xfb8, 0xfb9, 0xfba, 0xfbc, 0xfbc, 0xfbe, 0xfbe };
+static int32_t m_s16(int32_t v) { return (int32_t)(int16_t)(uint16_t)((uint32_t)v & 0xFFFFu); }
+static int32_t m_persp(int32_t s, int32_t w) {
+    if (m_s16(w) <= 0) return 0x7FFF;
+    uint32_t w15 = (uint32_t)w & 0x7FFFu;
+    int32_t top = 0;
+    for (int32_t b = 0; b < 15; b++) if (w15 >> b & 1u) top = b;
+    int32_t shift = w15 ? 14 - top : 14;
+    int32_t m = (int32_t)((w15 << shift) & 0x3FFFu), idx = m >> 8, fr = m & 0xFF;
+    int32_t slope = (m_slope[idx] & 0x3FF) - 0x3FF;
+    int32_t rcp = (m_point[idx] + ((slope * fr * 4) >> 10)) & 0x7FFF;
+    int64_t prod = (int64_t)m_s16(s) * rcp;
+    int64_t v = shift < 14 ? prod >> (13 - shift) : prod * 2;
+    if (v > 32767) return 0x7FFF;
+    if (v < -32768) return 0x8000;
+    return (int32_t)(v & 0xFFFF);
+}
+/* An RGBA16 texture whose texel (u, v), 32 x 32, is (u, v, 1, 1): a pixel
+   shows which texel it sampled. Tile 0, line 8, clamped to 0..31. */
+static void tmem_uv16(void) {
+    for (uint32_t v = 0; v < 32; v++)
+        for (uint32_t u = 0; u < 32; u++) {
+            uint32_t a = m_taddr(0, 8, u, v, 16);
+            uint16_t h = (uint16_t)(u << 11 | v << 6 | 1u << 1 | 1u);
+            rdp.tmem[a] = (uint8_t)(h >> 8); rdp.tmem[a + 1] = (uint8_t)h;
+        }
+}
+static int32_t m_clamp31(int32_t c) { int32_t t = m_s16(c) >> 5; return t < 0 ? 0 : t > 31 ? 31 : t; }
+/* Draw the test_rdp_1cycle_shade triangle (lines 1-5, pixels 2..9) textured
+   (command 0x0A: edges + the texture block, wiki "Optional Texture
+   Properties", s t w at (xh, floor(yh)) s10.21, d/dx, d/de) with s, t, w
+   starting at v, stepping dx per pixel and de per line */
+static void persp_tri(const int32_t v[3], const int32_t dx[3], const int32_t de[3], uint64_t om) {
+    uint64_t w[12];
+    tri_words(w, 0x0A, 1, 6 << 2, 6 << 2, 1 << 2, PX(10), 0, PX(2), 0, PX(10), 0);
+    const int32_t v4[4] = { v[0], v[1], v[2], 0 }, dx4[4] = { dx[0], dx[1], dx[2], 0 }, de4[4] = { de[0], de[1], de[2], 0 };
+    shade_words(w + 4, v4, dx4, de4, de4);
+    uint64_t c[16] = { om | 1ull << 43, CC_TEX0, c_settile(0, 2, 8, 0, 0, 0), c_tilecmd(0x32, 0, 0, 31 << 2, 31 << 2, 0) };
+    for (int i = 0; i < 12; i++) c[4 + i] = w[i];
+    tex_draw(c, 16);
+}
+
+/* Wiki: persp_tex_en (bit 51) "enables perspective correction of texture
+   coordinates": the texture coordinate is s / w, t / w with w the
+   interpolated perspective scale (s10.21 like s, t). Random triangles,
+   s, t, w varying across x and y, w from 1/16 to 1 and some <= 0;
+   coordinates that overflow 16 bits saturate. Without bit 51 the same
+   triangles sample s, t directly. Each pixel's sampled texel is read back
+   from the (u, v) texture. */
+static void test_rdp_persp_triangles(void) {
+    unsigned sat = 0, carry = 0, checked = 0;
+    for (unsigned t = 0; t < 400; t++) {
+        unsigned persp = t % 4 != 3;
+        int32_t v[3], dx[3], de[3];
+        for (int c = 0; c < 2; c++) {
+            v[c] = (int32_t)rnd(t % 5 == 0 ? 0x8000 : 0x1000) - 0x200;  /* s10.5 integer part: -16 .. 112 texels, sometimes far */
+            v[c] = (int32_t)((uint32_t)v[c] << 16) + (int32_t)rnd(0x10000);
+            dx[c] = ((int32_t)rnd(0x2000) - 0x1000) * 1024;
+            de[c] = ((int32_t)rnd(0x2000) - 0x1000) * 1024;
+        }
+        v[2] = (int32_t)((0x800 + rnd(0x7800)) << 16);                 /* w 1/16 .. 1 */
+        if (t % 7 == 0) v[2] = (int32_t)(rnd(0x400) << 16);            /* near 0 */
+        if (t % 11 == 0) v[2] = (int32_t)((0x8000 + rnd(0x8000)) << 16); /* negative */
+        dx[2] = ((int32_t)rnd(0x400) - 0x200) * 4096;
+        de[2] = ((int32_t)rnd(0x400) - 0x200) * 4096;
+        reset();
+        tmem_uv16();
+        persp_tri(v, dx, de, PASS_OM | (uint64_t)persp << 51);
+        unsigned bad = 0;
+        for (unsigned y = 0; y < 7; y++)
+            for (unsigned x = 0; x < 12; x++) {
+                uint32_t want = 0;
+                if (y >= 1 && y <= 5 && x >= 2 && x <= 9) {
+                    int32_t val[3];
+                    for (int c = 0; c < 3; c++)
+                        val[c] = (int32_t)((uint32_t)v[c] + (uint32_t)dx[c] * (x - 2) + (uint32_t)de[c] * (y - 1)) >> 16;
+                    int32_t cs = val[0], ct = val[1];
+                    if (persp) {
+                        cs = m_persp(val[0], val[2]); ct = m_persp(val[1], val[2]);
+                        sat += cs == 0x7FFF || cs == 0x8000;
+                        carry += m_s16(val[2]) <= 0;
+                    }
+                    int32_t u = m_clamp31(cs), vv = m_clamp31(ct);
+                    want = (uint32_t)rep5m((uint32_t)u) << 24 | (uint32_t)rep5m((uint32_t)vv) << 16 | (uint32_t)rep5m(1) << 8 | 0xE0u;
+                    checked++;
+                }
+                bad += px32(x, y) != want;
+            }
+        if (bad) printf("    persp_tri %u: persp %u w %08x: %u bad\n", t, persp, (uint32_t)v[2], bad);
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(rdp.not_drawn, 0);
+    }
+    printf("    persp: %u pixels, %u saturated, %u with w <= 0\n", checked, sat, carry);
+    CHECK_EQ(sat > 200 && carry > 200, 1);
+}
+
+/* Hand values: w = 0x4000 (0.5) doubles s exactly, 0x2000 quadruples, w
+   0x7FFF leaves s exactly: shift 0, m = 0x3FFF (index 63, fraction 0xFF),
+   slope 0x3BE - 0x3FF = -65, rcp = 0x2041 + (-65 * 255 * 4 >> 10) = 8257 -
+   65 = 8192 = 2^13 (s = 320 stays texel 10, 352 texel 11; my first guess,
+   texel 9, assumed a reciprocal below 2^13 and was wrong before this test
+   ran: corrected by the arithmetic above and the Python transcription);
+   w = 0 or negative saturates to 0x7FFF (texel 31
+   after clamping), as does an overflow (s = 20000 / 0x1000); a negative
+   overflow to 0x8000 (texel 0). Constant s, t, w over the triangle. */
+static void test_rdp_persp_hand(void) {
+    static const struct { int32_t s, w; int32_t texel; } cs[] = {
+        { 160, 0x4000, 10 }, { 64, 0x2000, 8 }, { 320, 0x7FFF, 10 }, { 320, 0, 31 }, { 320, 0x9000, 31 },
+        { 20000, 0x1000, 31 }, { -20000, 0x1000, 0 }, { 352, 0x7FFF, 11 },
+    };
+    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+        const int32_t v[3] = { cs[i].s * 65536, 5 << 21, (int32_t)((uint32_t)cs[i].w << 16) }, z[3] = { 0, 0, 0 };
+        reset();
+        tmem_uv16();
+        persp_tri(v, z, z, PASS_OM | 1ull << 51);
+        if ((int32_t)(red(5, 3) >> 3) != cs[i].texel) printf("    persp_hand case %u: texel %u\n", i, red(5, 3) >> 3);
+        CHECK_EQ(red(5, 3) >> 3, (unsigned)cs[i].texel);
+        CHECK_EQ(m_clamp31(m_persp(cs[i].s, cs[i].w)), cs[i].texel); /* the model agrees */
+    }
+}
+
+/* Texture rectangles have no w: with perspective on, w = 0 and every
+   coordinate saturates (angrylion, NOT FROM THE WIKI; the SDK turns
+   perspective off for rectangles): every pixel samples texel (31, 31). */
+static void test_rdp_persp_rect(void) {
+    reset();
+    tmem_uv16();
+    uint64_t r[2];
+    c_texrect(r, 0, 0, 0, 4 << 2, 2 << 2, 0, 0, 0, 1 << 10, 1 << 10);
+    uint64_t c[6] = { PASS_OM | 1ull << 43 | 1ull << 51, CC_TEX0, c_settile(0, 2, 8, 0, 0, 0), c_tilecmd(0x32, 0, 0, 31 << 2, 31 << 2, 0), r[0], r[1] };
+    tex_draw(c, 6);
+    for (uint32_t x = 0; x < 4; x++) CHECK_EQ(px32(x, 1), (uint32_t)rep5m(31) << 24 | (uint32_t)rep5m(31) << 16 | (uint32_t)rep5m(1) << 8 | 0xE0u);
+    c[0] = PASS_OM | 1ull << 43;
+    tex_draw(c, 6);
+    for (uint32_t x = 0; x < 4; x++) CHECK_EQ(red(x, 1) >> 3, x);
+}
+
+/* A textured triangle with vertical edges at xa and xb (pixels xa..xb-1),
+   lines 1..n, left- or right-major (the major edge, where s t w start, at
+   xa or xb), an optional scissor left edge, combiner cc */
+static void persp_tri_g(const int32_t v[3], const int32_t dx[3], const int32_t de[3], uint64_t om, uint64_t cc,
+                        unsigned lft, int32_t xa, int32_t xb, int32_t n, uint32_t sc_ulx) {
+    uint64_t w[12];
+    int32_t major = lft ? xa : xb, minor = lft ? xb : xa;
+    tri_words(w, 0x0A, (int)lft, (1 + n) * 4, (1 + n) * 4, 1 << 2, PX(minor), 0, PX(major), 0, PX(minor), 0);
+    const int32_t v4[4] = { v[0], v[1], v[2], 0 }, dx4[4] = { dx[0], dx[1], dx[2], 0 }, de4[4] = { de[0], de[1], de[2], 0 };
+    shade_words(w + 4, v4, dx4, de4, de4);
+    uint64_t c[17] = { c_scissor(sc_ulx << 2, 0, (TW - 1) << 2, TH << 2), om | 1ull << 43, cc, c_settile(0, 2, 8, 0, 0, 0), c_tilecmd(0x32, 0, 0, 31 << 2, 31 << 2, 0) };
+    for (int i = 0; i < 12; i++) c[5 + i] = w[i];
+    tex_draw(c, 17);
+}
+/* the model's (u, v) at pixel (x, y) of such a triangle */
+static void m_persp_uv(const int32_t v[3], const int32_t dx[3], const int32_t de[3], int32_t xh, int32_t x, int32_t y, int persp, int32_t *u, int32_t *vv) {
+    int32_t val[3];
+    for (int c = 0; c < 3; c++)
+        val[c] = (int32_t)((uint32_t)v[c] + (uint32_t)dx[c] * (uint32_t)(x - xh) + (uint32_t)de[c] * (uint32_t)(y - 1)) >> 16;
+    int32_t cs = persp ? m_persp(val[0], val[2]) : val[0], ct = persp ? m_persp(val[1], val[2]) : val[1];
+    *u = m_clamp31(cs); *vv = m_clamp31(ct);
+}
+static uint32_t uv_px(int32_t u, int32_t v) { return (uint32_t)rep5m((uint32_t)u) << 24 | (uint32_t)rep5m((uint32_t)v) << 16 | (uint32_t)rep5m(1) << 8 | 0xE0u; }
+
+/* Perspective gaps found by mutation testing (3d-3b):
+   - right-major triangles (s t w start at the right edge and step by -d/dx
+     to the left), with perspective;
+   - a scissor cutting the triangle's start: w (like s, t) is advanced over
+     the cut pixels;
+   - TEX1 (next pixel) in perspective, and at the end of a long span (11
+     pixels) its w (like s, t) comes from the next line's start (wiki RH#001
+     "TEX1 reads next pixel TEX0", the line end per angrylion);
+   - w = 1: the divide's shift-14 case doubles the product: s = -1 gives
+     -32768 (texel -1024); with mask 10 and mirror that is texel 1023, byte
+     2046 of TMEM, which in the (u, v) texture holds texel (29, 31) (row 31,
+     odd: halves swapped); without the doubling -16384 would land in row 15. */
+static void test_rdp_persp_mutation_gaps(void) {
+    for (unsigned t = 0; t < 120; t++) {
+        unsigned lft = t & 1u, cut = (t >> 1) & 1u, tex1 = t % 3 == 2;
+        int32_t v[3], dx[3], de[3];
+        for (int c = 0; c < 2; c++) {
+            v[c] = (int32_t)(((uint32_t)rnd(0x400)) << 16);
+            dx[c] = ((int32_t)rnd(0x800) - 0x400) * 1024;
+            de[c] = ((int32_t)rnd(0x800) - 0x400) * 1024;
+        }
+        v[2] = (int32_t)((0x1000 + rnd(0x7000)) << 16);
+        dx[2] = ((int32_t)rnd(0x400) - 0x200) * 8192;
+        de[2] = ((int32_t)rnd(0x400) - 0x200) * 8192;
+        int32_t xa = 2, xb = tex1 ? 13 : 10, n = 4;
+        uint32_t sc = cut ? 5 : 0;
+        reset();
+        tmem_uv16();
+        persp_tri_g(v, dx, de, PASS_OM | 1ull << 51, tex1 ? CC_TEX1 : CC_TEX0, lft, xa, xb, n, sc);
+        int32_t xh = lft ? xa : xb;
+        unsigned bad = 0;
+        for (int32_t y = 0; y < 7; y++)
+            for (int32_t x = 0; x < 16; x++) {
+                uint32_t want = 0;
+                if (y >= 1 && y <= n && x >= xa && x < xb && x >= (int32_t)sc) {
+                    int32_t px_ = x, py = y;
+                    if (tex1) { /* the next pixel along the drawing direction */
+                        /* Right-major spans run from xb - 1 down to the
+                           scissor/xa, the major edge xb one past the first
+                           pixel (length + offset = xb - lo); their last
+                           pixel's TEX1 is the next line's start (s, t, w at
+                           the major edge) when that is over 7. Left-major
+                           spans with an integer minor edge xb end at pixel
+                           xb itself, uncovered and not drawn (the walker's
+                           span lx = xb, checked), so the last drawn pixel's
+                           TEX1 is simply the next pixel along (as for the
+                           rectangle in test_rdp_tex_tex1_next_pixel, whose
+                           right edge is put at x + 0.5 to reach the rule). */
+                        int32_t lo = xa > (int32_t)sc ? xa : (int32_t)sc;
+                        if (!lft && x == lo && xb - lo > 7 && y < n) { px_ = xh; py = y + 1; }
+                        else px_ = x + (lft ? 1 : -1);
+                    }
+                    int32_t u, vv;
+                    m_persp_uv(v, dx, de, xh, px_, py, 1, &u, &vv);
+                    want = uv_px(u, vv);
+                }
+                bad += px32((unsigned)x, (unsigned)y) != want;
+            }
+        if (bad) printf("    persp_gaps %u: lft %u cut %u tex1 %u: %u bad\n", t, lft, cut, tex1, bad);
+        CHECK_EQ(bad, 0);
+    }
+    /* w = 1, s = -1, mask 10 mirrored */
+    reset();
+    tmem_uv16();
+    const int32_t v1[3] = { -65536, 0, 1 << 16 }, z[3] = { 0, 0, 0 };
+    uint64_t w[12];
+    tri_words(w, 0x0A, 1, 6 << 2, 6 << 2, 1 << 2, PX(10), 0, PX(2), 0, PX(10), 0);
+    const int32_t v4[4] = { v1[0], v1[1], v1[2], 0 }, z4[4] = { 0, 0, 0, 0 };
+    (void)z;
+    shade_words(w + 4, v4, z4, z4, z4);
+    uint64_t c[16] = { PASS_OM | 1ull << 51 | 1ull << 43, CC_TEX0, c_settile_full(0, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 10, 0),
+                       c_tilecmd(0x32, 0, 0, 31 << 2, 31 << 2, 0) };
+    for (int i = 0; i < 12; i++) c[4 + i] = w[i];
+    tex_draw(c, 16);
+    CHECK_EQ(px32(5, 3), uv_px(29, 31));
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -2804,4 +3064,8 @@ void run_rdp_tests(void) {
     RUN(test_rdp_bilerp_hand);
     RUN(test_rdp_tex_yuv_sizes_point);
     RUN(test_rdp_bilerp_edges);
+    RUN(test_rdp_persp_triangles);
+    RUN(test_rdp_persp_hand);
+    RUN(test_rdp_persp_rect);
+    RUN(test_rdp_persp_mutation_gaps);
 }

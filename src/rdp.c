@@ -753,6 +753,72 @@ static void fetch_quad(const Rdp *rdp, RdpColor t[4], int32_t s0, int32_t sdiff,
     fetch_texel_row(rdp, &t[3], s1, r1, tile); fetch_texel_row(rdp, &uv, s2, r1, tile); t[3].r = uv.r; t[3].g = uv.g;
 }
 
+/* Perspective correction (step 3d-3b). Wiki: persp_tex_en (other modes bit
+   51) "enables perspective correction of texture coordinates"; triangles
+   carry w (s10.21) with its derivatives. The divide itself is NOT FROM THE
+   WIKI: angrylion tcdiv_persp with its reciprocal table (a 64-entry
+   point/slope approximation of 1/w after normalizing w to 15 bits). The
+   result is 17 bits plus an over/underflow flag (bit 17 below, bit 18
+   above, also for w <= 0), which tclod_tcclamp turns into the 16-bit
+   coordinate, saturated to 0x8000 / 0x7FFF. */
+static const int32_t norm_point_table[64] = {
+    0x4000, 0x3f04, 0x3e10, 0x3d22, 0x3c3c, 0x3b5d, 0x3a83, 0x39b1, 0x38e4, 0x381c, 0x375a, 0x369d, 0x35e5, 0x3532, 0x3483, 0x33d9,
+    0x3333, 0x3291, 0x31f4, 0x3159, 0x30c3, 0x3030, 0x2fa1, 0x2f15, 0x2e8c, 0x2e06, 0x2d83, 0x2d03, 0x2c86, 0x2c0b, 0x2b93, 0x2b1e,
+    0x2aab, 0x2a3a, 0x29cc, 0x2960, 0x28f6, 0x288e, 0x2828, 0x27c4, 0x2762, 0x2702, 0x26a4, 0x2648, 0x25ed, 0x2594, 0x253d, 0x24e7,
+    0x2492, 0x243f, 0x23ee, 0x239e, 0x234f, 0x2302, 0x22b6, 0x226c, 0x2222, 0x21da, 0x2193, 0x214d, 0x2108, 0x20c5, 0x2082, 0x2041 };
+static const int32_t norm_slope_table[64] = {
+    0xf03, 0xf0b, 0xf11, 0xf19, 0xf20, 0xf25, 0xf2d, 0xf32, 0xf37, 0xf3d, 0xf42, 0xf47, 0xf4c, 0xf50, 0xf55, 0xf59,
+    0xf5d, 0xf62, 0xf64, 0xf69, 0xf6c, 0xf70, 0xf73, 0xf76, 0xf79, 0xf7c, 0xf7f, 0xf82, 0xf84, 0xf87, 0xf8a, 0xf8c,
+    0xf8e, 0xf91, 0xf93, 0xf95, 0xf97, 0xf99, 0xf9b, 0xf9d, 0xf9f, 0xfa1, 0xfa3, 0xfa4, 0xfa6, 0xfa8, 0xfa9, 0xfaa,
+    0xfac, 0xfae, 0xfaf, 0xfb0, 0xfb2, 0xfb3, 0xfb5, 0xfb5, 0xfb7, 0xfb8, 0xfb9, 0xfba, 0xfbc, 0xfbc, 0xfbe, 0xfbe };
+static int32_t tcdiv_table[0x8000];
+static int tcdiv_ready;
+static void tcdiv_init(void) {
+    for (int32_t i = 0; i < 0x8000; i++) {
+        int32_t k;
+        for (k = 1; k <= 14 && !((i << k) & 0x8000); k++) {}
+        int32_t shift = k - 1;
+        int32_t normout = (i << shift) & 0x3FFF;
+        int32_t wnorm = (normout & 0xFF) << 2;
+        normout >>= 8;
+        int32_t point = norm_point_table[normout], slope = (norm_slope_table[normout] | ~0x3FF) + 1;
+        int32_t rcp = (((slope * wnorm) >> 10) + point) & 0x7FFF;
+        tcdiv_table[i] = shift | rcp << 4;
+    }
+    tcdiv_ready = 1;
+}
+static int32_t sign16(int32_t v) { return (int32_t)(int16_t)(uint16_t)((uint32_t)v & 0xFFFFu); }
+/* one coordinate of tcdiv_persp: the product with the reciprocal */
+static int32_t tcdiv_one(int32_t c, int32_t rcp, int32_t shift, int w_carry) {
+    int32_t prod = sign16(c) * rcp;
+    int32_t tempmask = ((1 << 30) - 1) & -((1 << 29) >> shift);
+    int32_t oob = prod & tempmask, temp, ou = 0;
+    if (shift != 0xE) temp = prod = prod >> (13 - shift);
+    else temp = prod * 2;
+    if (oob != tempmask && oob != 0) ou = (prod & (1 << 29)) ? 1 << 17 : 2 << 17;
+    if (w_carry) ou |= 2 << 17;
+    return (temp & 0x1FFFF) | ou;
+}
+/* angrylion tclod_tcclamp: 17 bits plus flags -> the 16-bit coordinate */
+static int32_t tc_sat(int32_t v) {
+    if (v & 0x40000) return 0x7FFF;
+    if (v & 0x20000) return 0x8000;
+    if ((v & 0x18000) == 0x8000) return 0x7FFF;
+    if ((v & 0x18000) == 0x10000) return 0x8000;
+    return v & 0xFFFF;
+}
+/* s, t, w: the interpolated values' upper halves (s10.5 / w s10.5) */
+static void tc_coord(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32_t *os, int32_t *ot) {
+    if (!((rdp->other_modes >> 51) & 1u)) { /* tcdiv_nopersp */
+        *os = tc_sat(sign16(s) & 0x1FFFF); *ot = tc_sat(sign16(t) & 0x1FFFF);
+        return;
+    }
+    if (!tcdiv_ready) tcdiv_init();
+    int w_carry = sign16(w) <= 0;
+    int32_t e = tcdiv_table[w & 0x7FFF], shift = e & 0xF, rcp = e >> 4;
+    *os = tc_sat(tcdiv_one(s, rcp, shift, w_carry));
+    *ot = tc_sat(tcdiv_one(t, rcp, shift, w_carry));
+}
 static int32_t tc_shift(int32_t coord, unsigned shifter) {
     if (shifter < 11) return (int32_t)(int16_t)(uint16_t)((uint32_t)coord & 0xFFFFu) >> shifter;
     return (int32_t)(int16_t)(uint16_t)(((uint32_t)coord << (16 - shifter)) & 0xFFFFu);
@@ -1099,13 +1165,13 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     int32_t inc[4] = { flip ? dv->dr : -dv->dr, flip ? dv->dg : -dv->dg, flip ? dv->db : -dv->db, flip ? dv->da : -dv->da };
     int32_t cdith = 7, adith = 0;
     int bilerp0 = (int)((rdp->other_modes >> 43) & 1u);
-    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt;
+    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
         const RdpSpan *sp = &rdp->span[i];
         int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
-        int32_t ts = sp->s, tt = sp->t;
+        int32_t ts = sp->s, tt = sp->t, tw = sp->w;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
         int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
         compute_cvg(rdp, i, flip);
@@ -1114,6 +1180,7 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
             for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
             ts = (int32_t)((uint32_t)ts + (uint32_t)(dsinc * scdiff));
             tt = (int32_t)((uint32_t)tt + (uint32_t)(dtinc * scdiff));
+            tw = (int32_t)((uint32_t)tw + (uint32_t)(dwinc * scdiff));
         }
         int longspan = length + scdiff > 7;
         /* shade steps every pixel, drawn or rejected */
@@ -1127,14 +1194,21 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
                    next line's start at the end of a long span when that
                    line is drawn (angrylion get_texel1_1cycle) */
                 if (j) rdp->texel0 = rdp->texel1;
-                else tex_sample(rdp, &rdp->texel0, ts >> 16, tt >> 16, rdp->prim_tile, bilerp0);
-                int32_t ns, nt;
+                else {
+                    int32_t cs0, ct0;
+                    tc_coord(rdp, ts >> 16, tt >> 16, tw >> 16, &cs0, &ct0);
+                    tex_sample(rdp, &rdp->texel0, cs0, ct0, rdp->prim_tile, bilerp0);
+                }
+                int32_t ns, nt, nw;
                 if (j != length || !longspan || i + 1 >= RDP_SPANS || !rdp->span[i + 1].valid) {
                     ns = (int32_t)((uint32_t)ts + (uint32_t)dsinc) >> 16; nt = (int32_t)((uint32_t)tt + (uint32_t)dtinc) >> 16;
+                    nw = (int32_t)((uint32_t)tw + (uint32_t)dwinc) >> 16;
                 } else {
-                    ns = rdp->span[i + 1].s >> 16; nt = rdp->span[i + 1].t >> 16;
+                    ns = rdp->span[i + 1].s >> 16; nt = rdp->span[i + 1].t >> 16; nw = rdp->span[i + 1].w >> 16;
                 }
                 ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc); tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc);
+                tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc);
+                tc_coord(rdp, ns, nt, nw, &ns, &nt);
                 tex_sample(rdp, &rdp->texel1, ns, nt, rdp->prim_tile, bilerp0);
             }
             shade_pixel(rdp, dv, rgba, cvg, offx, offy);
@@ -1253,7 +1327,7 @@ static int pipeline_supported(const Rdp *rdp, int two_cycle) {
     }
     CcFields f = cc_fields(rdp->combine, 1);
     if (cc_uses_lod(f)) return 0;                                   /* LOD fraction */
-    if (cc_uses_tex(f) && ((om >> 48) & 0xFu)) return 0;            /* LOD, sharpen, detail, perspective */
+    if (cc_uses_tex(f) && ((om >> 48) & 0x7u)) return 0;            /* LOD, sharpen, detail */
     return 1;
 }
 
