@@ -1208,3 +1208,51 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,449,250 checks, 0 failures.
 - nemu64-test: 46, unchanged (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3d-3a: bilinear filtering in 1-cycle (2026-12-03)
+
+**What's in it:** sample_type (other modes bit 45) for every texel format, with and without TLUT, and mid_texel (bit 44). With bi_lerp_0 = 0, the YUV conversion is applied instead of the filter. Point-sampled TLUT now runs on the same code path, and the 3d-2b tests still pass on it.
+
+**From the wiki:**
+- sample_type: "point-sampled (0) or 2x2 bilinear (1)".
+- mid_texel: "3-point (0) or average mode (1)".
+
+**From angrylion (tex.c texture_pipeline_cycle, tcmask_coupled; tmem.c fetch_texel_quadro, fetch_texel_entlut_quadro), NOT FROM THE WIKI:**
+- The 3-point filter is t00 + fs(t10 − t00) + ft(t01 − t00) when fs + ft < 1, and from t11 otherwise, rounded to 1/32.
+- Average mode applies only at the exact centre (16, 16). The formula is equivalent to (t00 + t10 + t01 + t11 + 2) >> 2, derived algebraically for the test model.
+- The neighbour texel goes through the same wrap/mirror as coordinate + 1:
+  - at the wrap point it is texel 0;
+  - in mirrored repeats it is −1, or 0 at the turn.
+- The neighbour row is (t & 0xFF) + step and is not masked again, so row 256 is real. When t wraps without mirroring, the step back is −(t & 0xFF).
+- Clamping zeroes the fraction.
+- YUV textures:
+  - R/G use a halved s fraction (with s's low bit);
+  - the chroma of the right-hand texels comes from s + 2·step;
+  - YUV16/32 take Y from s + step;
+  - YUV4/8 take the whole texel from s + 2·step and swap B/A diagonally when the R/G and B/A triangles differ.
+- TLUT: texel k reads copy k of its own entry. YUV tile kinds step two texels.
+
+**Gap found:** point-sampled YUV4, YUV8 and YUV32 had no test since 3d-2a. The format test covered only YUV16. They now have `test_rdp_tex_yuv_sizes_point`, and the model's texel decode was extended to them.
+
+**Test history:**
+- In 1-cycle `not_yet`, case 0 (TEX0 with bilinear) became TEX0 with texture LOD (bit 48).
+- In `test_rdp_tex_rect_modes_not_yet`, flags[0] (bilinear) became sharpen (bit 49).
+- Both are still not drawn, and both have history comments.
+- The test model's texel and TLUT index helpers gained row-based variants (an unmasked row). The originals still mask t to 8 bits.
+
+**Tests:**
+- `bilerp_random`: 1200 random textures over 17 tile kinds, a third with TLUT palettes from LOAD_TLUT.
+  - Random clamp/mask/mirror/shift with fractional tile edges, mid_texel on and off, colour and alpha, and a fifth with the YUV conversion.
+  - Coverage per run: about 5300 upper-triangle pixels, 26800 lower, 229 exact centre, and 17000 at wrap/mirror edges.
+- `bilerp_hand`: 8 cases worked by hand (lower, upper, centre with and without mid, wrap, mirror, clamp, unclamped).
+- `bilerp_edges`: row 256, the −(t & 0xFF) wrap, and a YUV centre with mid.
+- `tex_yuv_sizes_point`.
+
+**Mutation check:**
+- First run: 23 mutants, 18 caught. Two survived (row 256 masking, the YUV R/G centre flag) and three didn't compile.
+- Added `bilerp_edges` and rewrote the three; now 23 of 23 caught.
+
+**Results:**
+- Unit tests: 4,453,192 checks, 0 failures.
+- nemu64-test: 46, unchanged (cache only).
+- Dillon's: 26 of 26.

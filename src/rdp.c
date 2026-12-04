@@ -629,9 +629,11 @@ static uint8_t tm8(const Rdp *rdp, uint32_t a) { return rdp->tmem[a & 0xFFFu]; }
 static uint16_t tm16v(const Rdp *rdp, uint32_t h) { h &= 0x7FFu; return (uint16_t)(rdp->tmem[2 * h] << 8 | rdp->tmem[2 * h + 1]); }
 static int32_t rep5(uint32_t v) { v &= 0x1Fu; return (int32_t)(v << 3 | v >> 2); }
 
-static void fetch_texel(const Rdp *rdp, RdpColor *c, int32_t s, int32_t t, const RdpTile *tile) {
-    uint32_t tbase = tile->line * ((uint32_t)t & 0xFFu) + tile->tmem;
-    uint32_t us = (uint32_t)s, odd = (uint32_t)t & 1u;
+/* One texel at column s of TMEM row `row` (the tile's line number, not
+   masked here: the second row of a bilinear quad may be 256) */
+static void fetch_texel_row(const Rdp *rdp, RdpColor *c, int32_t s, uint32_t row, const RdpTile *tile) {
+    uint32_t tbase = tile->line * row + tile->tmem;
+    uint32_t us = (uint32_t)s, odd = row & 1u;
     uint32_t bx = odd ? 4u : 0u, wx = odd ? 2u : 0u; /* odd lines: 32-bit halves swapped */
     unsigned fmt = tile->format < 5 ? tile->format : 4;
     unsigned sw = fmt << 2 | tile->size;
@@ -715,6 +717,42 @@ static void fetch_texel(const Rdp *rdp, RdpColor *c, int32_t s, int32_t t, const
     }
 }
 
+static void fetch_texel(const Rdp *rdp, RdpColor *c, int32_t s, int32_t t, const RdpTile *tile) {
+    fetch_texel_row(rdp, c, s, (uint32_t)t & 0xFFu, tile);
+}
+static int tile_is_yuv(const RdpTile *tile) { return tile->format == 1; }
+/* The four texels of a bilinear sample (angrylion fetch_texel_quadro):
+   t[0] (s0, t0), t[1] (s0 + sdiff, t0), t[2] (s0, t0 + tdiff), t[3] (s0 +
+   sdiff, t0 + tdiff), rows t0 & 0xFF and that plus tdiff. YUV tiles: the
+   chroma of t[1]/t[3] comes from s0 + 2 sdiff (one UV pair per two
+   texels), and for YUV4/8 the B/A values are exchanged t[0] <-> t[3],
+   t[1] <-> t[2] when upper and upperrg differ. */
+static void fetch_quad(const Rdp *rdp, RdpColor t[4], int32_t s0, int32_t sdiff, int32_t t0, int32_t tdiff, const RdpTile *tile, int unequal) {
+    uint32_t r0 = (uint32_t)t0 & 0xFFu, r1 = (uint32_t)((int32_t)r0 + tdiff);
+    int32_t s1 = s0 + sdiff;
+    if (!tile_is_yuv(tile)) {
+        fetch_texel_row(rdp, &t[0], s0, r0, tile); fetch_texel_row(rdp, &t[1], s1, r0, tile);
+        fetch_texel_row(rdp, &t[2], s0, r1, tile); fetch_texel_row(rdp, &t[3], s1, r1, tile);
+        return;
+    }
+    int32_t s2 = s0 + 2 * sdiff;
+    if (tile->size < 2) { /* YUV4/8: the byte at s0 + 2 sdiff */
+        fetch_texel_row(rdp, &t[0], s0, r0, tile); fetch_texel_row(rdp, &t[1], s2, r0, tile);
+        fetch_texel_row(rdp, &t[2], s0, r1, tile); fetch_texel_row(rdp, &t[3], s2, r1, tile);
+        if (unequal) {
+            int32_t b0 = t[0].b, b1 = t[1].b;
+            t[0].b = t[0].a = t[3].b; t[3].b = t[3].a = b0;
+            t[1].b = t[1].a = t[2].b; t[2].b = t[2].a = b1;
+        }
+        return;
+    }
+    /* YUV16/32: Y at s0 + sdiff, UV at s0 + 2 sdiff */
+    RdpColor uv;
+    fetch_texel_row(rdp, &t[0], s0, r0, tile); fetch_texel_row(rdp, &t[2], s0, r1, tile);
+    fetch_texel_row(rdp, &t[1], s1, r0, tile); fetch_texel_row(rdp, &uv, s2, r0, tile); t[1].r = uv.r; t[1].g = uv.g;
+    fetch_texel_row(rdp, &t[3], s1, r1, tile); fetch_texel_row(rdp, &uv, s2, r1, tile); t[3].r = uv.r; t[3].g = uv.g;
+}
+
 static int32_t tc_shift(int32_t coord, unsigned shifter) {
     if (shifter < 11) return (int32_t)(int16_t)(uint16_t)((uint32_t)coord & 0xFFFFu) >> shifter;
     return (int32_t)(int16_t)(uint16_t)(((uint32_t)coord << (16 - shifter)) & 0xFFFFu);
@@ -731,46 +769,65 @@ static int32_t tc_clamp_mask(int32_t c, int max, int clamp_en, uint32_t clampdif
     }
     return c;
 }
-/* TLUT sampling (step 3d-2b; angrylion texture_pipeline_cycle's TLUT
-   branch with fetch_texel_entlut_quadro_nearest). Wiki: with tlut_en, the
+/* Wrap/mirror of an already clamped coordinate and the step to the
+   bilinear neighbour (angrylion tcmask_coupled): +1, or across the wrap
+   point back to 0 (mask), or -1 / 0 in a mirrored repeat. For t without
+   mirroring the step back is -(t & 0xFF) (angrylion). */
+static int32_t tc_mask_coupled(int32_t *c, unsigned mask, unsigned mirror, int is_t) {
+    if (!mask) return 1;
+    int32_t bits = (int32_t)(mask >= 10 ? 0x3FFu : ((1u << mask) - 1u));
+    if (mirror) {
+        int32_t wrap = (*c >> (mask <= 10 ? mask : 10)) & 1;
+        *c ^= -wrap;
+        *c &= bits;
+        return (((*c - wrap) & bits) == bits) ? 0 : 1 - 2 * wrap;
+    }
+    *c &= bits;
+    if (*c == bits) return is_t ? -(*c & 0xFF) : -*c;
+    return 1;
+}
+/* TLUT sampling (steps 3d-2b, 3d-3a; angrylion texture_pipeline_cycle's
+   TLUT branch, fetch_texel_entlut_quadro(_nearest)). Wiki: with tlut_en, the
    texel from low TMEM indexes a palette in high TMEM (entries RGBA16 or
    IA16, tlut_type); CI4 uses the tile's palette as the upper index bits;
    Load TLUT stores each entry four times. NOT FROM THE WIKI (angrylion):
    8-bit tiles index with the byte, 16/32-bit with the halfword's upper
-   byte, 4-bit IA/I/RGBA tiles like CI4; the four copies of the entry are
-   read in reverse order on the "upper" half of the sample and the point
-   sample still goes through the bilinear arithmetic with the coordinate's
-   fraction (an entry whose copies are equal comes out exactly). */
-static void fetch_tlut4(const Rdp *rdp, RdpColor t[4], int32_t s0, int32_t t0, const RdpTile *tile, int isupper, int isupperrg) {
-    uint32_t tbase = tile->line * (uint32_t)t0 + tile->tmem;
-    uint32_t us = (uint32_t)s0, odd = (uint32_t)t0 & 1u;
-    uint32_t bx = odd ? 4u : 0u, wx = odd ? 2u : 0u;
-    unsigned sw = (tile->size << 2) | (tile->format < 5 ? ((tile->format + 2) & 3u) : 2u);
-    uint32_t idx;
+   byte, 4-bit IA/I/RGBA tiles like CI4; texel k of the four reads copy k
+   of its entry, in reverse order (index ^ 3) on the "upper" half of the
+   sample; a point sample is the four copies of one entry, still filtered
+   with the coordinate's fraction (equal copies come out exactly). */
+static uint32_t tlut_index(const Rdp *rdp, int32_t s, uint32_t row, const RdpTile *tile, unsigned sw) {
+    uint32_t tbase = tile->line * row + tile->tmem, us = (uint32_t)s;
+    uint32_t bx = (row & 1u) ? 4u : 0u, wx = (row & 1u) ? 2u : 0u;
     switch (sw) {
     case 0: case 1: case 2: { /* 4-bit: palette | nibble */
         uint8_t b = rdp->tmem[((((tbase << 4) + us) >> 1) ^ bx) & 0x7FFu];
         uint32_t n = (us & 1u) ? (b & 0xFu) : (uint32_t)(b >> 4);
-        idx = (tile->palette << 4 | n) << 2;
-        break;
+        return (tile->palette << 4 | n) & 0xFFu;
     }
-    case 3: { /* 4-bit YUV: the byte's upper nibble, no palette */
-        uint8_t b = rdp->tmem[(((tbase << 3) + us) ^ bx) & 0x7FFu];
-        idx = (uint32_t)(b >> 4) << 2;
-        break;
-    }
-    case 8: case 9: case 10: case 12: case 13: case 14: { /* 16/32-bit: upper byte */
-        uint16_t h = tm16v(rdp, (((tbase << 2) + us) ^ wx) & 0x3FFu);
-        idx = ((uint32_t)h >> 6) & ~3u;
-        break;
-    }
+    case 3: /* 4-bit YUV: the byte's upper nibble, no palette */
+        return (uint32_t)rdp->tmem[(((tbase << 3) + us) ^ bx) & 0x7FFu] >> 4;
+    case 8: case 9: case 10: case 12: case 13: case 14: /* 16/32-bit: upper byte */
+        return (uint32_t)tm16v(rdp, (((tbase << 2) + us) ^ wx) & 0x3FFu) >> 8;
     default: /* 8-bit, and YUV 8/16/32: the byte */
-        idx = (uint32_t)rdp->tmem[(((tbase << 3) + us) ^ bx) & 0x7FFu] << 2;
-        break;
+        return rdp->tmem[(((tbase << 3) + us) ^ bx) & 0x7FFu];
+    }
+}
+static void fetch_tlut_quad(const Rdp *rdp, RdpColor t[4], int32_t s0, int32_t sdiff, int32_t t0, int32_t tdiff,
+                            const RdpTile *tile, int nearest, int isupper, int isupperrg) {
+    unsigned sw = (tile->size << 2) | (tile->format < 5 ? ((tile->format + 2) & 3u) : 2u);
+    uint32_t idx[4];
+    if (nearest) {
+        idx[0] = idx[1] = idx[2] = idx[3] = tlut_index(rdp, s0, (uint32_t)t0, tile, sw);
+    } else {
+        uint32_t r0 = (uint32_t)t0 & 0xFFu, r1 = (uint32_t)((int32_t)r0 + tdiff);
+        int32_t s1 = s0 + ((sw & 3u) == 3u ? 2 * sdiff : sdiff); /* YUV kinds step two texels */
+        idx[0] = tlut_index(rdp, s0, r0, tile, sw); idx[1] = tlut_index(rdp, s1, r0, tile, sw);
+        idx[2] = tlut_index(rdp, s0, r1, tile, sw); idx[3] = tlut_index(rdp, s1, r1, tile, sw);
     }
     uint32_t x = isupperrg ? 3u : 0u;
     uint16_t c[4];
-    for (uint32_t k = 0; k < 4; k++) c[k] = tm16v(rdp, 0x400u + (((idx + k) ^ x) & 0x3FFu));
+    for (uint32_t k = 0; k < 4; k++) c[k] = tm16v(rdp, 0x400u + (((idx[k] << 2 | k) ^ x) & 0x3FFu));
     int ia = (int)((rdp->other_modes >> 46) & 1u);
     for (int k = 0; k < 4; k++) {
         uint16_t v = c[k], vb = (isupper == isupperrg) ? c[k] : c[3 - k];
@@ -791,22 +848,35 @@ static int32_t tf_lerp(int32_t c0, int32_t c1, int32_t c2, int32_t c3, int32_t f
         return c3 + (((0x20 - frac_s) * (c2 - c3) + (0x20 - frac_t) * (c1 - c3) + 0x10) >> 5);
     return c0 + ((frac_s * (c1 - c0) + frac_t * (c2 - c0) + 0x10) >> 5);
 }
-static void tex_sample_tlut(Rdp *rdp, RdpColor *out, int32_t ss, int32_t st, int maxs, int maxt, const RdpTile *tile, int bilerp) {
+/* Bilinear (sample_type, bit 45) or TLUT sampling (angrylion
+   texture_pipeline_cycle, sample_type || en_tlut branch): the fraction,
+   clamping (which drops the fraction), wrap/mirror with the neighbour
+   step, the 3-texel interpolation on the triangle the fraction falls in
+   (wiki: sample_type "2x2 bilinear", mid_texel "3-point (0) or average
+   mode (1)"), average mode applying only at the exact centre (16, 16)
+   (angrylion, NOT FROM THE WIKI); without bi_lerp_0 the YUV conversion of
+   the nearer of t0 / t3 instead. */
+static void tex_sample_filtered(Rdp *rdp, RdpColor *out, int32_t ss, int32_t st, int maxs, int maxt, const RdpTile *tile, int bilerp) {
+    int sample = (int)((rdp->other_modes >> 45) & 1u), tlut = (int)((rdp->other_modes >> 47) & 1u);
     int32_t sfrac = ss & 0x1F, tfrac = st & 0x1F;
     uint32_t cds = ((tile->sh >> 2) - (tile->sl >> 2)) & 0x3FFu, cdt = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3FFu;
     /* clamping also drops the fraction (angrylion tcclamp_cycle) */
     if ((tile->cs || !tile->mask_s) && (maxs || (ss & 0x10000))) sfrac = 0;
     if ((tile->ct || !tile->mask_t) && (maxt || (st & 0x10000))) tfrac = 0;
-    ss = tc_clamp_mask(ss, maxs, tile->cs || !tile->mask_s, cds, tile->mask_s, tile->ms);
-    st = tc_clamp_mask(st, maxt, tile->ct || !tile->mask_t, cdt, tile->mask_t, tile->mt);
+    ss = tc_clamp_mask(ss, maxs, tile->cs || !tile->mask_s, cds, 0, 0);
+    st = tc_clamp_mask(st, maxt, tile->ct || !tile->mask_t, cdt, 0, 0);
+    int32_t sdiff = tc_mask_coupled(&ss, tile->mask_s, tile->ms, 0);
+    int32_t tdiff = tc_mask_coupled(&st, tile->mask_t, tile->mt, 1);
     int upper = ((sfrac + tfrac) & 0x20) != 0, upperrg = upper;
     int32_t sfracrg = sfrac;
-    if (tile->format == 1) {
+    if (tile_is_yuv(tile)) {
         sfracrg = (sfrac >> 1) | ((ss & 1) << 4);
         upperrg = ((sfracrg + tfrac) & 0x20) != 0;
     }
     RdpColor t[4];
-    fetch_tlut4(rdp, t, ss, st, tile, upper, upperrg);
+    if (!sample) fetch_tlut_quad(rdp, t, ss, sdiff, st, tdiff, tile, 1, upper, upperrg);
+    else if (tlut) fetch_tlut_quad(rdp, t, ss, sdiff, st, tdiff, tile, 0, upper, upperrg);
+    else fetch_quad(rdp, t, ss, sdiff, st, tdiff, tile, upper != upperrg);
     if (bilerp) {
         int mid = (int)((rdp->other_modes >> 44) & 1u);
         int center = mid && sfrac == 0x10 && tfrac == 0x10, centerrg = mid && sfracrg == 0x10 && tfrac == 0x10;
@@ -824,7 +894,6 @@ static void tex_sample_tlut(Rdp *rdp, RdpColor *out, int32_t ss, int32_t st, int
     }
     out->r &= 0x1FF; out->g &= 0x1FF; out->b &= 0x1FF; out->a &= 0x1FF;
 }
-
 /* One texture sample: s, t the interpolated s10.5 coordinates (16 bits
    used, no perspective) */
 static void tex_sample(Rdp *rdp, RdpColor *out, int32_t s, int32_t t, unsigned tn, int bilerp) {
@@ -834,7 +903,7 @@ static void tex_sample(Rdp *rdp, RdpColor *out, int32_t s, int32_t t, unsigned t
     ss = tc_shift(ss, tile->shift_s); st = tc_shift(st, tile->shift_t);
     int maxs = (ss >> 3) >= (int32_t)tile->sh, maxt = (st >> 3) >= (int32_t)tile->th;
     ss -= (int32_t)(tile->sl << 3); st -= (int32_t)(tile->tl << 3);
-    if ((rdp->other_modes >> 47) & 1u) { tex_sample_tlut(rdp, out, ss, st, maxs, maxt, tile, bilerp); return; }
+    if ((rdp->other_modes >> 47) & 1u || (rdp->other_modes >> 45) & 1u) { tex_sample_filtered(rdp, out, ss, st, maxs, maxt, tile, bilerp); return; }
     uint32_t cds = ((tile->sh >> 2) - (tile->sl >> 2)) & 0x3FFu, cdt = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3FFu;
     ss = tc_clamp_mask(ss, maxs, tile->cs || !tile->mask_s, cds, tile->mask_s, tile->ms);
     st = tc_clamp_mask(st, maxt, tile->ct || !tile->mask_t, cdt, tile->mask_t, tile->mt);
@@ -1184,7 +1253,6 @@ static int pipeline_supported(const Rdp *rdp, int two_cycle) {
     }
     CcFields f = cc_fields(rdp->combine, 1);
     if (cc_uses_lod(f)) return 0;                                   /* LOD fraction */
-    if (cc_uses_tex(f) && ((om >> 45) & 1u)) return 0;              /* bilinear filtering */
     if (cc_uses_tex(f) && ((om >> 48) & 0xFu)) return 0;            /* LOD, sharpen, detail, perspective */
     return 1;
 }

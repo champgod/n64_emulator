@@ -1227,10 +1227,12 @@ static void test_rdp_1cycle_chroma_key(void) {
    images. Counted, nothing written. A texture input that cannot affect the
    result (C when A = B) does not count.
    History: until step 3d-2a case 0 was any TEX0 input; point-sampled
-   textures draw from 3d-2a on (tests "test_rdp_tex_*"), so case 0 is now
-   TEX0 with bilinear filtering (sample_type, bit 45), still not drawn. */
+   textures draw from 3d-2a on (tests "test_rdp_tex_*"), so case 0 became
+   TEX0 with bilinear filtering (sample_type, bit 45); bilinear draws from
+   3d-3a on (tests "test_rdp_bilerp_*"), so it is now TEX0 with texture
+   LOD (bit 48), still not drawn. */
 static void test_rdp_1cycle_not_yet(void) {
-    uint64_t cases[3][2] = { { PASS_OM | (1ull << 45), c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
+    uint64_t cases[3][2] = { { PASS_OM | (1ull << 48), c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
                              { PASS_OM | (1u << 4), c_combine(15, 15, 31, 6, 7, 7, 7, 6) },
                              { PASS_OM | (1u << 5), c_combine(15, 15, 31, 6, 7, 7, 7, 6) } };
     for (int k = 0; k < 3; k++) {
@@ -1953,41 +1955,61 @@ static int32_t m_c9(int32_t v) { return m_clamp(v & 0x1FF); } /* a 9-bit texel c
    address, odd rows with 32-bit halves swapped): byte address of the texel
    at (u, v) for bits-per-texel b, and the nibble (4-bit). t uses its low 8
    bits (angrylion, NOT FROM THE WIKI). */
+static uint32_t m_taddr_row(unsigned tmem, unsigned line, uint32_t u, uint32_t row, unsigned bits) {
+    uint32_t a = tmem * 8 + row * line * 8 + (u * bits) / 8;
+    return (a ^ ((row & 1u) ? 4u : 0u)) & 0xFFFu;
+}
 static uint32_t m_taddr(unsigned tmem, unsigned line, uint32_t u, uint32_t v, unsigned bits) {
-    uint32_t a = tmem * 8 + (v & 0xFFu) * line * 8 + (u * bits) / 8;
-    return (a ^ ((v & 1u) ? 4u : 0u)) & 0xFFFu;
+    return m_taddr_row(tmem, line, u, v & 0xFFu, bits);
 }
 static uint8_t rep4(uint32_t n) { return (uint8_t)((n & 0xF) << 4 | (n & 0xF)); }
 static uint8_t rep5m(uint32_t n) { n &= 0x1F; return (uint8_t)(n << 3 | n >> 2); }
 /* Decoded texel (r, g, b, a) per the documented formats (RGBA 5551 and
    8888, IA 31/44/88, I 4/8, CI index), bit-depth expansion by replication
    (NOT FROM THE WIKI: angrylion; the wiki gives no texel formats) */
-static void m_texel(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v, int32_t c[4]) {
+static void m_texel_row(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v, int32_t c[4]) {
     const uint8_t *tm = rdp.tmem;
+    if (fmt == 1 && size != 2) { /* YUV4/8/32 (3d-3a; angrylion fetch_texel) */
+        uint32_t ya = m_taddr_row(tmem, line, u, v, 8) & 0x7FFu;
+        if (size < 2) {
+            int32_t y = tm[ya];
+            if (size == 0) y = (y & 0xF0) | (y & 0xF0) >> 4; /* YUV4: the byte's upper nibble, repeated */
+            c[0] = c[1] = (y - 0x80) & 0x1FF; c[2] = c[3] = y;
+        } else {                     /* YUV32: UV as YUV16; Y from the upper half: odd u the byte, even u the UV halfword's twin */
+            uint32_t uva = m_taddr_row(tmem, line, u & ~1u, v, 8) & 0x7FEu;
+            c[0] = (tm[uva] - 0x80) & 0x1FF; c[1] = (tm[uva + 1] - 0x80) & 0x1FF;
+            if (u & 1u) c[2] = c[3] = tm[0x800 + ya];
+            else { c[2] = tm[0x800 + uva]; c[3] = (tm[0x800 + uva] & 0xF) | (tm[0x801 + uva] & 0xF0); }
+        }
+        return;
+    }
     if (size == 0) {
-        uint8_t byte = tm[m_taddr(tmem, line, u, v, 4)];
+        uint8_t byte = tm[m_taddr_row(tmem, line, u, v, 4)];
         uint32_t n = (u & 1u) ? (byte & 0xFu) : (uint32_t)(byte >> 4);
         if (fmt == 3) { uint32_t i = n >> 1; int32_t iv = (int32_t)(i << 5 | i << 2 | i >> 1); c[0] = c[1] = c[2] = iv; c[3] = (n & 1u) ? 255 : 0; }
         else if (fmt == 2) c[0] = c[1] = c[2] = c[3] = (int32_t)((pal << 4 | n) & 0xFFu);
         else c[0] = c[1] = c[2] = c[3] = rep4(n);
     } else if (size == 1) {
-        uint8_t byte = tm[m_taddr(tmem, line, u, v, 8)];
+        uint8_t byte = tm[m_taddr_row(tmem, line, u, v, 8)];
         if (fmt == 3) { c[0] = c[1] = c[2] = rep4(byte >> 4); c[3] = rep4(byte); }
         else c[0] = c[1] = c[2] = c[3] = byte;
     } else if (size == 2 && fmt != 1) {
-        uint32_t a = m_taddr(tmem, line, u, v, 16);
+        uint32_t a = m_taddr_row(tmem, line, u, v, 16);
         uint16_t h = (uint16_t)(tm[a] << 8 | tm[a + 1]);
         if (fmt == 0) { c[0] = rep5m(h >> 11); c[1] = rep5m(h >> 6); c[2] = rep5m(h >> 1); c[3] = (h & 1u) ? 255 : 0; }
         else if (fmt == 3) { c[0] = c[1] = c[2] = h >> 8; c[3] = h & 0xFF; }
         else { c[0] = c[2] = h >> 8; c[1] = c[3] = h & 0xFF; } /* CI16, I16: unofficial, two bytes (angrylion) */
     } else if (size == 3 && fmt == 0) { /* RGBA32: RG lower half, BA upper half (as loaded) */
-        uint32_t a = m_taddr(tmem, line, u, v, 16) & 0x7FFu;
+        uint32_t a = m_taddr_row(tmem, line, u, v, 16) & 0x7FFu;
         c[0] = tm[a]; c[1] = tm[a + 1]; c[2] = tm[a + 0x800]; c[3] = tm[a + 0x801];
     } else { /* YUV16 (bi_lerp: no conversion): U, V - 128 (9 bits), Y; UV lower half one per 2 texels, Y upper */
-        uint32_t ya = m_taddr(tmem, line, u, v, 8) & 0x7FFu;
-        uint32_t uva = m_taddr(tmem, line, u & ~1u, v, 8) & 0x7FEu;
+        uint32_t ya = m_taddr_row(tmem, line, u, v, 8) & 0x7FFu;
+        uint32_t uva = m_taddr_row(tmem, line, u & ~1u, v, 8) & 0x7FEu;
         c[0] = (tm[uva] - 0x80) & 0x1FF; c[1] = (tm[uva + 1] - 0x80) & 0x1FF; c[2] = c[3] = tm[0x800 + ya];
     }
+}
+static void m_texel(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v, int32_t c[4]) {
+    m_texel_row(fmt, size, tmem, line, pal, u, v & 0xFFu, c);
 }
 
 /* Texture rectangles sample (s + dsdx * (x - ulx), t + dtdy * (y - uly))
@@ -2226,7 +2248,8 @@ static void test_rdp_tex_rect_position(void) {
    nothing drawn.
    History: until step 3d-2b flags[1] was TLUT (bit 47); TLUT draws from
    3d-2b on (tests "test_rdp_tlut_*"), so it is now detail texture (bit 50),
-   still not drawn. */
+   still not drawn. Likewise flags[0] was bilinear (bit 45) until 3d-3a
+   (tests "test_rdp_bilerp_*"); it is now sharpen (bit 49). */
 static void test_rdp_tex_rect_modes_not_yet(void) {
     reset();
     uint64_t r[2];
@@ -2240,7 +2263,7 @@ static void test_rdp_tex_rect_modes_not_yet(void) {
     uint64_t cc[3] = { c_modes(2), r[0], r[1] };
     tex_draw(cc, 3);
     CHECK_EQ(rdp.not_drawn, 1);
-    const uint64_t flags[5] = { 1ull << 45, 1ull << 50, 1ull << 51, 1ull << 48, 0 };
+    const uint64_t flags[5] = { 1ull << 49, 1ull << 50, 1ull << 51, 1ull << 48, 0 };
     for (unsigned k = 0; k < 6; k++) {
         reset();
         uint64_t om = k < 5 ? (PASS_OM | 1ull << 43 | flags[k]) : PASS_OM2;
@@ -2315,15 +2338,19 @@ static void m_entry(uint16_t e, unsigned ia, int32_t c[4]) {
    16/32 with the byte at the 8-bit address, other 16/32-bit formats with
    the upper byte of the halfword at the 16-bit address; the low half of
    TMEM only. */
-static uint32_t m_tlut_idx(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v) {
+static uint32_t m_tlut_idx_row(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v) {
     const uint8_t *tm = rdp.tmem;
     if (size == 0 && fmt != 1) {
-        uint8_t b = tm[m_taddr(tmem, line, u, v, 4) & 0x7FFu];
+        uint8_t b = tm[m_taddr_row(tmem, line, u, v, 4) & 0x7FFu];
         return (pal << 4 | ((u & 1u) ? (b & 0xFu) : (uint32_t)(b >> 4))) & 0xFFu;
     }
-    if (size == 0) return (uint32_t)tm[m_taddr(tmem, line, u, v, 8) & 0x7FFu] >> 4;
-    if (size == 1 || fmt == 1) return tm[m_taddr(tmem, line, u, v, 8) & 0x7FFu];
-    return tm[m_taddr(tmem, line, u, v, 16) & 0x7FEu];
+    if (size == 0) return (uint32_t)tm[m_taddr_row(tmem, line, u, v, 8) & 0x7FFu] >> 4;
+    if (size == 1 || fmt == 1) return tm[m_taddr_row(tmem, line, u, v, 8) & 0x7FFu];
+    return tm[m_taddr_row(tmem, line, u, v, 16) & 0x7FEu];
+}
+/* point sampling: the row is t itself, unmasked (angrylion fetch_texel_entlut_quadro_nearest) */
+static uint32_t m_tlut_idx(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v) {
+    return m_tlut_idx_row(fmt, size, tmem, line, pal, u, v);
 }
 
 /* Wiki: with tlut_en (other modes bit 47) the texel indexes the palette in
@@ -2434,6 +2461,278 @@ static void test_rdp_tlut_copies_filter(void) {
     }
 }
 
+/* ---- step 3d-3a: bilinear filtering ------------------------------------------ */
+
+typedef struct MTile {
+    unsigned fmt, size, line, tmem, pal, tlut, ia;
+    unsigned cs, ms, masks, shs, ct, mt, maskt, sht;
+    uint32_t sl, tl, sh, th; /* u10.2 */
+} MTile;
+static int32_t sext9(int32_t v) { v &= 0x1FF; return v >= 0x100 ? v - 0x200 : v; }
+/* The texel index along one axis after wrap / mirror (wiki "Set Tile":
+   mask keeps `mask` bits, mirror flips odd repeats; masks above 10 act as
+   10, angrylion) */
+static int32_t m_wrap(int32_t x, unsigned mask, unsigned mirror) {
+    if (!mask) return x;
+    unsigned m = mask > 10 ? 10 : mask;
+    if (mirror && ((x >> m) & 1)) x = ~x;
+    return x & ((1 << m) - 1);
+}
+/* One axis: the coordinate (s10.5, 16 bits) -> integer, neighbour, fraction.
+   Shift, then relative to the tile's low edge; clamping (clamp bit or mask
+   0) to [0, hi - lo] drops the fraction; the neighbour is the next texel
+   through the same wrap/mirror (NOT FROM THE WIKI: angrylion) */
+static void m_axis(int32_t crd, unsigned shift, uint32_t lo, uint32_t hi, unsigned clamp, unsigned mask, unsigned mirror,
+                   int32_t *i0, int32_t *i1, int32_t *frac) {
+    int32_t v = (int16_t)(uint16_t)((uint32_t)crd & 0xFFFFu);
+    if (shift >= 1 && shift <= 10) v >>= shift;
+    else if (shift >= 11) v = (int16_t)(uint16_t)(((uint32_t)v << (16 - shift)) & 0xFFFFu);
+    int32_t rel = v - (int32_t)(lo << 3), it = rel >> 5;
+    *frac = rel & 31;
+    if (clamp || !mask) {
+        if ((v >> 3) >= (int32_t)hi) { it = (int32_t)(((hi >> 2) - (lo >> 2)) & 0x3FFu); *frac = 0; }
+        else if (rel < 0) { it = 0; *frac = 0; }
+    }
+    *i0 = m_wrap(it, mask, mirror);
+    *i1 = m_wrap(it + 1, mask, mirror);
+}
+/* Wiki: sample_type 1 is "2x2 bilinear", mid_texel "3-point (0) or average
+   mode (1)": the three texels of the triangle (of the 2x2 square) the
+   fraction falls in, t00 + fs (t10 - t00) + ft (t01 - t00) for fs + ft < 1
+   and from t11 above, rounded to 1/32 (rounding, the >= 1 split and the
+   average applying only at the exact centre, rounded: angrylion, NOT FROM
+   THE WIKI) */
+static int32_t m_filt(int32_t t00, int32_t t10, int32_t t01, int32_t t11, int32_t fs, int32_t ft, int mid) {
+    if (mid && fs == 16 && ft == 16) return (t00 + t10 + t01 + t11 + 2) >> 2;
+    if (fs + ft < 32) return t00 + ((fs * (t10 - t00) + ft * (t01 - t00) + 16) >> 5);
+    return t11 + (((32 - fs) * (t01 - t11) + (32 - ft) * (t10 - t11) + 16) >> 5);
+}
+/* The filtered sample (r, g, b, a, each & 0x1FF) at coordinate (cs, ct) */
+static void m_bilerp(const MTile *m, int32_t crd_s, int32_t crd_t, unsigned mid, unsigned conv, const int32_t k[4], int32_t out[4]) {
+    int32_t s0, s1, fs, t0, t1, ft;
+    m_axis(crd_s, m->shs, m->sl, m->sh, m->cs, m->masks, m->ms, &s0, &s1, &fs);
+    m_axis(crd_t, m->sht, m->tl, m->th, m->ct, m->maskt, m->mt, &t0, &t1, &ft);
+    /* rows: t's low 8 bits, the neighbour row one further unless the
+       neighbour wrapped (angrylion: rows not masked again) */
+    uint32_t r0 = (uint32_t)t0 & 0xFFu, r1;
+    int32_t d = t1 - t0;
+    r1 = (d >= -1 && d <= 1) ? r0 + (uint32_t)d : ((uint32_t)t1 & 0xFFu);
+    int yuv = m->fmt == 1;
+    int32_t s2 = s0 + 2 * (s1 - s0); /* YUV: chroma two texels on */
+    int32_t c[4][4];
+    if (!m->tlut) {
+        m_texel_row(m->fmt, m->size, m->tmem, m->line, m->pal, (uint32_t)s0, r0, c[0]);
+        m_texel_row(m->fmt, m->size, m->tmem, m->line, m->pal, (uint32_t)(yuv && m->size < 2 ? s2 : s1), r0, c[1]);
+        m_texel_row(m->fmt, m->size, m->tmem, m->line, m->pal, (uint32_t)s0, r1, c[2]);
+        m_texel_row(m->fmt, m->size, m->tmem, m->line, m->pal, (uint32_t)(yuv && m->size < 2 ? s2 : s1), r1, c[3]);
+        if (yuv && m->size >= 2) { /* Y at s1, U/V at s0 + 2 sdiff */
+            int32_t uv[4];
+            m_texel_row(m->fmt, m->size, m->tmem, m->line, m->pal, (uint32_t)s2, r0, uv); c[1][0] = uv[0]; c[1][1] = uv[1];
+            m_texel_row(m->fmt, m->size, m->tmem, m->line, m->pal, (uint32_t)s2, r1, uv); c[3][0] = uv[0]; c[3][1] = uv[1];
+        }
+        if (yuv) for (int q = 0; q < 4; q++) { c[q][0] = sext9(c[q][0]); c[q][1] = sext9(c[q][1]); }
+    } else {
+        int32_t sn = yuv ? s2 : s1;
+        const uint32_t pos[4][2] = { { (uint32_t)s0, r0 }, { (uint32_t)sn, r0 }, { (uint32_t)s0, r1 }, { (uint32_t)sn, r1 } };
+        for (int q = 0; q < 4; q++)
+            m_entry(ram16(TEX + 2 * m_tlut_idx_row(m->fmt, m->size, m->tmem, m->line, m->pal, pos[q][0], pos[q][1])), m->ia, c[q]);
+    }
+    int upper = fs + ft >= 32;
+    int32_t fsrg = yuv ? (fs >> 1 | (s0 & 1) << 4) : fs;
+    int upperrg = fsrg + ft >= 32;
+    if (upper != upperrg && (m->tlut || (yuv && m->size < 2))) /* B/A read the other way round */
+        for (int ch = 2; ch < 4; ch++) {
+            int32_t x = c[0][ch]; c[0][ch] = c[3][ch]; c[3][ch] = x;
+            x = c[1][ch]; c[1][ch] = c[2][ch]; c[2][ch] = x;
+        }
+    if (!conv) {
+        for (int ch = 0; ch < 4; ch++) {
+            int32_t f = ch < 2 ? fsrg : fs;
+            out[ch] = m_filt(c[0][ch], c[1][ch], c[2][ch], c[3][ch], f, ft, (int)mid) & 0x1FF;
+        }
+    } else { /* YUV conversion of t00 / t11 (Y from the B side, U/V from the R/G side) */
+        const int32_t *yb = upper ? c[3] : c[0], *uv = upperrg ? c[3] : c[0];
+        int32_t Y = yb[2], U = uv[0], V = uv[1];
+        out[0] = (Y + (((2 * k[0] + 1) * V + 0x80) >> 8)) & 0x1FF;
+        out[1] = (Y + (((2 * k[1] + 1) * U + (2 * k[2] + 1) * V + 0x80) >> 8)) & 0x1FF;
+        out[2] = (Y + (((2 * k[3] + 1) * U + 0x80) >> 8)) & 0x1FF;
+        out[3] = Y & 0x1FF;
+    }
+}
+static uint64_t m_settile(const MTile *m, unsigned tn) {
+    return c_settile_full(m->fmt, m->size, m->line, m->tmem, tn, m->pal, m->ct, m->mt, m->maskt, m->sht, m->cs, m->ms, m->masks, m->shs);
+}
+
+/* Bilinear sampling (other modes bit 45) of random textures: every format
+   (YUV included), clamp / wrap / mirror / shift on random tiles with
+   fractional edges, fractional coordinates and steps, mid_texel on and
+   off, colour and alpha, and the YUV conversion instead of the filter
+   (bi_lerp_0 = 0) for a fifth; TLUT palettes (loaded by LOAD_TLUT) with
+   every tile kind in a third. */
+static void test_rdp_bilerp_random(void) {
+    static const unsigned fs[][2] = { { 0, 2 }, { 0, 3 }, { 3, 0 }, { 3, 1 }, { 3, 2 }, { 4, 0 }, { 4, 1 }, { 2, 0 }, { 2, 1 },
+                                      { 1, 2 }, { 0, 0 }, { 0, 1 }, { 2, 2 }, { 1, 0 }, { 1, 1 }, { 1, 3 }, { 4, 2 } };
+    unsigned upper_seen = 0, lower_seen = 0, centre_seen = 0, edge_seen = 0;
+    for (unsigned t = 0; t < 1200; t++) {
+        MTile m;
+        m.fmt = fs[t % 17][0]; m.size = fs[t % 17][1];
+        m.tlut = (t / 17) % 3 == 2; m.ia = rnd(2);
+        m.line = 1 + rnd(8); m.tmem = rnd(m.tlut || m.size == 3 || m.fmt == 1 ? 0xC0 : 0x1C0); m.pal = rnd(16);
+        m.cs = rnd(2); m.ms = rnd(2); m.masks = rnd(t % 3 ? 6 : 16); m.shs = t % 4 ? 0 : rnd(16);
+        m.ct = rnd(2); m.mt = rnd(2); m.maskt = rnd(t % 3 ? 6 : 16); m.sht = t % 4 ? 0 : rnd(16);
+        m.sl = rnd(40); m.tl = rnd(40); m.sh = m.sl + rnd(120); m.th = m.tl + rnd(120);
+        unsigned mid = rnd(2), conv = rnd(5) == 0, alpha = rnd(4) == 0, tn = rnd(8), tn2 = (tn + 3) & 7u;
+        uint32_t w = 1 + rnd(20), h = 1 + rnd(6);
+        int32_t s0 = (int32_t)rnd(80 * 32) - 20 * 32, t0 = (int32_t)rnd(80 * 32) - 20 * 32;
+        int32_t dsdx = (int32_t)rnd(4 << 10) - (2 << 10), dtdy = (int32_t)rnd(4 << 10) - (2 << 10);
+        if (t % 5 == 0) { dsdx = 1 << 9; dtdy = 1 << 9; s0 &= ~15; t0 &= ~15; } /* half-texel steps from half texels: fractions 0 and 16 */
+        reset();
+        for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)rnd(256);
+        for (unsigned i = 0; i < 256; i++) put16(ram, TEX + 2 * i, (uint16_t)rnd(0x10000));
+        int32_t k[4];
+        uint64_t cv = 0x2Cull << 56;
+        for (int i = 0; i < 4; i++) { k[i] = (int32_t)rnd(512) - 256; cv |= (uint64_t)((uint32_t)k[i] & 0x1FFu) << (45 - 9 * i); }
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, w << 2, h << 2, tn, s0, t0, dsdx, dtdy);
+        uint64_t om = PASS_OM | 1ull << 45 | (uint64_t)mid << 44 | (conv ? 0 : 1ull << 43) | (uint64_t)m.tlut << 47 | (uint64_t)m.ia << 46;
+        uint64_t c[10] = { om, alpha ? CC_TEX0_ALPHA : CC_TEX0, cv, c_teximg(0, 2, 256, TEX), c_settile(0, 0, 0, 0x100, tn2, 0),
+                           c_tilecmd(0x30, 0, 0, 255 << 2, 0, tn2), m_settile(&m, tn), c_tilecmd(0x32, m.sl, m.tl, m.sh, m.th, tn), r[0], r[1] };
+        unsigned nc = 10;
+        if (!m.tlut) { c[3] = c[6]; c[4] = c[7]; c[5] = c[8]; c[6] = c[9]; nc = 7; } /* keep TMEM's upper half random */
+        tex_draw(c, nc);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                int32_t cs_ = (s0 * 32 + dsdx * (int32_t)x) >> 5, ct_ = (t0 * 32 + dtdy * (int32_t)y) >> 5;
+                int32_t o[4];
+                m_bilerp(&m, cs_, ct_, mid, conv, k, o);
+                if (alpha) o[0] = o[1] = o[2] = o[3];
+                uint32_t want = (uint32_t)m_c9(o[0]) << 24 | (uint32_t)m_c9(o[1]) << 16 | (uint32_t)m_c9(o[2]) << 8 | 0xE0u;
+                bad += px32(x, y) != want;
+                int32_t a0, a1, f1, b0, b1, f2;
+                m_axis(cs_, m.shs, m.sl, m.sh, m.cs, m.masks, m.ms, &a0, &a1, &f1);
+                m_axis(ct_, m.sht, m.tl, m.th, m.ct, m.maskt, m.mt, &b0, &b1, &f2);
+                if (f1 == 16 && f2 == 16) centre_seen++;
+                else if (f1 + f2 >= 32) upper_seen++;
+                else if (f1 || f2) lower_seen++;
+                if (a1 - a0 != 1 || b1 - b0 != 1) edge_seen++;
+            }
+        if (bad) printf("    bilerp %u: fmt %u size %u tlut %u ia %u mid %u conv %u masks %u/%u: %u bad\n", t, m.fmt, m.size, m.tlut, m.ia, mid, conv, m.masks, m.maskt, bad);
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(rdp.not_drawn, 0);
+    }
+    printf("    bilerp: upper %u lower %u centre %u wrap/mirror edges %u\n", upper_seen, lower_seen, centre_seen, edge_seen);
+    CHECK_EQ(upper_seen > 1000 && lower_seen > 1000 && centre_seen > 100 && edge_seen > 1000, 1);
+}
+
+/* Hand-computed: I8 texels (0, 0) = 0, (1, 0) = 100, (0, 1) = 200,
+   (1, 1) = 40, (3, 0) = 60, (4, 0) = 250, (3, 1) = 10.
+   - fraction (8, 8): lower, 0 + (8 * 100 + 8 * 200 + 16) >> 5 = 75;
+   - (24, 24): upper, 40 + (8 * 160 + 8 * 60 + 16) >> 5 = 95;
+   - (16, 16) mid_texel: (0 + 100 + 200 + 40 + 2) >> 2 = 85;
+   - (16, 16) without: upper, 40 + (16 * 160 + 16 * 60 + 16) >> 5 = 150;
+   - s = 3.5 with mask 2 (4 texels): the neighbour wraps to texel 0:
+     60 + (16 * (0 - 60) + 16) >> 5 = 60 - 30 = 30;
+   - the same mirrored: the neighbour is texel 3 again: 60;
+   - s = 3.5, t = 0.25 clamped at sh = 3: fraction 0, 60 + (8 * (10 - 60) +
+     16) >> 5 = 48; unclamped (sh 15): 60 + (16 * 190 + 8 * -50 + 16) >> 5
+     = 143. */
+static void test_rdp_bilerp_hand(void) {
+    static const struct { int32_t s, t; unsigned mid, masks, ms; uint32_t sh; unsigned want; } cs[] = {
+        { 8, 8, 0, 0, 0, 15, 75 }, { 24, 24, 0, 0, 0, 15, 95 }, { 16, 16, 1, 0, 0, 15, 85 }, { 16, 16, 0, 0, 0, 15, 150 },
+        { 112, 0, 0, 2, 0, 15, 30 }, { 112, 0, 0, 2, 1, 15, 60 }, { 112, 8, 0, 0, 0, 3, 48 }, { 112, 8, 0, 0, 0, 15, 143 },
+    };
+    static const uint32_t tx[][3] = { { 0, 0, 0 }, { 1, 0, 100 }, { 0, 1, 200 }, { 1, 1, 40 }, { 3, 0, 60 }, { 4, 0, 250 }, { 3, 1, 10 } };
+    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+        reset();
+        memset(rdp.tmem, 0, sizeof rdp.tmem);
+        for (unsigned q = 0; q < 7; q++) rdp.tmem[m_taddr(0, 2, tx[q][0], tx[q][1], 8)] = (uint8_t)tx[q][2];
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 0, cs[i].s, cs[i].t, 0, 0);
+        uint64_t om = PASS_OM | 1ull << 45 | 1ull << 43 | (uint64_t)cs[i].mid << 44;
+        uint64_t c[6] = { om, CC_TEX0, c_settile_full(4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, cs[i].ms, cs[i].masks, 0),
+                          c_tilecmd(0x32, 0, 0, cs[i].sh << 2, 15 << 2, 0), r[0], r[1] };
+        tex_draw(c, 6);
+        if (red(0, 0) != cs[i].want) printf("    bilerp_hand case %u: %u\n", i, red(0, 0));
+        CHECK_EQ(red(0, 0), cs[i].want);
+    }
+}
+
+/* Point-sampled YUV4, YUV8, YUV32 (no conversion): found untested in 3d-3a
+   (3d-2a's format test has YUV16 only). angrylion fetch_texel, NOT FROM
+   THE WIKI: YUV4 the byte's upper nibble repeated, YUV8 the byte, as U = V
+   = Y - 128 and Y; YUV32 U/V as YUV16, Y the upper half's byte at odd s,
+   at even s the UV halfword's upper-half twin (alpha mixing its nibbles). */
+static void test_rdp_tex_yuv_sizes_point(void) {
+    for (unsigned t = 0; t < 120; t++) {
+        unsigned size = (unsigned[]){ 0, 1, 3 }[t % 3], alpha = (t / 3) & 1u, line = 1 + rnd(6), tm = rnd(0xC0);
+        uint32_t w = 1 + rnd(14), h = 1 + rnd(6);
+        int32_t s0 = (int32_t)rnd(20 * 32), t0 = (int32_t)rnd(20 * 32), dsdx = (int32_t)rnd(2 << 10), dtdy = (int32_t)rnd(2 << 10);
+        reset();
+        for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)rnd(256);
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, w << 2, h << 2, 0, s0, t0, dsdx, dtdy);
+        uint64_t c[6] = { PASS_OM | 1ull << 43, alpha ? CC_TEX0_ALPHA : CC_TEX0, c_settile(1, size, line, tm, 0, 0),
+                          c_tilecmd(0x32, 0, 0, 63 << 2, 63 << 2, 0), r[0], r[1] };
+        tex_draw(c, 6);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t u = (uint32_t)((s0 * 32 + dsdx * (int32_t)x) >> 10), v = (uint32_t)((t0 * 32 + dtdy * (int32_t)y) >> 10);
+                int32_t tc[4];
+                m_texel(1, size, tm, line, 0, u, v, tc);
+                if (alpha) tc[0] = tc[1] = tc[2] = tc[3];
+                bad += px32(x, y) != ((uint32_t)m_c9(tc[0]) << 24 | (uint32_t)m_c9(tc[1]) << 16 | (uint32_t)m_c9(tc[2]) << 8 | 0xE0u);
+            }
+        if (bad) printf("    yuv_sizes %u: size %u alpha %u: %u bad\n", t, size, alpha, bad);
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Bilinear edge cases found by mutation testing (3d-3a), NOT FROM THE WIKI
+   (angrylion fetch_texel_quadro / tcmask_coupled). I8, line 1, texel 0 of
+   row 255 (byte 2040 ^ 4) = 50, of "row 256" (byte 2048) = 90, of row 0 = 10:
+   - t = 255.5 (no mask, th 300): the neighbour row is 256, not masked to
+     8 bits: 50 + (16 * (90 - 50) + 16) >> 5 = 70 (row 0 would give 30);
+   - t = 511.5 with mask_t 9: t is at the wrap point and the step back is
+     -(t & 0xFF), to row 0: 30 (a step of -511 reaches "row -256", byte
+     0x800: 70);
+   - a YUV16 tile with mid_texel at fraction (16, 16): B/A average, R/G
+     (whose s fraction is halved) do not (model m_bilerp). */
+static void test_rdp_bilerp_edges(void) {
+    static const struct { int32_t t; unsigned maskt; uint32_t th; unsigned want; } cs[] = { { 255 * 32 + 16, 0, 300, 70 }, { 511 * 32 + 16, 9, 1000, 30 } };
+    for (unsigned i = 0; i < 2; i++) {
+        reset();
+        memset(rdp.tmem, 0, sizeof rdp.tmem);
+        rdp.tmem[2040 ^ 4] = 50; rdp.tmem[2048] = 90; rdp.tmem[0] = 10;
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 0, 0, cs[i].t, 0, 0);
+        uint64_t c[6] = { PASS_OM | 1ull << 45 | 1ull << 43, CC_TEX0, c_settile_full(4, 1, 1, 0, 0, 0, 0, 0, cs[i].maskt, 0, 0, 0, 0, 0),
+                          c_tilecmd(0x32, 0, 0, 15 << 2, cs[i].th << 2, 0), r[0], r[1] };
+        tex_draw(c, 6);
+        if (red(0, 0) != cs[i].want) printf("    bilerp_edges case %u: %u\n", i, red(0, 0));
+        CHECK_EQ(red(0, 0), cs[i].want);
+    }
+    unsigned differ = 0;
+    for (unsigned i = 0; i < 40; i++) {
+        MTile m = { 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 63 << 2, 63 << 2 };
+        reset();
+        for (unsigned q = 0; q < 0x1000; q++) rdp.tmem[q] = (uint8_t)rnd(256);
+        int32_t s0 = (int32_t)(rnd(30) * 32 + 16), t0 = (int32_t)(rnd(30) * 32 + 16);
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 0, s0, t0, 0, 0);
+        uint64_t c[6] = { PASS_OM | 1ull << 45 | 1ull << 44 | 1ull << 43, CC_TEX0, m_settile(&m, 0), c_tilecmd(0x32, 0, 0, m.sh, m.th, 0), r[0], r[1] };
+        tex_draw(c, 6);
+        const int32_t k[4] = { 0, 0, 0, 0 };
+        int32_t o[4], o2[4];
+        m_bilerp(&m, s0, t0, 1, 0, k, o);
+        m_bilerp(&m, s0, t0, 0, 0, k, o2);
+        differ += o[2] != o2[2]; /* the centre average did apply to B */
+        CHECK_EQ(px32(0, 0), (uint32_t)m_c9(o[0]) << 24 | (uint32_t)m_c9(o[1]) << 16 | (uint32_t)m_c9(o[2]) << 8 | 0xE0u);
+    }
+    CHECK_EQ(differ > 20, 1);
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -2501,4 +2800,8 @@ void run_rdp_tests(void) {
     RUN(test_rdp_tex_mutation_gaps);
     RUN(test_rdp_tlut_point);
     RUN(test_rdp_tlut_copies_filter);
+    RUN(test_rdp_bilerp_random);
+    RUN(test_rdp_bilerp_hand);
+    RUN(test_rdp_tex_yuv_sizes_point);
+    RUN(test_rdp_bilerp_edges);
 }

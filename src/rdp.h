@@ -23,6 +23,7 @@
  * conversion), TEXTURE_RECTANGLE(_FLIP); no perspective, LOD, bilinear
  * filtering or TLUT yet (counted in not_drawn).
  * Step 3d-2b: TLUT (palette) sampling for point-sampled textures.
+ * Step 3d-3a: bilinear filtering (with and without TLUT, mid_texel) in 1-cycle.
  * Every other drawing command, cycle type and feature (textures, Z, COPY,
  * 4/8-bit color images in 1/2-cycle) is parsed and counted in
  * not_drawn, not drawn yet (later steps); for triangles the edge walker still
