@@ -1927,3 +1927,9 @@ Mutation check:
 - Dillon's: 26 of 26.
 
 **Still below 60 in heavy scenes.** What remains there is the RSP interpreter (scalar dispatch costs more than the vector math), the CPU core, and serial RDP work.
+
+## RSP vector unit: per-opcode loops, whole-register lane access (2026-12-04)
+
+exec_vu has one loop per multiply opcode instead of selecting VMUL/VMAC inside the loop, a table for the broadcast modifier, and lanes_get/lanes_put (16-byte copy plus byte swap). rsp_step fetches with one 32-bit load. The arithmetic is unchanged.
+
+**Measured: no measurable change.** Single-thread CPU time over 2,400 MM fields was 71.5–74.4 s for both old and new. The compiler was already handling the old form well; scalar dispatch in rsp_step costs more than the vector math. Kept because results are identical (unit tests; nemu64: the same 46 failures, its RSP tests included; MM 3,600 frames identical) and the code is no harder to read.

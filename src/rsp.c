@@ -131,6 +131,17 @@ static uint8_t dm(const Rsp *rsp, uint32_t a) { return rsp->dmem[a & 0xFFFu]; }
 static void dm_w(Rsp *rsp, uint32_t a, uint8_t v) { rsp->dmem[a & 0xFFFu] = v; }
 
 static uint16_t lane(const uint8_t *v, unsigned i) { return (uint16_t)(v[2 * i] << 8 | v[2 * i + 1]); }
+/* speed: all 8 lanes of a register (big-endian bytes) at once */
+static inline void lanes_get(const uint8_t *v, uint16_t out[8]) {
+    uint16_t w[8];
+    memcpy(w, v, 16);
+    for (unsigned i = 0; i < 8; i++) out[i] = __builtin_bswap16(w[i]);
+}
+static inline void lanes_put(uint8_t *v, const uint16_t in[8]) {
+    uint16_t w[8];
+    for (unsigned i = 0; i < 8; i++) w[i] = __builtin_bswap16(in[i]);
+    memcpy(v, w, 16);
+}
 static void set_lane(uint8_t *v, unsigned i, uint16_t x) {
     v[2 * i] = (uint8_t)(x >> 8);
     v[2 * i + 1] = (uint8_t)x;
@@ -341,6 +352,9 @@ static unsigned bsel(unsigned e, unsigned i) {
     return e & 7u;                           /* single lane */
 }
 
+/* speed: bsel(e, i) for every e and i */
+static uint8_t bsel_tab[16][8];
+
 /* Signed clamping (wiki "Clamping"): the 48-bit accumulator clamped to the
    32-bit signed range, then the requested 16-bit slice extracted. The wiki
    does not say which bits are clamped; this reading (mid slice: 0x8000 /
@@ -369,6 +383,8 @@ static uint16_t clamp_unsigned(uint64_t a) {
    binary search (ares counts up one by one; same result). */
 static uint16_t rcp_tab[512], rsq_tab[512];
 static void build_tables(void) {
+    for (unsigned e = 0; e < 16; e++)
+        for (unsigned l = 0; l < 8; l++) bsel_tab[e][l] = (uint8_t)bsel(e, l);
     if (rcp_tab[0])
         return;
     rcp_tab[0] = 0xFFFF;
@@ -441,51 +457,48 @@ static void exec_single_lane(Rsp *rsp, uint32_t instr) {
 
 static void exec_vu(Rsp *rsp, uint32_t instr) {
     unsigned op = instr & 63u, e = VE(instr);
-    const uint8_t *vs = rsp->vr[VS_(instr)], *vtr = rsp->vr[VT_(instr)];
-    uint16_t s[8], t[8], d[8];
-    for (unsigned i = 0; i < 8; i++) {
-        s[i] = lane(vs, i);
-        t[i] = lane(vtr, bsel(e, i));
-    }
+    uint16_t s[8], t[8], d[8], tr[8];
+    lanes_get(rsp->vr[VS_(instr)], s);
+    lanes_get(rsp->vr[VT_(instr)], tr);
+    if (e < 2) memcpy(t, tr, sizeof t);
+    else for (unsigned i = 0; i < 8; i++) t[i] = tr[bsel_tab[e][i]];
     uint64_t *acc = rsp->acc;
     switch (op) {
     /* Multiplies (wiki table; exact accumulator arithmetic per hardware,
        nemu64-test op_vm*.rs, as ares). vs is the S/U "first" operand. */
-    case 0x00: case 0x01: case 0x08: case 0x09: /* VMULF, VMULU, VMACF, VMACU */
-        for (unsigned i = 0; i < 8; i++) {
-            int64_t p = (int64_t)(int16_t)s[i] * (int16_t)t[i] * 2;
-            acc[i] = op < 8 ? acc48(p + 0x8000) : acc48(sext48(acc[i]) + p);
-            d[i] = (op & 1) ? clamp_unsigned(acc[i]) : clamp_mid(acc[i]);
+    /* speed: one loop per opcode (VMUL/VMAC selected outside the loop);
+       the arithmetic is the same for each. */
+#define MULOP(EXPR_P, ACCUM, OUT)                                         \
+        for (unsigned i = 0; i < 8; i++) {                                \
+            int64_t p = (EXPR_P);                                         \
+            acc[i] = (ACCUM) ? acc48(sext48(acc[i]) + p) : acc48(p);      \
+            d[i] = (OUT);                                                 \
         }
-        break;
-    case 0x04: case 0x0C: /* VMUDL, VMADL: U * U >> 16 */
-        for (unsigned i = 0; i < 8; i++) {
-            int64_t p = (int64_t)(((uint32_t)s[i] * t[i]) >> 16);
-            acc[i] = op == 0x04 ? acc48(p) : acc48(sext48(acc[i]) + p);
-            d[i] = op == 0x04 ? (uint16_t)acc[i] : clamp_low(acc[i]);
-        }
-        break;
-    case 0x05: case 0x0D: /* VMUDM, VMADM: S(vs) * U(vt) */
-        for (unsigned i = 0; i < 8; i++) {
-            int64_t p = (int64_t)(int16_t)s[i] * t[i];
-            acc[i] = op == 0x05 ? acc48(p) : acc48(sext48(acc[i]) + p);
-            d[i] = op == 0x05 ? (uint16_t)(acc[i] >> 16) : clamp_mid(acc[i]);
-        }
-        break;
-    case 0x06: case 0x0E: /* VMUDN, VMADN: U(vs) * S(vt) */
-        for (unsigned i = 0; i < 8; i++) {
-            int64_t p = (int64_t)s[i] * (int16_t)t[i];
-            acc[i] = op == 0x06 ? acc48(p) : acc48(sext48(acc[i]) + p);
-            d[i] = op == 0x06 ? (uint16_t)acc[i] : clamp_low(acc[i]);
-        }
-        break;
-    case 0x07: case 0x0F: /* VMUDH, VMADH: S * S << 16 */
-        for (unsigned i = 0; i < 8; i++) {
-            int64_t p = (int64_t)(int16_t)s[i] * (int16_t)t[i] * 65536;
-            acc[i] = op == 0x07 ? acc48(p) : acc48(sext48(acc[i]) + p);
-            d[i] = clamp_mid(acc[i]);
-        }
-        break;
+    case 0x00: /* VMULF */
+        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2 + 0x8000, 0, clamp_mid(acc[i])) break;
+    case 0x01: /* VMULU */
+        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2 + 0x8000, 0, clamp_unsigned(acc[i])) break;
+    case 0x08: /* VMACF */
+        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2, 1, clamp_mid(acc[i])) break;
+    case 0x09: /* VMACU */
+        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2, 1, clamp_unsigned(acc[i])) break;
+    case 0x04: /* VMUDL: U * U >> 16 */
+        MULOP((int64_t)(((uint32_t)s[i] * t[i]) >> 16), 0, (uint16_t)acc[i]) break;
+    case 0x0C: /* VMADL */
+        MULOP((int64_t)(((uint32_t)s[i] * t[i]) >> 16), 1, clamp_low(acc[i])) break;
+    case 0x05: /* VMUDM: S(vs) * U(vt) */
+        MULOP((int64_t)(int16_t)s[i] * t[i], 0, (uint16_t)(acc[i] >> 16)) break;
+    case 0x0D: /* VMADM */
+        MULOP((int64_t)(int16_t)s[i] * t[i], 1, clamp_mid(acc[i])) break;
+    case 0x06: /* VMUDN: U(vs) * S(vt) */
+        MULOP((int64_t)s[i] * (int16_t)t[i], 0, (uint16_t)acc[i]) break;
+    case 0x0E: /* VMADN */
+        MULOP((int64_t)s[i] * (int16_t)t[i], 1, clamp_low(acc[i])) break;
+    case 0x07: /* VMUDH: S * S << 16 */
+        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 65536, 0, clamp_mid(acc[i])) break;
+    case 0x0F: /* VMADH */
+        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 65536, 1, clamp_mid(acc[i])) break;
+#undef MULOP
     /* NOT FROM THE WIKI (hardware: nemu64-test VMULQ, VMACQ, VRNDN, VRNDP;
        algorithm as ares). */
     case 0x03: /* VMULQ */
@@ -523,7 +536,8 @@ static void exec_vu(Rsp *rsp, uint32_t instr) {
     case 0x10: case 0x11: /* VADD, VSUB: vs +/- vt +/- carry, clamped */
         for (unsigned i = 0; i < 8; i++) {
             int32_t c = (rsp->vco >> i) & 1;
-            int32_t r = op == 0x10 ? (int16_t)s[i] + (int16_t)t[i] + c : (int16_t)s[i] - (int16_t)t[i] - c;
+            int32_t tt = op == 0x10 ? (int16_t)t[i] + c : -((int16_t)t[i] + c); /* speed: branch-free lanes */
+            int32_t r = (int16_t)s[i] + tt;
             acc[i] = (acc[i] & ~0xFFFFull) | (uint16_t)r;
             d[i] = (uint16_t)clamp16(r);
         }
@@ -660,9 +674,7 @@ static void exec_vu(Rsp *rsp, uint32_t instr) {
         }
         break;
     }
-    uint8_t *vd = rsp->vr[VD_(instr)];
-    for (unsigned i = 0; i < 8; i++)
-        set_lane(vd, i, d[i]);
+    lanes_put(rsp->vr[VD_(instr)], d);
 }
 
 static void exec_cop2(Rsp *rsp, uint32_t instr) {
@@ -674,8 +686,9 @@ static void exec_cop2(Rsp *rsp, uint32_t instr) {
 
 void rsp_step(Rsp *rsp) {
     uint32_t cur = rsp->pc;
-    uint32_t instr = (uint32_t)rsp->imem[cur] << 24 | (uint32_t)rsp->imem[cur + 1] << 16 |
-                     (uint32_t)rsp->imem[cur + 2] << 8 | rsp->imem[cur + 3];
+    uint32_t instr;
+    memcpy(&instr, rsp->imem + cur, 4);
+    instr = __builtin_bswap32(instr); /* big-endian word */
     /* "When PC reaches the last opcode (at 0xFFC), execution continues to
        the first opcode in IMEM". A branch taken by the previous instruction
        redirects after this one (its delay slot). */
