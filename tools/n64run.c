@@ -23,8 +23,8 @@
  * A picture is taken each time V_CURRENT wraps (the end of a field).
  *
  * Controller 1 (keyboard or the first SDL gamepad):
- *   stick: arrow keys (Shift: half way)   A: X       B: C       Z: Z
- *   Start: Enter   L: A   R: S   C buttons: I J K L   D-pad: T F G H
+ *   stick: W A S D or arrow keys (Shift: half way)   A: X   B: C   Z: Z
+ *   Start: Enter   L: Q   R: E   C buttons: I J K L   D-pad: T F G H
  */
 #include <stdio.h>
 #include <unistd.h>
@@ -179,7 +179,7 @@ static uint32_t read_pad(SDL_Gamepad *gp) {
     uint32_t b = 0;
     static const struct { SDL_Scancode sc; uint32_t bit; } map[] = {
         { SDL_SCANCODE_X, PAD_A }, { SDL_SCANCODE_C, PAD_B }, { SDL_SCANCODE_Z, PAD_Z },
-        { SDL_SCANCODE_RETURN, PAD_START }, { SDL_SCANCODE_A, PAD_L }, { SDL_SCANCODE_S, PAD_R },
+        { SDL_SCANCODE_RETURN, PAD_START }, { SDL_SCANCODE_Q, PAD_L }, { SDL_SCANCODE_E, PAD_R },
         { SDL_SCANCODE_I, PAD_CUP }, { SDL_SCANCODE_K, PAD_CDOWN }, { SDL_SCANCODE_J, PAD_CLEFT },
         { SDL_SCANCODE_L, PAD_CRIGHT }, { SDL_SCANCODE_T, PAD_UP }, { SDL_SCANCODE_G, PAD_DOWN },
         { SDL_SCANCODE_F, PAD_LEFT }, { SDL_SCANCODE_H, PAD_RIGHT },
@@ -187,8 +187,10 @@ static uint32_t read_pad(SDL_Gamepad *gp) {
     for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
         if (k[map[i].sc]) b |= map[i].bit;
     int mag = (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) ? 40 : 80;
-    int x = (k[SDL_SCANCODE_RIGHT] ? mag : 0) - (k[SDL_SCANCODE_LEFT] ? mag : 0);
-    int y = (k[SDL_SCANCODE_UP] ? mag : 0) - (k[SDL_SCANCODE_DOWN] ? mag : 0);
+    int right = k[SDL_SCANCODE_RIGHT] || k[SDL_SCANCODE_D], left = k[SDL_SCANCODE_LEFT] || k[SDL_SCANCODE_A];
+    int up = k[SDL_SCANCODE_UP] || k[SDL_SCANCODE_W], down = k[SDL_SCANCODE_DOWN] || k[SDL_SCANCODE_S];
+    int x = (right ? mag : 0) - (left ? mag : 0);
+    int y = (up ? mag : 0) - (down ? mag : 0);
     if (gp) {
         static const struct { SDL_GamepadButton btn; uint32_t bit; } gm[] = {
             { SDL_GAMEPAD_BUTTON_SOUTH, PAD_A }, { SDL_GAMEPAD_BUTTON_WEST, PAD_B },
