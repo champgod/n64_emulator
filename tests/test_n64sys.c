@@ -1215,6 +1215,79 @@ static void test_ai_playback(void) {
     CHECK_EQ(ai_n, 24);
 }
 
+/* ---- CPU fast path (speed only): same results as the bus path -------------- */
+
+/* Random kernel-mode programs of loads and stores (every width, the
+   unaligned group, kseg0 and kseg1 bases, some 64-bit ones, MI repeat mode
+   armed by a store to MI_MODE, Watch exceptions, sign-extension address
+   errors) run with and without the Vr4300Bus fast path; CPU state and
+   RDRAM must match. Exceptions go to the vector, which holds NOPs. */
+static void put32be(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static uint8_t fp_ram[N64_RDRAM_SIZE];
+static unsigned fp_repeat_armed;
+static void fp_run(unsigned seed, int fast, Vr4300 *out_cpu) {
+    boot_sys();
+    srand(seed);
+    static const uint32_t ops[] = { 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x37, 0x1A, 0x1B,
+                                    0x28, 0x29, 0x2A, 0x2B, 0x2E, 0x3F, 0x2C, 0x2D }; /* LB..LWU LD LDL LDR SB..SWR SD SDL SDR */
+    for (uint32_t i = 0; i < 400; i++) {
+        uint32_t op = ops[(unsigned)rand() % (sizeof ops / sizeof ops[0])], rs = 1 + (unsigned)rand() % 3;
+        uint32_t rt = 4 + (unsigned)rand() % 8, off = (unsigned)rand() % 0x400;
+        uint32_t w = op << 26 | rs << 21 | rt << 16 | off;
+        if (rand() % 25 == 0) w = 0xAC000000u | 13u << 21 | 14u << 16; /* SW r14, 0(r13): MI_MODE (repeat) */
+        if (rand() % 30 == 0) w = 0x24000000u | 1u << 16 | ((unsigned)rand() & 0xFFFFu); /* ADDIU r1, r0, imm: a kuseg/odd base */
+        put32be(sys.rdram + 0x1000 + 4 * i, w);
+    }
+    for (uint32_t i = 0; i < 0x2000; i++) sys.rdram[0x100000 + i] = (uint8_t)rand();
+    Vr4300 *c = &sys.cpu;
+    vr4300_set_pc(c, 0xFFFFFFFF80001000ull);
+    c->cp0_status = VR4300_STATUS_CU0 | VR4300_STATUS_CU1;
+    c->gpr[1] = 0xFFFFFFFF80100000ull; c->gpr[2] = 0xFFFFFFFFA0100800ull; c->gpr[3] = 0xFFFFFFFF80101000ull;
+    for (unsigned r = 4; r < 12; r++) c->gpr[r] = (uint64_t)rand() << 33 ^ (uint64_t)rand() << 11 ^ (uint64_t)rand();
+    c->gpr[13] = 0xFFFFFFFFA4300000ull; c->gpr[14] = 0x100u | ((unsigned)rand() & 0x3Fu); /* set repeat mode, length */
+    c->cp0_watchlo = (0x100000u + ((unsigned)rand() % 0x400u)) & ~7u;
+    c->cp0_watchlo |= (unsigned)rand() % 4u;
+    if (!fast) sys.bus.fast_ram = NULL;
+    for (unsigned n = 0; n < 600; n++) {
+        n64sys_step(&sys);
+        fp_repeat_armed += (sys.mi_mode & 0x80u) != 0;
+        if ((uint32_t)c->pc == 0x80000180u + 0x40u) { /* past the vector's NOPs: resume after the fault */
+            c->cp0_status &= ~VR4300_STATUS_EXL;
+            vr4300_set_pc(c, c->cp0_epc + 4);
+        }
+    }
+    *out_cpu = *c;
+    memcpy(fp_ram, sys.rdram, N64_RDRAM_SIZE);
+}
+static void test_cpu_fast_path_same(void) {
+    static uint8_t ram_slow[N64_RDRAM_SIZE];
+    Vr4300 a, b;
+    unsigned bad = 0, exc = 0, rep = 0;
+    for (unsigned t = 0; t < 40; t++) {
+        fp_run(1000 + t, 0, &a);
+        memcpy(ram_slow, fp_ram, N64_RDRAM_SIZE);
+        fp_run(1000 + t, 1, &b);
+        int same = memcmp(ram_slow, fp_ram, N64_RDRAM_SIZE) == 0 && memcmp(a.gpr, b.gpr, sizeof a.gpr) == 0 &&
+                   a.pc == b.pc && a.cp0_epc == b.cp0_epc && a.cp0_cause == b.cp0_cause && a.bad_vaddr == b.bad_vaddr &&
+                   a.cp0_status == b.cp0_status && a.cp0_count == b.cp0_count && a.cp0_random == b.cp0_random;
+        if (!same && bad < 3) {
+            unsigned firstram = 0xFFFFFFFFu;
+            for (unsigned i = 0; i < N64_RDRAM_SIZE; i++) if (ram_slow[i] != fp_ram[i]) { firstram = i; break; }
+            printf("    fast path differs: seed %u ram@%x (%02x/%02x) pc %llx/%llx cause %x/%x st %x/%x\n", 1000 + t, firstram,
+                   firstram < N64_RDRAM_SIZE ? ram_slow[firstram] : 0, firstram < N64_RDRAM_SIZE ? fp_ram[firstram] : 0,
+                   (unsigned long long)a.pc, (unsigned long long)b.pc, a.cp0_cause, b.cp0_cause, a.cp0_status, b.cp0_status);
+            for (unsigned r = 0; r < 32; r++) if (a.gpr[r] != b.gpr[r]) printf("      r%u %llx/%llx\n", r, (unsigned long long)a.gpr[r], (unsigned long long)b.gpr[r]);
+        }
+        bad += !same;
+        exc += (b.cp0_cause >> 2 & 31u) != 0;
+        rep += (sys.mi_mode & 0x80u) == 0; /* weak: repeat stores happened is seen in coverage below */
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(exc > 5, 1);
+    CHECK_EQ(fp_repeat_armed > 20, 1); /* repeat mode was armed for some following stores */
+    (void)rep;
+}
+
 void run_n64sys_tests(void) {
     RUN(test_memory_map);
     RUN(test_mi);
@@ -1239,6 +1312,7 @@ void run_n64sys_tests(void) {
     RUN(test_save_detect);
     RUN(test_ai_queue);
     RUN(test_ai_playback);
+    RUN(test_cpu_fast_path_same);
     RUN(test_vi);
     RUN(test_hle_boot);
     RUN(test_cart_latch);

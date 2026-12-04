@@ -33,7 +33,7 @@ static int mem_read(void *ctx, uint64_t addr, unsigned size, uint64_t *out) {
 }
 
 static TestMem mem;
-static Vr4300Bus bus = { &mem, mem_read, NULL }; /* fetch only */
+static Vr4300Bus bus = { &mem, mem_read, NULL, NULL, 0, 0 }; /* fetch only */
 static Vr4300 cpu;
 
 static void put(uint64_t addr, uint32_t word) {

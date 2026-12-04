@@ -140,7 +140,10 @@ int vr4300_64bit_addressing(const Vr4300 *cpu) {
 
 /* In 32-bit addressing mode the PC is a 32-bit value (the "32" Operation
    lines); it is held sign-extended in the 64-bit fields. */
-static uint64_t addr_wrap(const Vr4300 *cpu, uint64_t a) {
+static inline uint64_t addr_wrap(const Vr4300 *cpu, uint64_t a) {
+    /* speed: with KX = SX = UX = 0 addressing is 32-bit in every mode */
+    if (!(cpu->cp0_status & (VR4300_STATUS_KX | VR4300_STATUS_SX | VR4300_STATUS_UX)))
+        return sext32((uint32_t)a);
     return vr4300_64bit_addressing(cpu) ? a : sext32((uint32_t)a);
 }
 
@@ -157,10 +160,11 @@ static Vr4300Result raise(Vr4300 *cpu, int code) {
     return VR4300_EXCEPTION;
 }
 
-#define REQUIRE_64BIT()                               \
-    do {                                              \
-        if (!vr4300_64bit_ops_enabled(cpu))           \
-            return raise(cpu, VR4300_EXC_RI);         \
+#define REQUIRE_64BIT()                                                      \
+    do { /* speed: KSU = 00 is Kernel mode, where 64-bit ops are valid */   \
+        if ((cpu->cp0_status & VR4300_STATUS_KSU_MASK) &&                    \
+            !vr4300_64bit_ops_enabled(cpu))                                  \
+            return raise(cpu, VR4300_EXC_RI);                                \
     } while (0)
 
 static int kernel_mode(const Vr4300 *cpu) {
@@ -184,6 +188,37 @@ static unsigned re_xor(const Vr4300 *cpu, unsigned size) {
         (st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)))
         return 0;
     return 7u & (8u - size);
+}
+
+/*
+ * Speed: the common case of translation. With the MMU on, KSU = 00 (Kernel
+ * mode whatever EXL/ERL are) and KX = 0 (32-bit addressing), kseg0 and kseg1
+ * are unmapped (pa = va - base), there is no reverse endian, and a
+ * sign-extended va in 0xFFFFFFFF80000000..0xFFFFFFFFBFFFFFFF is valid.
+ * segment() gives the same result for these; anything else takes the full
+ * path.
+ */
+static inline int fast_kseg(const Vr4300 *cpu, uint64_t va, uint64_t *pa) {
+    if (!cpu->mmu || (cpu->cp0_status & (VR4300_STATUS_KSU_MASK | VR4300_STATUS_KX)))
+        return 0;
+    if (va - 0xFFFFFFFF80000000ull >= 0x40000000ull)
+        return 0;
+    *pa = (uint32_t)va & 0x1FFFFFFFu;
+    return 1;
+}
+
+static inline uint64_t fast_get(const uint8_t *p, unsigned size) {
+    switch (size) {
+    case 1: return p[0];
+    case 2: return (uint64_t)p[0] << 8 | p[1];
+    case 4: { uint32_t w; memcpy(&w, p, 4); return __builtin_bswap32(w); }
+    case 8: { uint64_t d; memcpy(&d, p, 8); return __builtin_bswap64(d); }
+    default: { /* 3, 5, 6, 7: the unaligned group */
+        uint64_t v = 0;
+        for (unsigned i = 0; i < size; i++) v = v << 8 | p[i];
+        return v;
+    }
+    }
 }
 
 /* ---- jumps and branches (section 16.3, pp.385-400, 435-438) -------------- */
@@ -707,12 +742,22 @@ static uint64_t low_mask(unsigned bits) {
 }
 
 static Vr4300Result bus_read(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t *out) {
+    const Vr4300Bus *b = cpu->bus;
+    if (b && b->fast_ram && pa + size <= b->fast_ram_size) {
+        *out = fast_get(b->fast_ram + pa, size);
+        return VR4300_OK;
+    }
     if (!cpu->bus || !cpu->bus->read || cpu->bus->read(cpu->bus->ctx, pa, size, out) != 0)
         return raise(cpu, VR4300_EXC_DBE); /* BadVAddr is not set for bus errors (p.164) */
     return VR4300_OK;
 }
 
 static Vr4300Result bus_write(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t val) {
+    const Vr4300Bus *b = cpu->bus;
+    if (b && b->fast_ram && b->fast_ram_writes && pa + size <= b->fast_ram_size) {
+        for (unsigned i = size; i-- > 0; val >>= 8) b->fast_ram[pa + i] = (uint8_t)val;
+        return VR4300_OK;
+    }
     if (!cpu->bus || !cpu->bus->write ||
         cpu->bus->write(cpu->bus->ctx, pa, size, val) != 0) /* unmasked: see Vr4300Bus */
         return raise(cpu, VR4300_EXC_DBE);
@@ -732,10 +777,12 @@ static Vr4300Result data_translate(Vr4300 *cpu, uint64_t ea, int store, uint64_t
        AdEL/AdES when it is not a sign-extended 32-bit value, with the full
        64-bit address in BadVAddr (nemu64-test "LW/SW with address not
        sign extended"). History: the sum was wrapped to sext32. */
-    if (!vr4300_64bit_addressing(cpu) && ea != sext32((uint32_t)ea))
-        return address_error(cpu, ea, store);
-    if (vr4300_translate(cpu, ea, store ? VR4300_ACCESS_STORE : VR4300_ACCESS_LOAD, pa) != VR4300_OK)
-        return VR4300_EXCEPTION;
+    if (!fast_kseg(cpu, ea, pa)) {
+        if (!vr4300_64bit_addressing(cpu) && ea != sext32((uint32_t)ea))
+            return address_error(cpu, ea, store);
+        if (vr4300_translate(cpu, ea, store ? VR4300_ACCESS_STORE : VR4300_ACCESS_LOAD, pa) != VR4300_OK)
+            return VR4300_EXCEPTION;
+    }
     if (!(cpu->cp0_status & VR4300_STATUS_EXL) && (cpu->cp0_watchlo & (store ? 1u : 2u)) &&
         (((uint32_t)*pa ^ cpu->cp0_watchlo) & 0xFFFFFFF8u) == 0)
         return raise(cpu, VR4300_EXC_WATCH);
@@ -1863,14 +1910,18 @@ static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {
     /* Instruction fetch: must be word aligned (16.3, 6.4.7), then translated. */
     if (cur & 3)
         return address_error(cpu, cur, 0);
-    if (vr4300_translate(cpu, cur, VR4300_ACCESS_FETCH, &pa) != VR4300_OK)
-        return VR4300_EXCEPTION;
-    /* Reverse endian in User mode (9.3.4) also applies to fetches: a word
-       access, pAddr xor (ReverseEndian || 0^2). The manual states it for
-       "the User mode" in general; nemu64-test "RE user mode execute"
-       confirms instructions are fetched swapped. */
-    if (bus->read(bus->ctx, pa ^ re_xor(cpu, 4), 4, &word) != 0)
-        return raise(cpu, VR4300_EXC_IBE);
+    if (fast_kseg(cpu, cur, &pa) && bus->fast_ram && pa + 4 <= bus->fast_ram_size) {
+        word = fast_get(bus->fast_ram + pa, 4); /* speed: same as below for this case */
+    } else {
+        if (vr4300_translate(cpu, cur, VR4300_ACCESS_FETCH, &pa) != VR4300_OK)
+            return VR4300_EXCEPTION;
+        /* Reverse endian in User mode (9.3.4) also applies to fetches: a word
+           access, pAddr xor (ReverseEndian || 0^2). The manual states it for
+           "the User mode" in general; nemu64-test "RE user mode execute"
+           confirms instructions are fetched swapped. */
+        if (bus->read(bus->ctx, pa ^ re_xor(cpu, 4), 4, &word) != 0)
+            return raise(cpu, VR4300_EXC_IBE);
+    }
 
     cpu->cur_pc = cur;
     cpu->pc = saved_next;
@@ -1897,7 +1948,10 @@ static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {
 
 Vr4300Result vr4300_step(Vr4300 *cpu, const Vr4300Bus *bus) {
     Vr4300Result res = step_instruction(cpu, bus);
-    vr4300_add_pclocks(cpu, 1); /* timing model: one PClock per step */
+    /* timing model: one PClock per step (vr4300_add_pclocks(cpu, 1)) */
+    cpu->count_phase ^= 1u;
+    if (cpu->count_phase == 0 && ++cpu->cp0_count == cpu->cp0_compare)
+        cpu->cp0_cause |= VR4300_CAUSE_IP7;
     return res;
 }
 

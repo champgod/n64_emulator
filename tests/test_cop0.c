@@ -33,7 +33,7 @@ static int pwrite(void *ctx, uint64_t addr, unsigned size, uint64_t val) {
     return tmem_write(ctx, addr, size, val);
 }
 
-static const Vr4300Bus pbus = { NULL, pread, pwrite };
+static const Vr4300Bus pbus = { NULL, pread, pwrite, NULL, 0, 0 };
 
 static void rom_put32(uint32_t pa, uint32_t w) {
     rom[pa - ROM_BASE + 0] = (uint8_t)(w >> 24);

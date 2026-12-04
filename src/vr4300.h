@@ -117,6 +117,13 @@ typedef struct {
        built from the register (nemu64-test sp_memory/pif_memory/cart_memory;
        NOT FROM THE MANUAL). Memory-like devices use only the low bytes. */
     int (*write)(void *ctx, uint64_t addr, unsigned size, uint64_t val);
+    /* Optional fast path (speed only, same results): physical addresses
+       0..fast_ram_size-1 are plain big-endian memory at fast_ram, read
+       without calling `read`, and written without calling `write` while
+       fast_ram_writes is nonzero. NULL: always use read/write. */
+    uint8_t *fast_ram;
+    uint32_t fast_ram_size;
+    int fast_ram_writes;
 } Vr4300Bus;
 
 /* One TLB entry (Figure 5-9). hi holds R || VPN2 || ASID with the PageMask

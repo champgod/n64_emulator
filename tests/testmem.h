@@ -44,7 +44,7 @@ static int tmem_write(void *ctx, uint64_t addr, unsigned size, uint64_t val) {
     return 0;
 }
 
-static const Vr4300Bus tbus = { NULL, tmem_read, tmem_write };
+static const Vr4300Bus tbus = { NULL, tmem_read, tmem_write, NULL, 0, 0 };
 
 static void tmem_reset(uint64_t base) {
     memset(&tmem, 0, sizeof tmem);

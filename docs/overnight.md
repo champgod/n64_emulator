@@ -1751,3 +1751,30 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,480,620 checks, 0 failures.
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## CPU speed, step 1: fast paths, LTO (2026-12-04)
+
+**Benchmark:** `n64run n64-systemtest.z64 --headless --frames 60`, which is about 93M instructions. It went from 4.4 s to 2.3 s, about 1.9× faster: roughly 40M instructions/s, or 26 VI fields/s, about 43% of full speed. This ROM is a test suite, not a game; real game code (libultra, idle loops) will behave differently.
+
+**Changes (results are unchanged by design):**
+- **`Vr4300Bus` fast RDRAM:** new optional `fast_ram`/`fast_ram_size`/`fast_ram_writes`. The core reads and writes RDRAM directly, without the bus callback. n64sys clears `fast_ram_writes` while MI repeat mode is armed, so that write still goes through `bus_write`.
+- **`fast_kseg`:** with the MMU on, KSU = 00 and KX = 0, KSEG0/KSEG1 addresses translate as va & 0x1FFFFFFF. Fetch and `data_translate` skip segment(), the TLB and the RE xor in that case. The Watch check is kept.
+- **Count/Compare** and **`addr_wrap`** (KX = SX = UX = 0 means 32-bit addressing) are inlined, and `REQUIRE_64BIT` skips the mode function in Kernel mode.
+- **VI line length** is cached per H_TOTAL value; it was a 64-bit division per instruction.
+- **Release build** uses `-O2 -flto`, measured against -O3 and -mcpu=native, which were not faster.
+
+**Bug in my fast path, found by the new differential test (fixed before commit):** `fast_get` read 8 bytes for the unaligned group's 3/5/6/7-byte accesses.
+
+**Test:** `test_cpu_fast_path_same`, 40 seeds. Each runs a random kernel-mode program of loads and stores: every width, LWL/LDL…, KSEG0/KSEG1/odd bases, MI_MODE stores arming repeat mode, Watch, and sign-extension address errors. It runs once with the fast path and once without, and compares GPRs, PC, EPC, Cause, BadVAddr, Status, Count, Random and all of RDRAM. My first version armed repeat mode with the wrong bit (0x80 instead of 0x100); fixed, and the test now checks that repeat mode was armed.
+
+**Test history:** the bus initialisers in `tests/test_branch.c`, `tests/testmem.h`, `tests/test_cop0.c` and `tools/romtest.c` gained the three new fields as NULL/0, so those tests keep using their own bus path.
+
+**Results:**
+- Unit tests: 4,480,703 checks, 0 failures.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+
+**Next candidates:**
+- A decoded-instruction cache, to avoid decoding the same instruction again.
+- Idle-loop fast-forward. libultra's idle thread spins in a loop until an interrupt; skipping ahead to the next event would leave results unchanged, but it needs an event scheduler.
+- Both need a real game workload to judge. None is available here.

@@ -36,7 +36,7 @@ clean:
 
 # Front end (SDL3 from Homebrew), release build: make n64run; ./build/n64run rom.z64
 SDL_PREFIX ?= /opt/homebrew
-RELFLAGS := -std=c11 -O2 -DNDEBUG -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror
+RELFLAGS := -std=c11 -O2 -flto -DNDEBUG -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror
 .PHONY: n64run
 n64run: build/n64run
 

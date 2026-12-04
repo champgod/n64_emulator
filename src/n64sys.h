@@ -85,6 +85,7 @@ typedef struct N64Sys {
     /* VI (0x04400000), 14 registers; vi[4] is V_CURRENT */
     uint32_t vi[14];
     uint32_t vi_line_clock;
+    uint32_t vi_line_htotal, vi_line_len; /* speed: line length cached for this H_TOTAL */
     /* AI (0x04500000): ai[0] DRAM_ADDR, ai[2] CONTROL, ai[4] DACRATE, ai[5]
        BITRATE as written; the DMA queue (wiki: double-buffered) */
     uint32_t ai[6];

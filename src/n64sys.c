@@ -447,6 +447,7 @@ static void mi_reg_write(N64Sys *s, uint32_t a, uint32_t v) {
         if ((v & 0x1000u) && !(v & 0x2000u)) m &= ~0x200u;
         if ((v & 0x2000u) && !(v & 0x1000u)) m |= 0x200u;
         s->mi_mode = m;
+        s->bus.fast_ram_writes = !(m & 0x80u); /* repeat mode: writes go through bus_write */
         if (v & 0x800u)
             mi_clear(s, N64_MI_DP);
         break;
@@ -691,6 +692,7 @@ static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
     uint32_t a = (uint32_t)addr64;
     if (a < 0x03F00000u && (s->mi_mode & 0x80u)) {
         s->mi_mode &= ~0x80u; /* repeat mode applies to one write */
+        s->bus.fast_ram_writes = 1;
         rdram_write_repeat(s, a, size, val);
     } else if (a < N64_RDRAM_SIZE) {
         put_be(s->rdram + a, size, val);
@@ -741,8 +743,12 @@ void n64sys_tick(N64Sys *s, uint32_t pclocks) {
         ai_tick(s, pclocks);
     s->vi_line_clock += pclocks;
     uint32_t htotal = s->vi[7] & 0xFFFu;
-    uint32_t line = htotal ? (uint32_t)(((uint64_t)(htotal + 1u) * 93750000u + 24340906u) / 48681812u)
-                           : N64_PCLOCKS_PER_VI_LINE;
+    if (htotal != s->vi_line_htotal || !s->vi_line_len) {
+        s->vi_line_htotal = htotal;
+        s->vi_line_len = htotal ? (uint32_t)(((uint64_t)(htotal + 1u) * 93750000u + 24340906u) / 48681812u)
+                                : N64_PCLOCKS_PER_VI_LINE;
+    }
+    uint32_t line = s->vi_line_len;
     while (s->vi_line_clock >= line) {
         s->vi_line_clock -= line;
         uint32_t half_lines = s->vi[6] & 0x3FFu; /* V_SYNC: half-lines per field */
@@ -807,6 +813,9 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     s->bus.ctx = s;
     s->bus.read = bus_read;
     s->bus.write = bus_write;
+    s->bus.fast_ram = s->rdram; /* speed: direct RDRAM for the CPU */
+    s->bus.fast_ram_size = N64_RDRAM_SIZE;
+    s->bus.fast_ram_writes = 1;
     s->sp_status = N64_SP_HALTED; /* RSP halted at power-on */
     pif_joy_init(&s->joy);
     save_init(&s->save, rom_size >= 0x40 ? save_detect(rom, rom_size) : SAVE_NONE);
