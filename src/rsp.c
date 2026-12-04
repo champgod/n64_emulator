@@ -379,17 +379,20 @@ static uint8_t bsel_tab[16][8];
    does not say which bits are clamped; this reading (mid slice: 0x8000 /
    0x7FFF; low slice: 0x0000 / 0xFFFF) is the one hardware shows (nemu64-test
    VMADL/VMADN; same as ares accumulatorSaturate). */
+/* speed: bits 47:16 as a signed 32-bit value, which is sext48(a) >> 16
+   (a holds 48 bits); 32-bit selects vectorize */
+static inline int32_t acc_hi32(uint64_t a) { return (int32_t)(uint32_t)(a >> 16); }
 static uint16_t clamp_mid(uint64_t a) {
-    int64_t x = sext48(a) >> 16;
-    return x < -32768 ? 0x8000 : x > 32767 ? 0x7FFF : (uint16_t)x;
+    int32_t x = acc_hi32(a);
+    return (uint16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); /* 0x8000 / 0x7FFF */
 }
 static uint16_t clamp_low(uint64_t a) {
-    int64_t x = sext48(a) >> 16;
+    int32_t x = acc_hi32(a);
     return x < -32768 ? 0x0000 : x > 32767 ? 0xFFFF : (uint16_t)a;
 }
 /* Unsigned clamping (wiki): on bits 47:16, < 0 -> 0, > 32767 -> 65535. */
 static uint16_t clamp_unsigned(uint64_t a) {
-    int64_t x = sext48(a) >> 16;
+    int32_t x = acc_hi32(a);
     return x < 0 ? 0 : x > 32767 ? 0xFFFF : (uint16_t)x;
 }
 
@@ -490,12 +493,15 @@ static inline __attribute__((always_inline)) void exec_vu_k(Rsp *rsp, uint32_t i
        nemu64-test op_vm*.rs, as ares). vs is the S/U "first" operand. */
     /* speed: one loop per opcode (VMUL/VMAC selected outside the loop);
        the arithmetic is the same for each. */
+    /* speed: separate passes (products, accumulate, result) vectorize */
 #define MULOP(EXPR_P, ACCUM, OUT)                                         \
-        for (unsigned i = 0; i < 8; i++) {                                \
-            int64_t p = (EXPR_P);                                         \
+        {                                                                 \
+            int64_t pr[8];                                                \
+            for (unsigned i = 0; i < 8; i++) pr[i] = (EXPR_P);            \
             /* sext48(acc) + p, mod 2^48, is acc + p mod 2^48 */          \
-            acc[i] = (ACCUM) ? acc48((int64_t)(acc[i] + (uint64_t)p)) : acc48(p); \
-            d[i] = (OUT);                                                 \
+            for (unsigned i = 0; i < 8; i++)                              \
+                acc[i] = (ACCUM) ? acc48((int64_t)(acc[i] + (uint64_t)pr[i])) : acc48(pr[i]); \
+            for (unsigned i = 0; i < 8; i++) d[i] = (OUT);                \
         }
     case 0x00: /* VMULF */
         MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2 + 0x8000, 0, clamp_mid(acc[i])) break;

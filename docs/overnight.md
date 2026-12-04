@@ -1962,3 +1962,17 @@ Mutation check, all caught:
 - Dillon's: 26 of 26.
 
 **Next.** The multiply-accumulate handlers compile to scalar code (256 instructions for VMADH, no SIMD), and the VR4300 has the same nested-switch dispatch.
+
+## RSP multiplies: 32-bit clamps, separate passes (2026-12-04)
+
+The clamps read accumulator bits 47:16 as an int32 (`acc_hi32`, equal to sext48(a) >> 16 because the accumulator holds 48 bits) instead of a 64-bit sign extension. MULOP computes products, accumulates and results in separate passes. The compiler still emits scalar code (no NEON), but the replay drops from 9.0 to 8.6 ns per instruction, best of 8 on a noisy machine (same checksum).
+
+**Verification:**
+- Unit tests: 4,481,146 checks, 0 failures (threaded build too).
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+- MM: 3,600 frames identical.
+
+**Mutation check:**
+- Caught: the wrong shift in acc_hi32; the clamp_low bound.
+- Two survivors are equivalent: clamp_mid with `x < -32767` (x = −32768 gives 0x8000 either way) and clamp_unsigned with `x < 1` (x = 0 gives 0 either way).
