@@ -20,6 +20,7 @@
 #include "rsp.h"
 #include "rdp.h"
 #include "pif.h"
+#include "save.h"
 #include "vr4300.h"
 
 #define N64_RDRAM_SIZE 0x800000u /* 8 MiB (expansion pak fitted) */
@@ -62,6 +63,8 @@ typedef struct N64Sys {
     int pif_boot_done;   /* command 0x08 (terminate boot) seen */
     unsigned cic;        /* cartridge CIC model (pif_cic_detect), set by n64sys_init */
     uint32_t cic_seed;
+    Save save;           /* cartridge save (SRAM / FlashRAM / EEPROM), type from save_detect;
+                            a front end may save_init another type and load data */
     uint8_t isv_buf[0x200]; /* ISViewer buffer at cart 0x03FF0020 */
 
     /* SP interface (0x04040000) */

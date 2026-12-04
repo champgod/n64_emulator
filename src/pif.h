@@ -41,6 +41,9 @@ typedef struct PifJoy {
     uint8_t reset[5];   /* 0xFD seen for the channel */
     uint32_t pad[4];    /* controller state words (buttons, stick) */
     unsigned present;   /* bit n: a controller in port n */
+    /* channel 4 (cartridge): reply length, -1 no reply, -2 no device; NULL: no device */
+    int (*cart)(void *ctx, const uint8_t *cmd, unsigned tx, uint8_t *out);
+    void *cart_ctx;
 } PifJoy;
 
 void pif_joy_init(PifJoy *j);

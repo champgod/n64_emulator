@@ -1029,6 +1029,109 @@ static void test_pif_cic6105(void) {
     }
 }
 
+/* ---- Saves (wiki "Flash", "Joybus Protocol", "Memory map") ------------------ */
+
+static void pi_to_cart(uint32_t dram, uint32_t cart, uint32_t len) {
+    wr(0x04600000, 4, dram); wr(0x04600004, 4, cart); wr(0x04600008, 4, len - 1);
+    wr(0x04600010, 4, 2);
+}
+static void pi_from_cart(uint32_t dram, uint32_t cart, uint32_t len) {
+    wr(0x04600000, 4, dram); wr(0x04600004, 4, cart); wr(0x0460000C, 4, len - 1);
+    wr(0x04600010, 4, 2);
+}
+
+/* SRAM: 32 KiB at 0x08000000, by PI DMA both ways and CPU word access */
+static void test_save_sram(void) {
+    boot_sys();
+    save_init(&sys.save, SAVE_SRAM);
+    for (uint32_t i = 0; i < 0x400; i++) wr(0x00200000 + i, 1, (i * 7 + 3) & 0xFF);
+    pi_to_cart(0x200000, 0x08001000, 0x400);
+    pi_from_cart(0x210000, 0x08001000, 0x400);
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < 0x400; i++) bad += rd(0x00210000 + i, 1) != ((i * 7 + 3) & 0xFF);
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(sys.save.data[0x1001], 10);
+    CHECK_EQ(rd(0x08001000, 4), 0x030A1118u);
+    wr(0x08007FFC, 4, 0xDEADBEEF);
+    CHECK_EQ(sys.save.data[0x7FFF], 0xEF);
+    CHECK_EQ(rd(0x08007FFC, 4), 0xDEADBEEFu);
+}
+
+/* FlashRAM: silicon ID by DMA (0x11118001, 0x00C2, a byte-indexed MX29L1101
+   0x001D); load a page (unwritten bytes 0xFF), program it, the chip switches
+   to status mode with PROGRAM_OK; a write in status mode clears the status;
+   sector erase needs its setup and erases 16 KiB; chip erase. */
+static void test_save_flash(void) {
+    boot_sys();
+    save_init(&sys.save, SAVE_FLASH);
+    wr(0x08010000, 4, 0xE1000000u);
+    pi_from_cart(0x200000, 0x08000000, 8);
+    CHECK_EQ(rd(0x00200000, 4), 0x11118001u);
+    CHECK_EQ(rd(0x00200004, 4), 0x00C2001Du);
+    for (uint32_t i = 0; i < 128; i++) wr(0x00201000 + i, 1, i ^ 0x5A);
+    wr(0x08010000, 4, 0xB4000000u);
+    pi_to_cart(0x201000, 0x08000000, 100);         /* bytes 100..127 stay 0xFF */
+    wr(0x08010000, 4, 0xA5000000u | 0x203u);       /* page 0x203: sector 4 */
+    CHECK_EQ(rd(0x08000000, 4) & 0xFF, 0x04);       /* status mode, PROGRAM_OK */
+    CHECK_EQ(rd(0x08000000, 4), 0x00040004u);
+    wr(0x08000000, 4, 0);
+    CHECK_EQ(rd(0x08000000, 4), 0);
+    wr(0x08010000, 4, 0xF0000000u);
+    pi_from_cart(0x202000, 0x08000000 + 0x203 * 128, 128);
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < 128; i++) bad += rd(0x00202000 + i, 1) != (i < 100 ? (i ^ 0x5A) : 0xFF);
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(rd(0x08000000 + 0x203 * 128, 4), 0x5A5B5859u);
+    wr(0x08010000, 4, 0x78000000u);                  /* erase without setup: ignored */
+    CHECK_EQ(sys.save.data[0x203 * 128], 0x5A);
+    memset(sys.save.data + 0xC000, 0x11, 0xC000);  /* 0xC000..0x17FFF */
+    wr(0x08010000, 4, 0x4B000000u | 0x203u);         /* sector 4: 0x10000..0x13FFF */
+    wr(0x08010000, 4, 0x78000000u);
+    CHECK_EQ(rd(0x08000000, 4) & 0xFF, 0x08);         /* ERASE_OK (cleared above) */
+    CHECK_EQ(sys.save.data[0x10000], 0xFF); CHECK_EQ(sys.save.data[0x13FFF], 0xFF);
+    CHECK_EQ(sys.save.data[0xFFFF], 0x11); CHECK_EQ(sys.save.data[0x14000], 0x11);
+    wr(0x08010000, 4, 0x3C000000u);
+    wr(0x08010000, 4, 0x78000000u);
+    CHECK_EQ(sys.save.data[0xFFFF], 0xFF); CHECK_EQ(sys.save.data[0x14000], 0xFF);
+}
+
+/* EEPROM on joybus channel 4: info 00 80 00 (4 Kbit) / 00 C0 00 (16 Kbit),
+   write block (reply 0x00), read block; 4 Kbit blocks 64-255 repeat 0-63 */
+static void test_save_eeprom(void) {
+    for (unsigned big = 0; big < 2; big++) {
+        boot_sys();
+        save_init(&sys.save, big ? SAVE_EEP16K : SAVE_EEP4K);
+        static const uint8_t info[] = { 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0xEE, 0xEE, 0xEE, 0xFE };
+        pif_xfer(info, sizeof info, 1);
+        CHECK_EQ(pif_out[5], 0x03);
+        CHECK_EQ(pif_out[7], 0x00); CHECK_EQ(pif_out[8], big ? 0xC0 : 0x80); CHECK_EQ(pif_out[9], 0x00);
+        uint8_t w[] = { 0, 0, 0, 0, 0x0A, 0x01, 0x05, 0x47, 1, 2, 3, 4, 5, 6, 7, 8, 0xEE, 0xFE };
+        pif_xfer(w, sizeof w, 1);
+        CHECK_EQ(pif_out[5], 0x01);
+        CHECK_EQ(pif_out[16], 0x00);
+        CHECK_EQ(sys.save.data[0x47 * 8 % sys.save.size], 1);
+        uint8_t r[] = { 0, 0, 0, 0, 0x02, 0x08, 0x04, (uint8_t)(0x47 + 0x40 * (1 - big)), 0, 0, 0, 0, 0, 0, 0, 0, 0xFE };
+        pif_xfer(r, sizeof r, 1);
+        CHECK_EQ(pif_out[5], 0x08);
+        unsigned bad = 0;
+        for (unsigned i = 0; i < 8; i++) bad += pif_out[8 + i] != i + 1;
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(sys.save.size, big ? 2048u : 512u);
+    }
+}
+
+/* Save type from the header: homebrew "ED" + nibble; the game ID table */
+static void test_save_detect(void) {
+    uint8_t h[0x40];
+    memset(h, 0, sizeof h);
+    h[0x3C] = 'E'; h[0x3D] = 'D';
+    static const SaveType hb[7] = { SAVE_NONE, SAVE_EEP4K, SAVE_EEP16K, SAVE_SRAM, SAVE_NONE, SAVE_FLASH, SAVE_NONE };
+    for (unsigned n = 0; n < 7; n++) { h[0x3F] = (uint8_t)(n << 4); CHECK_EQ(save_detect(h, sizeof h), hb[n]); }
+    h[0x3C] = 'Z'; h[0x3D] = 'L'; CHECK_EQ(save_detect(h, sizeof h), SAVE_SRAM);
+    h[0x3D] = 'S'; CHECK_EQ(save_detect(h, sizeof h), SAVE_FLASH);
+    h[0x3C] = 'Q'; CHECK_EQ(save_detect(h, sizeof h), SAVE_NONE);
+}
+
 void run_n64sys_tests(void) {
     RUN(test_memory_map);
     RUN(test_mi);
@@ -1047,6 +1150,10 @@ void run_n64sys_tests(void) {
     RUN(test_pif_errors);
     RUN(test_pif_pak_and_crc);
     RUN(test_pif_cic6105);
+    RUN(test_save_sram);
+    RUN(test_save_flash);
+    RUN(test_save_eeprom);
+    RUN(test_save_detect);
     RUN(test_vi);
     RUN(test_hle_boot);
     RUN(test_cart_latch);

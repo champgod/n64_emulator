@@ -1673,3 +1673,45 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
 - The front end runs windowed and headless.
+
+## Saves: SRAM, FlashRAM, EEPROM (2026-12-04)
+
+**Sources:**
+- Wiki "Memory map": domain 2 at 0x08000000.
+- Wiki "Flash" (marked WIP on the wiki):
+  - the command register at 0x08010000;
+  - commands D2/E1/F0/B4/3C/4B/78/A5, with bits 23:10 of the page ignored;
+  - erase and program switch the chip to status mode;
+  - status bit 3 ERASE_OK, bit 2 PROGRAM_OK; a status read gives "00 <u8>", and a write in status mode clears it;
+  - silicon ID 0x11118001 plus manufacturer/device; page load fills unwritten bytes with 0xFF;
+  - 128-byte pages, 16 KiB sectors, 128 KiB.
+- Wiki "Joybus Protocol": EEPROM 0x00/0x04/0x05, identifiers 0x0080/0x00C0, 8-byte blocks; 4 Kbit blocks 64–255 repeat 0–63; a write answers 0x00 (started).
+- Wiki "ROM Header": the homebrew save-type nibble.
+- The wiki has no SRAM or EEPROM page (both 404). SRAM is 32 KiB, from the "Flash" page's SRAM boundary note.
+
+**Choices (NOT FROM THE WIKI):**
+- **Save type:** commercial headers don't name it, so it comes from a small game-ID table: ZL (OoT) SRAM, ZS (MM) Flash, SM and MK EEPROM 4K. `--save` overrides it.
+- **FlashRAM model:** MX29L1101 A (device 0x001D), which the wiki says is byte-indexed, so no word-index halving.
+- **Program** replaces the page; real flash can only clear bits, and games erase first.
+- **Timing:** erase, program and EEPROM writes complete at once (busy bits are never seen).
+- **Erased contents:** SRAM starts as 0, Flash and EEPROM as 0xFF.
+- **Mirroring:** SRAM mirrors every 32 KiB across domain 2.
+
+**Not emulated:** 768 Kbit banked SRAM, 1 Mbit SRAM, the 64DD, the controller pak.
+
+**Front end:**
+- `rom.sav` (raw bytes) is loaded at start and written when it changes (checked every 60 fields) and at exit.
+- `--save TYPE` overrides the type. The CIC and save type are printed at start.
+
+**Tests:**
+- `save_sram`: PI DMA both ways and CPU words.
+- `save_flash`: ID by DMA, page load/program, status and clear, erase without setup ignored, sector erase bounds, chip erase.
+- `save_eeprom`: both sizes, info, write, read, the 4 Kbit block wrap.
+- `save_detect`: homebrew nibbles and the ID table.
+
+**My test errors:** a status expectation after a clear, and a fill range that stopped short. Neither was an emulator bug.
+
+**Results:**
+- Unit tests: 4,480,186 checks, 0 failures.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.

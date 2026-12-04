@@ -72,6 +72,11 @@ void pif_joy_run(PifJoy *j, uint8_t ram[64]) {
         int n = -1;
         int present = ch < 4 && ((j->present >> ch) & 1u);
         if (present) n = controller(j->pad[ch], ram + in, tx, reply);
+        if (ch == 4 && j->cart) {
+            n = j->cart(j->cart_ctx, ram + in, tx, reply);
+            present = n != -2;
+            if (n < 0) n = -1;
+        }
         uint8_t err = 0;
         if (!present) err = 0x80;
         else if (n < 0 || (unsigned)n < rx) err = 0x40;

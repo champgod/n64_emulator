@@ -3,6 +3,11 @@
  *
  *   n64run rom.z64                       window; Esc or closing it quits
  *   n64run rom.z64 --frames N --dump f.bmp [--headless]
+ *   --save none|eeprom4k|eeprom16k|sram|flash   override the save type
+ *
+ * The save is kept in rom.z64.sav (raw bytes, the size of the save type):
+ * loaded at start, written when it changes (checked once a second) and at
+ * exit.
  *                                        stop after N VI fields and save the
  *                                        last picture as a 24-bit BMP
  *
@@ -79,6 +84,15 @@ static int save_bmp(const char *path, const ViFrame *f) {
 }
 
 static uint32_t pixels[VI_MAX_W * VI_MAX_H];
+static uint8_t save_shadow[SAVE_FLASH_SIZE];
+
+static void save_write(const Save *sv, const char *path) {
+    if (sv->type == SAVE_NONE || !memcmp(save_shadow, sv->data, sv->size)) return;
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(sv->data, 1, sv->size, f) != sv->size) fprintf(stderr, "cannot write %s\n", path);
+    if (f) fclose(f);
+    memcpy(save_shadow, sv->data, sv->size);
+}
 
 static int8_t axis8(int16_t v) { /* SDL -32768..32767 to the N64's about +-80 */
     int r = v * 80 / 32767;
@@ -131,14 +145,16 @@ int main(int argc, char **argv) {
     const char *rom_path = NULL, *dump = NULL;
     long frames = -1;
     int headless = 0;
+    const char *save_arg = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = strtol(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--headless")) headless = 1;
+        else if (!strcmp(argv[i], "--save") && i + 1 < argc) save_arg = argv[++i];
         else rom_path = argv[i];
     }
     if (!rom_path) {
-        fprintf(stderr, "usage: %s rom.z64 [--frames N] [--dump out.bmp] [--headless]\n", argv[0]);
+        fprintf(stderr, "usage: %s rom.z64 [--frames N] [--dump out.bmp] [--headless] [--save TYPE]\n", argv[0]);
         return 2;
     }
     size_t rom_size;
@@ -151,6 +167,25 @@ int main(int argc, char **argv) {
     static N64Sys sys;
     if (n64sys_init(&sys, rom, rom_size) != 0) { free(rom); return 2; }
     n64sys_hle_boot(&sys);
+    if (save_arg) {
+        int t = -1;
+        for (int i = 0; i < 5; i++) if (!strcmp(save_arg, save_type_name((SaveType)i))) t = i;
+        if (t < 0) { fprintf(stderr, "unknown save type %s\n", save_arg); return 2; }
+        save_init(&sys.save, (SaveType)t);
+    }
+    char save_path[4096];
+    snprintf(save_path, sizeof save_path, "%s.sav", rom_path);
+    memcpy(save_shadow, sys.save.data, sys.save.size);
+    if (sys.save.type != SAVE_NONE) {
+        FILE *f = fopen(save_path, "rb");
+        if (f) {
+            size_t got = fread(sys.save.data, 1, sys.save.size, f);
+            fclose(f);
+            memcpy(save_shadow, sys.save.data, sys.save.size);
+            fprintf(stderr, "loaded %s (%zu bytes)\n", save_path, got);
+        }
+    }
+    fprintf(stderr, "CIC %u, save %s\n", sys.cic, save_type_name(sys.save.type));
 
     SDL_Window *win = NULL;
     SDL_Renderer *ren = NULL;
@@ -182,6 +217,7 @@ int main(int argc, char **argv) {
         if (v >= prev_v) { prev_v = v; continue; }
         prev_v = v;
         field++;
+        if (field % 60 == 0) save_write(&sys.save, save_path);
         fields_since++;
         vi_scanout(sys.vi, sys.rdram, N64_RDRAM_SIZE, &fr);
         if (headless) continue;
@@ -225,6 +261,7 @@ int main(int argc, char **argv) {
     if (ren) SDL_DestroyRenderer(ren);
     if (win) SDL_DestroyWindow(win);
     if (!headless) SDL_Quit();
+    save_write(&sys.save, save_path);
     n64sys_free(&sys);
     free(rom);
     return status;

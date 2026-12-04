@@ -11,7 +11,8 @@
  *   0x04100000             DP command registers
  *   0x04300000             MI     0x04400000  VI     0x04500000  AI
  *   0x04600000             PI     0x04700000  RI     0x04800000  SI
- *   0x05000000-0x0FFFFFFF  cart domain 2 / 64DD (nothing fitted: 0)
+ *   0x05000000-0x07FFFFFF  64DD (nothing fitted: 0)
+ *   0x08000000-0x0FFFFFFF  cart domain 2: SRAM / FlashRAM (save.c), else 0
  *   0x10000000-0x1FBFFFFF  cart domain 1 address 2 (ROM; ISViewer at 0x13FF0000)
  *   0x1FC00000-0x1FC007BF  PIF ROM (locked after boot: reads 0)
  *   0x1FC007C0-0x1FC007FF  PIF RAM
@@ -34,6 +35,8 @@
 #define CART_BASE    0x10000000u
 #define CART_END     0x1FC00000u
 #define PIF_RAM_BASE 0x1FC007C0u
+#define DOM2_BASE    0x08000000u
+#define DOM2_END     0x10000000u
 #define ISV_LEN_ADDR 0x13FF0014u
 #define ISV_BUF_ADDR 0x13FF0020u
 
@@ -114,7 +117,8 @@ static uint8_t cart_get(const N64Sys *s, uint32_t a) {
         uint32_t half = (a & ~1u) & 0xFFFFu;
         return (uint8_t)((a & 1u) ? half : half >> 8);
     }
-    return 0; /* domain 2 / 64DD: nothing fitted */
+    int v = save_dom2_read(&s->save, a); /* domain 2: SRAM / FlashRAM */
+    return v >= 0 ? (uint8_t)v : 0;       /* 64DD / no save: nothing fitted */
 }
 
 /* ---- SP (RSP interface) ---------------------------------------------------- */
@@ -263,8 +267,8 @@ static void pi_dma_to_rdram(N64Sys *s, uint32_t lenreg) {
     mi_raise(s, N64_MI_PI);
 }
 
-/* PI DMA RDRAM -> cart (RD_LEN): (len | 1) + 1 bytes. Only the ISViewer
-   buffer is writable. */
+/* PI DMA RDRAM -> cart (RD_LEN): (len | 1) + 1 bytes. The ISViewer buffer
+   and domain 2 saves (SRAM, FlashRAM page buffer) take writes. */
 static void pi_dma_to_cart(N64Sys *s, uint32_t lenreg) {
     uint32_t len = ((lenreg & 0xFFFFFFu) | 1u) + 1u;
     uint32_t dram = s->pi_dram, cart = s->pi_cart;
@@ -272,6 +276,8 @@ static void pi_dma_to_cart(N64Sys *s, uint32_t lenreg) {
         uint32_t c = cart + i;
         if (c >= ISV_BUF_ADDR && c < ISV_BUF_ADDR + sizeof s->isv_buf)
             s->isv_buf[c - ISV_BUF_ADDR] = rdram_get(s, (dram + i) & 0xFFFFFFu);
+        else if (c >= DOM2_BASE && c < DOM2_END)
+            save_dom2_write(&s->save, c, rdram_get(s, (dram + i) & 0xFFFFFFu));
     }
     s->pi_dram = (dram + len) & 0xFFFFFEu;
     s->pi_cart = cart + len;
@@ -304,6 +310,13 @@ static void pi_reg_write(N64Sys *s, uint32_t a, uint32_t v) {
 }
 
 /* ---- SI / PIF ----------------------------------------------------------------- */
+
+/* Joybus channel 4: the cartridge's EEPROM, if it has one */
+static int cart_joybus(void *ctx, const uint8_t *cmd, unsigned tx, uint8_t *out) {
+    N64Sys *s = ctx;
+    if (s->save.type != SAVE_EEP4K && s->save.type != SAVE_EEP16K) return -2;
+    return save_eeprom_cmd(&s->save, cmd, tx, out);
+}
 
 /* After a write to PIF RAM (SI DMA or CPU), the PIF looks at the command
    byte (wiki "PIF-NUS"): 0x01 parses the joybus frame and is cleared; the
@@ -602,6 +615,10 @@ static int bus_read(void *ctx, uint64_t addr64, unsigned size, uint64_t *out) {
         *out = get_be(s->pif_ram + (a - PIF_RAM_BASE), size);
     } else if (a >= 0x1FC00000u && a < PIF_RAM_BASE) {
         *out = 0; /* PIF ROM is locked after boot */
+    } else if (a >= DOM2_BASE && a < DOM2_END && s->save.type != SAVE_NONE) {
+        uint64_t v = 0;
+        for (unsigned i = 0; i < size; i++) v = (v << 8) | cart_get(s, a + i);
+        *out = v;
     } else {
         if (a < 0x05000000u || a >= 0x1FC00800u)
             s->unmapped_accesses++;
@@ -643,6 +660,9 @@ static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
         put_be(s->pif_ram + ((a - PIF_RAM_BASE) & ~3u), 4, rcp_bus_word(a, size, val));
         pif_command(s);
         mi_raise(s, N64_MI_SI); /* the SI write to the PIF completes with an interrupt */
+    } else if (a >= DOM2_BASE && a < DOM2_END && s->save.type != SAVE_NONE) {
+        if (size == 4) save_dom2_write32(&s->save, a, (uint32_t)val);
+        else for (unsigned i = 0; i < size; i++) save_dom2_write(&s->save, a + i, (uint8_t)(val >> (8 * (size - 1 - i))));
     } else {
         if (a < 0x05000000u || a >= 0x1FC00800u)
             s->unmapped_accesses++;
@@ -728,6 +748,9 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     s->bus.write = bus_write;
     s->sp_status = N64_SP_HALTED; /* RSP halted at power-on */
     pif_joy_init(&s->joy);
+    save_init(&s->save, rom_size >= 0x40 ? save_detect(rom, rom_size) : SAVE_NONE);
+    s->joy.cart = cart_joybus;
+    s->joy.cart_ctx = s;
     s->cic = rom_size >= 0x1000 ? pif_cic_detect(rom + 0x40, &s->cic_seed) : (s->cic_seed = 0x3F, 6102u);
     s->rsp_bus.ctx = s;
     s->rsp_bus.cop0_read = rsp_cop0_read;
