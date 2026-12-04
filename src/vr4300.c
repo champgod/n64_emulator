@@ -298,12 +298,12 @@ static Vr4300Result exec_regimm(Vr4300 *cpu, uint32_t instr) {
     }
 }
 
-static Vr4300Result exec_special(Vr4300 *cpu, uint32_t instr) {
+static inline __attribute__((always_inline)) Vr4300Result exec_special_k(Vr4300 *cpu, uint32_t instr, unsigned funct) {
     unsigned rs = RS(instr), rt = RT(instr), rd = RD(instr), sa = SA(instr);
     uint64_t a = cpu->gpr[rs], b = cpu->gpr[rt];
     uint32_t a32 = (uint32_t)a, b32 = (uint32_t)b;
 
-    switch (FUNCT(instr)) {
+    switch (funct) {
     /* -- 32-bit shifts (pp.503-512) -- */
     case 0x00: /* SLL */
         set_gpr(cpu, rd, sext32(b32 << sa));
@@ -1760,7 +1760,7 @@ static Vr4300Result exec_cop1_mem(Vr4300 *cpu, uint32_t instr) {
     }
 }
 
-Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
+static inline __attribute__((always_inline)) Vr4300Result exec_k(Vr4300 *cpu, uint32_t instr, unsigned opc) {
     unsigned rs = RS(instr), rt = RT(instr);
     uint64_t a = cpu->gpr[rs];
     uint16_t imm = IMM(instr);
@@ -1768,9 +1768,9 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
 
     cpu->exc_ce = 0; /* see take_exception: CE is written on every exception */
 
-    switch (OP(instr)) {
+    switch (opc) {
     case 0x00:
-        res = exec_special(cpu, instr);
+        res = exec_special_k(cpu, instr, FUNCT(instr));
         break;
     case 0x01:
         res = exec_regimm(cpu, instr);
@@ -1894,6 +1894,27 @@ Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
         break;
     }
     return res;
+}
+
+/*
+ * Speed: dispatch through one table of per-opcode handlers (the code above
+ * with the opcode, or SPECIAL's function, a constant, so each handler is
+ * one case) instead of nested switches: entries 0-63 by opcode, 64-127 by
+ * SPECIAL function. vr4300_execute is the only entry point.
+ */
+typedef Vr4300Result (*Vr4300Op)(Vr4300 *cpu, uint32_t instr);
+#define VR_N64(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31) X(32) X(33) X(34) X(35) X(36) X(37) X(38) X(39) X(40) X(41) X(42) X(43) X(44) X(45) X(46) X(47) X(48) X(49) X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59) X(60) X(61) X(62) X(63)
+#define H_MAIN(n) static Vr4300Result h_main_##n(Vr4300 *c, uint32_t i) { return exec_k(c, i, n); }
+#define H_SPEC(n) static Vr4300Result h_spec_##n(Vr4300 *c, uint32_t i) { c->exc_ce = 0; return exec_special_k(c, i, n); }
+VR_N64(H_MAIN)
+VR_N64(H_SPEC)
+#define T_MAIN(n) h_main_##n,
+#define T_SPEC(n) h_spec_##n,
+static Vr4300Op const op_tab[128] = { VR_N64(T_MAIN) VR_N64(T_SPEC) };
+
+Vr4300Result vr4300_execute(Vr4300 *cpu, uint32_t instr) {
+    unsigned op = OP(instr);
+    return op_tab[op ? op : 64u + FUNCT(instr)](cpu, instr);
 }
 
 static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {

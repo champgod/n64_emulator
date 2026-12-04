@@ -1976,3 +1976,17 @@ The clamps read accumulator bits 47:16 as an int32 (`acc_hi32`, equal to sext48(
 **Mutation check:**
 - Caught: the wrong shift in acc_hi32; the clamp_low bound.
 - Two survivors are equivalent: clamp_mid with `x < -32767` (x = −32768 gives 0x8000 either way) and clamp_unsigned with `x < 1` (x = 0 gives 0 either way).
+
+## VR4300 dispatch: one table of per-opcode handlers (2026-12-04)
+
+vr4300_execute dispatches through one 128-entry table: entries 0–63 by opcode, 64–127 by SPECIAL function. The handlers are the existing code with the opcode as a constant (exec_k, exec_special_k), replacing the nested switches. vr4300_execute remains the only entry point, so all CPU unit tests go through the new dispatch.
+
+**Measured:**
+- Simple-loop microbenchmark: 15.5 → 13.4 ns/step, best of 6.
+- MM over 3,600 fields with 1 RDP thread: user time 77.6/79.7 s (old) against 77.1/80.1 s (new), so no measurable change in the game. The CPU's in-game time is evidently not dominated by dispatch.
+
+**Verification:**
+- Unit tests: 4,481,146 checks, 0 failures (threaded build too).
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+- MM: 3,600 frames identical.
