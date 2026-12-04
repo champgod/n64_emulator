@@ -8,8 +8,10 @@
  * uncertain is listed in docs/overnight.md ("System layer").
  *
  * The RSP runs alongside the CPU (rsp.c), the RDP on its command DMA
- * (rdp.c), joybus/controllers in the PIF (pif.c). Not emulated: audio,
- * caches, cycle-accurate DMA timing (all DMAs complete instantly).
+ * (rdp.c), joybus/controllers in the PIF (pif.c), saves (save.c), the AI's
+ * sample DMA (audio_out). Not emulated:
+ * caches, cycle-accurate DMA timing (all DMAs but the AI's complete
+ * instantly).
  */
 #ifndef N64SYS_H
 #define N64SYS_H
@@ -48,6 +50,7 @@ enum { N64_MI_SP = 0x01, N64_MI_SI = 0x02, N64_MI_AI = 0x04, N64_MI_VI = 0x08,
 #define N64_CART_LATCH_PCLOCKS 150u
 
 typedef void (*N64TextOut)(void *ctx, const char *text, size_t len);
+typedef void (*N64AudioOut)(void *ctx, int16_t left, int16_t right);
 
 typedef struct N64Sys {
     Vr4300 cpu;
@@ -82,8 +85,14 @@ typedef struct N64Sys {
     /* VI (0x04400000), 14 registers; vi[4] is V_CURRENT */
     uint32_t vi[14];
     uint32_t vi_line_clock;
-    /* AI (0x04500000) */
+    /* AI (0x04500000): ai[0] DRAM_ADDR, ai[2] CONTROL, ai[4] DACRATE, ai[5]
+       BITRATE as written; the DMA queue (wiki: double-buffered) */
     uint32_t ai[6];
+    uint32_t ai_addr[2], ai_len[2];
+    unsigned ai_count;     /* buffers queued: 0, 1 (playing), 2 (FULL) */
+    uint64_t ai_clock;     /* VI-clock-scaled time towards the next sample */
+    N64AudioOut audio_out; /* receives each sample played; may be NULL */
+    void *audio_ctx;
     /* PI (0x04600000) */
     uint32_t pi_dram, pi_cart, pi_rd_len, pi_wr_len, pi_dom[8];
     /* PI bus write latch: a CPU write to the cart is returned by the next
@@ -119,5 +128,9 @@ Vr4300Result n64sys_step(N64Sys *sys);
 
 /* Advance the VI line counter by n PClocks (VI interrupt on V_INTR). */
 void n64sys_tick(N64Sys *sys, uint32_t pclocks);
+
+/* The AI's sample rate in Hz: the video clock (NTSC 48.681812 MHz) /
+   (DACRATE + 1) (wiki "Audio Interface") */
+uint32_t n64sys_ai_rate(const N64Sys *sys);
 
 #endif

@@ -356,6 +356,71 @@ static void si_dma(N64Sys *s, int to_rdram) {
     mi_raise(s, N64_MI_SI);
 }
 
+/* ---- AI ------------------------------------------------------------------------ */
+
+/*
+ * wiki "Audio Interface": writing AI_LENGTH queues a DMA of LENGTH bytes
+ * (bits 17:3) from AI_DRAM_ADDR; two can be queued (one playing, one
+ * pending: FULL). "The AI IRQ is triggered when a DMA transfer starts, not
+ * when it ends." AI_LENGTH reads the bytes left of the playing buffer, and
+ * the write-only registers read as AI_LENGTH. AI_STATUS: bit 31 and bit 0
+ * FULL, bit 30 BUSY, bit 25 ENABLED (AI_CONTROL bit 0); writing it
+ * acknowledges the interrupt. Samples play at the video clock / (DACRATE +
+ * 1) while DMA is enabled.
+ * NOT FROM THE WIKI: samples are 32-bit words, left in the upper halfword
+ * (ares); a zero length queues nothing; a third buffer while FULL is
+ * dropped. Not modelled: the 8 KiB delayed-carry bug, COUNT/WC/BC.
+ */
+#define AI_VI_CLOCK 48681812u
+#define AI_CPU_CLOCK 93750000u
+
+uint32_t n64sys_ai_rate(const N64Sys *s) { return AI_VI_CLOCK / ((s->ai[4] & 0x3FFFu) + 1u); }
+
+static uint32_t ai_reg_read(N64Sys *s, uint32_t a) {
+    uint32_t r = (a & 0x1Fu) >> 2, len = s->ai_count ? s->ai_len[0] : 0u;
+    if (r != 3) return len;
+    uint32_t full = s->ai_count == 2 ? 0x80000001u : 0u;
+    return full | (s->ai_count ? 1u << 30 : 0u) | ((s->ai[2] & 1u) << 25);
+}
+
+static void ai_reg_write(N64Sys *s, uint32_t a, uint32_t v) {
+    uint32_t r = (a & 0x1Fu) >> 2;
+    switch (r) {
+    case 0: s->ai[0] = v & 0xFFFFF8u; break;
+    case 1: {
+        uint32_t len = v & 0x3FFF8u;
+        if (!len || s->ai_count == 2) break;
+        s->ai_addr[s->ai_count] = s->ai[0];
+        s->ai_len[s->ai_count] = len;
+        if (s->ai_count++ == 0) { s->ai_clock = 0; mi_raise(s, N64_MI_AI); } /* starts now */
+        break;
+    }
+    case 2: s->ai[2] = v & 1u; break;
+    case 3: mi_clear(s, N64_MI_AI); break;
+    case 4: s->ai[4] = v & 0x3FFFu; break;
+    case 5: s->ai[5] = v & 0xFu; break;
+    default: break;
+    }
+}
+
+static void ai_tick(N64Sys *s, uint32_t pclocks) {
+    s->ai_clock += (uint64_t)pclocks * AI_VI_CLOCK;
+    uint64_t period = (uint64_t)((s->ai[4] & 0x3FFFu) + 1u) * AI_CPU_CLOCK; /* one sample */
+    while (s->ai_count && s->ai_clock >= period) {
+        s->ai_clock -= period;
+        uint32_t w = (uint32_t)rdram_get(s, s->ai_addr[0]) << 24 | (uint32_t)rdram_get(s, s->ai_addr[0] + 1) << 16 |
+                     (uint32_t)rdram_get(s, s->ai_addr[0] + 2) << 8 | rdram_get(s, s->ai_addr[0] + 3);
+        if (s->audio_out) s->audio_out(s->audio_ctx, (int16_t)(w >> 16), (int16_t)w);
+        s->ai_addr[0] = (s->ai_addr[0] + 4u) & 0xFFFFFFu;
+        s->ai_len[0] -= 4;
+        if (s->ai_len[0] == 0 && --s->ai_count) {
+            s->ai_addr[0] = s->ai_addr[1];
+            s->ai_len[0] = s->ai_len[1];
+            mi_raise(s, N64_MI_AI); /* the next buffer starts */
+        }
+    }
+}
+
 /* ---- MI ------------------------------------------------------------------------ */
 
 static uint32_t mi_reg_read(N64Sys *s, uint32_t a) {
@@ -417,10 +482,8 @@ static uint32_t mmio_read32(N64Sys *s, uint32_t a) {
         uint32_t r = (a & 0x3Fu) >> 2;
         return r < 14 ? s->vi[r] : 0;
     }
-    if (a >= AI_BASE && a < PI_BASE) {
-        uint32_t r = (a & 0x1Fu) >> 2;
-        return r == 1 ? 0 : r == 3 ? 0 : (r < 6 ? s->ai[r] : 0); /* LEN 0, STATUS idle */
-    }
+    if (a >= AI_BASE && a < PI_BASE)
+        return ai_reg_read(s, a);
     if (a >= PI_BASE && a < RI_BASE)
         return pi_reg_read(s, a);
     if (a >= RI_BASE && a < SI_BASE)
@@ -455,11 +518,7 @@ static void mmio_write32(N64Sys *s, uint32_t a, uint32_t v) {
         else if (r < 14)
             s->vi[r] = v;
     } else if (a >= AI_BASE && a < PI_BASE) {
-        uint32_t r = (a & 0x1Fu) >> 2;
-        if (r == 3)
-            mi_clear(s, N64_MI_AI); /* writing AI_STATUS clears the AI interrupt */
-        else if (r < 6)
-            s->ai[r] = v;
+        ai_reg_write(s, a, v);
     } else if (a >= PI_BASE && a < RI_BASE) {
         pi_reg_write(s, a, v);
     } else if (a >= RI_BASE && a < SI_BASE) {
@@ -678,6 +737,8 @@ void n64sys_tick(N64Sys *s, uint32_t pclocks) {
         if (s->cart_latch_age >= N64_CART_LATCH_PCLOCKS)
             s->cart_latch_valid = 0;
     }
+    if (s->ai_count && (s->ai[2] & 1u))
+        ai_tick(s, pclocks);
     s->vi_line_clock += pclocks;
     uint32_t htotal = s->vi[7] & 0xFFFu;
     uint32_t line = htotal ? (uint32_t)(((uint64_t)(htotal + 1u) * 93750000u + 24340906u) / 48681812u)

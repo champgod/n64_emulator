@@ -5,6 +5,8 @@
  *   n64run rom.z64 --frames N --dump f.bmp [--headless]
  *   --save none|eeprom4k|eeprom16k|sram|flash   override the save type
  *
+ * Audio: the AI's samples play through the default SDL audio device.
+ *
  * The save is kept in rom.z64.sav (raw bytes, the size of the save type):
  * loaded at start, written when it changes (checked once a second) and at
  * exit.
@@ -85,6 +87,34 @@ static int save_bmp(const char *path, const ViFrame *f) {
 
 static uint32_t pixels[VI_MAX_W * VI_MAX_H];
 static uint8_t save_shadow[SAVE_FLASH_SIZE];
+
+/* Audio: samples from the AI collect here and go to an SDL audio stream
+   once per VI field, at the AI's current rate. */
+static int16_t abuf[2 * 16384];
+static unsigned an;
+static void on_sample(void *ctx, int16_t l, int16_t r) {
+    (void)ctx;
+    if (an + 2 <= sizeof abuf / sizeof abuf[0]) { abuf[an++] = l; abuf[an++] = r; }
+}
+
+static void audio_flush(SDL_AudioStream **st, uint32_t rate, uint32_t *cur_rate) {
+    if (!an) return;
+    SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, (int)rate };
+    if (!*st) {
+        *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+        if (*st) SDL_ResumeAudioStreamDevice(*st);
+        else fprintf(stderr, "audio: %s\n", SDL_GetError());
+        *cur_rate = rate;
+    } else if (rate != *cur_rate) {
+        SDL_SetAudioStreamFormat(*st, &spec, NULL);
+        *cur_rate = rate;
+    }
+    if (*st) {
+        if (SDL_GetAudioStreamQueued(*st) > (int)(rate * 4u)) SDL_ClearAudioStream(*st); /* over 1 s behind */
+        SDL_PutAudioStreamData(*st, abuf, (int)(an * sizeof abuf[0]));
+    }
+    an = 0;
+}
 
 static void save_write(const Save *sv, const char *path) {
     if (sv->type == SAVE_NONE || !memcmp(save_shadow, sv->data, sv->size)) return;
@@ -192,7 +222,7 @@ int main(int argc, char **argv) {
     SDL_Texture *tex = NULL;
     int tw = 0, th = 0;
     if (!headless) {
-        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) || !SDL_CreateWindowAndRenderer("n64emulator", 640, 480, SDL_WINDOW_RESIZABLE, &win, &ren)) {
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO) || !SDL_CreateWindowAndRenderer("n64emulator", 640, 480, SDL_WINDOW_RESIZABLE, &win, &ren)) {
             fprintf(stderr, "SDL: %s\n", SDL_GetError());
             return 2;
         }
@@ -201,6 +231,9 @@ int main(int argc, char **argv) {
 
     sys.joy.present = 1u; /* a controller in port 1 */
     SDL_Gamepad *gp = NULL;
+    SDL_AudioStream *astream = NULL;
+    uint32_t arate = 0;
+    if (!headless) sys.audio_out = on_sample;
     ViFrame fr = { 0, 0, pixels };
     uint32_t prev_v = sys.vi[4];
     long field = 0;
@@ -229,6 +262,7 @@ int main(int argc, char **argv) {
             if (e.type == SDL_EVENT_GAMEPAD_REMOVED && gp && SDL_GetGamepadID(gp) == e.gdevice.which) { SDL_CloseGamepad(gp); gp = NULL; }
         }
         sys.joy.pad[0] = read_pad(gp);
+        audio_flush(&astream, n64sys_ai_rate(&sys), &arate);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
         if (fr.w > 0) {
@@ -256,6 +290,7 @@ int main(int argc, char **argv) {
     }
     double secs = (double)(SDL_GetTicksNS()) / 1e9;
     fprintf(stderr, "%ld VI fields, %.2f s, pc 0x%016llx\n", field, secs, (unsigned long long)sys.cpu.pc);
+    if (astream) SDL_DestroyAudioStream(astream);
     if (gp) SDL_CloseGamepad(gp);
     if (tex) SDL_DestroyTexture(tex);
     if (ren) SDL_DestroyRenderer(ren);

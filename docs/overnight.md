@@ -1715,3 +1715,39 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,480,186 checks, 0 failures.
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## Audio Interface (2026-12-04)
+
+**Source:** wiki "Audio Interface":
+- writing AI_LENGTH (bits 17:3) queues a DMA from AI_DRAM_ADDR, double-buffered (FULL means one pending besides the playing one);
+- "the AI IRQ is triggered when a DMA transfer starts, not when it ends";
+- AI_LENGTH reads the bytes left, and the write-only registers read as AI_LENGTH;
+- AI_STATUS: bits 31 and 0 FULL, bit 30 BUSY, bit 25 ENABLED; a write acknowledges the interrupt;
+- rate = video clock / (DACRATE + 1);
+- 16-bit stereo.
+
+**NOT FROM THE WIKI:**
+- A sample is a 32-bit word with left in the upper halfword (ares). The wiki doesn't give the memory order.
+- A zero length queues nothing, and a third buffer while FULL is dropped.
+- Samples play only while AI_CONTROL's DMA enable is set.
+- The NTSC video clock 48.681812 MHz is used for every region (the wiki doesn't give the clocks).
+
+**Not modelled:**
+- the 8 KiB delayed-carry bug (on hardware, the next buffer's address gains 0x2000);
+- COUNT, WC and BC in AI_STATUS (they read 0);
+- BITRATE (stored, unused).
+
+**Wiki inconsistency (not a contradiction with hardware, just the page's example):** DACRATE 1103 "gives 44136 Hz on NTSC", but its own formula gives 48681812/1104 = 44095 Hz. I follow the formula, and the test says so.
+
+**Front end:** samples collect per VI field and go to an SDL3 audio stream at the AI's rate; the format follows rate changes. If more than a second is queued, the stream is cleared. Audio will stutter until emulation reaches full speed.
+
+**Tests:**
+- `ai_queue`: rate, interrupt on start, FULL/BUSY/ENABLED, the third buffer dropped, register mirrors, length mask.
+- `ai_playback`: the sample count against the rate formula at 40 points, LENGTH counting down, the second buffer's interrupt, no playback while disabled, sample order L/R.
+
+**My test errors:** FULL lasts until the first buffer ends, not until the first sample; and the playback loop was too short to play every sample. Neither was an emulator bug.
+
+**Results:**
+- Unit tests: 4,480,620 checks, 0 failures.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.

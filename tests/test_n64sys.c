@@ -1132,6 +1132,89 @@ static void test_save_detect(void) {
     h[0x3C] = 'Q'; CHECK_EQ(save_detect(h, sizeof h), SAVE_NONE);
 }
 
+/* ---- AI (wiki "Audio Interface") ------------------------------------------ */
+
+static int16_t ai_l[64], ai_r[64];
+static unsigned ai_n;
+static void ai_cap(void *ctx, int16_t l, int16_t r) {
+    (void)ctx;
+    if (ai_n < 64) { ai_l[ai_n] = l; ai_r[ai_n] = r; }
+    ai_n++;
+}
+
+/* Queue: the interrupt when a buffer starts; FULL with two; a third is
+   dropped; LENGTH and the write-only registers read the bytes left;
+   writing STATUS acknowledges the interrupt. Rate: video clock /
+   (DACRATE + 1): 1103 gives 48681812 / 1104 = 44095 Hz (the wiki's example
+   says 44136, which does not follow from its formula). */
+static void test_ai_queue(void) {
+    boot_sys();
+    wr(0x04500010, 4, 1103);
+    CHECK_EQ(n64sys_ai_rate(&sys), 44095);
+    CHECK_EQ(rd(0x0450000C, 4), 0);
+    wr(0x04500008, 4, 1);
+    CHECK_EQ(rd(0x0450000C, 4), 1u << 25);
+    wr(0x04500000, 4, 0x100000);
+    wr(0x04500004, 4, 0x40);
+    CHECK_EQ(rd(0x04300008, 4), N64_MI_AI);
+    CHECK_EQ(rd(0x0450000C, 4), 1u << 30 | 1u << 25);
+    CHECK_EQ(rd(0x04500004, 4), 0x40);
+    CHECK_EQ(rd(0x04500000, 4), 0x40);
+    CHECK_EQ(rd(0x04500014, 4), 0x40);
+    wr(0x0450000C, 4, 0);
+    CHECK_EQ(rd(0x04300008, 4), 0);
+    wr(0x04500000, 4, 0x100040);
+    wr(0x04500004, 4, 0x20);
+    CHECK_EQ(rd(0x04300008, 4), 0); /* queued, not started: no interrupt yet */
+    CHECK_EQ(rd(0x0450000C, 4), 0x80000001u | 1u << 30 | 1u << 25);
+    wr(0x04500004, 4, 0x1000); /* FULL: dropped */
+    CHECK_EQ(sys.ai_count, 2);
+    CHECK_EQ(rd(0x04500004, 4), 0x40);
+    wr(0x04500004, 4, 0x7FFFF); /* length bits 17:3 */
+    boot_sys();
+    wr(0x04500000, 4, 0x100000);
+    wr(0x04500004, 4, 0xFFFFFFFFu);
+    CHECK_EQ(rd(0x04500004, 4), 0x3FFF8);
+}
+
+/* Playback: one 32-bit sample (left = upper halfword) every (DACRATE + 1)
+   video clocks; LENGTH counts down; the second buffer's start raises the
+   interrupt; DMA disabled: nothing plays */
+static void test_ai_playback(void) {
+    boot_sys();
+    sys.audio_out = ai_cap;
+    ai_n = 0;
+    for (uint32_t i = 0; i < 24; i++) wr(0x00100000 + 4 * i, 4, (0x1000u + i) << 16 | (0xF000u + i));
+    const uint32_t D = 999; /* 48681.812 samples/s: 1925.79... PClocks per sample */
+    wr(0x04500010, 4, D);
+    wr(0x04500000, 4, 0x100000);
+    wr(0x04500004, 4, 0x40);  /* 16 samples */
+    wr(0x04500000, 4, 0x100040);
+    wr(0x04500004, 4, 0x20);  /* 8 samples */
+    wr(0x0450000C, 4, 0);
+    n64sys_tick(&sys, 100000);
+    CHECK_EQ(ai_n, 0); /* DMA disabled */
+    wr(0x04500008, 4, 1);
+    uint64_t t = 0, per = (uint64_t)(D + 1) * 93750000u;
+    unsigned want = 0;
+    for (unsigned k = 0; k < 40; k++) {
+        n64sys_tick(&sys, 1500); /* 40 steps: 60000 PClocks, past the 24 samples */
+        t += 1500;
+        want = (unsigned)(t * 48681812u / per);
+        if (want > 24) want = 24;
+        CHECK_EQ(ai_n, want);
+        CHECK_EQ(rd(0x04500004, 4), want < 16 ? 0x40 - 4 * want : want < 24 ? 0x20 - 4 * (want - 16) : 0);
+        CHECK_EQ(rd(0x04300008, 4) != 0, want >= 16);
+        CHECK_EQ(rd(0x0450000C, 4) >> 30 & 1, want < 24);
+        CHECK_EQ(rd(0x0450000C, 4) & 1, want < 16); /* FULL while the first buffer plays */
+    }
+    unsigned bad = 0;
+    for (unsigned i = 0; i < 24; i++)
+        bad += (uint16_t)ai_l[i] != 0x1000u + i || (uint16_t)ai_r[i] != 0xF000u + i;
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(ai_n, 24);
+}
+
 void run_n64sys_tests(void) {
     RUN(test_memory_map);
     RUN(test_mi);
@@ -1154,6 +1237,8 @@ void run_n64sys_tests(void) {
     RUN(test_save_flash);
     RUN(test_save_eeprom);
     RUN(test_save_detect);
+    RUN(test_ai_queue);
+    RUN(test_ai_playback);
     RUN(test_vi);
     RUN(test_hle_boot);
     RUN(test_cart_latch);
