@@ -1095,6 +1095,42 @@ static void test_save_flash(void) {
     CHECK_EQ(sys.save.data[0xFFFF], 0xFF); CHECK_EQ(sys.save.data[0x14000], 0xFF);
 }
 
+/* FlashRAM page buffer (wiki "Flash"): "The content of Internal Page is
+   persisted until either a Page is programmed, or chip power off", and
+   "After a Program operation, the content on Internal Page is reset to all
+   bits set". libultra's write (seen from Majora's Mask): B4, DMA the page,
+   B4 again, A5 page. Added when Majora's Mask saves were all 0xFF: B4
+   cleared the buffer. */
+static void test_save_flash_page_buffer_persists(void) {
+    boot_sys();
+    save_init(&sys.save, SAVE_FLASH);
+    for (uint32_t i = 0; i < 128; i++) wr(0x00201000 + i, 1, (i * 3 + 1) & 0xFF);
+    wr(0x08010000, 4, 0xB4000000u);
+    pi_to_cart(0x201000, 0x08000000, 128);
+    wr(0x08010000, 4, 0xB4000000u);                  /* again, as libultra does */
+    wr(0x08010000, 4, 0xA5000000u | 0x100u);
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < 128; i++) bad += sys.save.data[0x100 * 128 + i] != ((i * 3 + 1) & 0xFF);
+    CHECK_EQ(bad, 0);
+    /* after the program the buffer is all 1s: programming again without
+       loading writes 0xFF */
+    wr(0x08010000, 4, 0xB4000000u);
+    wr(0x08010000, 4, 0xA5000000u | 0x101u);
+    bad = 0;
+    for (uint32_t i = 0; i < 128; i++) bad += sys.save.data[0x101 * 128 + i] != 0xFF;
+    CHECK_EQ(bad, 0);
+    /* a buffer loaded but not yet programmed keeps its bytes across mode
+       changes (status, read) */
+    wr(0x08010000, 4, 0xB4000000u);
+    pi_to_cart(0x201000, 0x08000000, 16);
+    wr(0x08010000, 4, 0xD2000000u);
+    wr(0x08010000, 4, 0xF0000000u);
+    wr(0x08010000, 4, 0xB4000000u);
+    wr(0x08010000, 4, 0xA5000000u | 0x102u);
+    CHECK_EQ(sys.save.data[0x102 * 128 + 5], 16);
+    CHECK_EQ(sys.save.data[0x102 * 128 + 16], 0xFF);
+}
+
 /* EEPROM on joybus channel 4: info 00 80 00 (4 Kbit) / 00 C0 00 (16 Kbit),
    write block (reply 0x00), read block; 4 Kbit blocks 64-255 repeat 0-63 */
 static void test_save_eeprom(void) {
@@ -1586,6 +1622,7 @@ void run_n64sys_tests(void) {
     RUN(test_pif_cic6105);
     RUN(test_save_sram);
     RUN(test_save_flash);
+    RUN(test_save_flash_page_buffer_persists);
     RUN(test_save_eeprom);
     RUN(test_save_detect);
     RUN(test_ai_queue);

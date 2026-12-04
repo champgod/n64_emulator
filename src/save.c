@@ -49,6 +49,7 @@ void save_init(Save *sv, SaveType t) {
     memset(sv->data, t == SAVE_SRAM ? 0x00 : 0xFF, sv->size);
     sv->fl_mode = FL_READ;
     sv->fl_erase = -1;
+    memset(sv->fl_page, 0xFF, sizeof sv->fl_page); /* "Initial content of Internal Page is all bits set" */
 }
 
 int save_dom2_read(const Save *sv, uint32_t a) {
@@ -84,7 +85,12 @@ void save_dom2_write32(Save *sv, uint32_t a, uint32_t v) {
         case 0xD2: sv->fl_mode = FL_STATUS; break;
         case 0xE1: sv->fl_mode = FL_ID; break;
         case 0xF0: sv->fl_mode = FL_READ; break;
-        case 0xB4: sv->fl_mode = FL_PAGE; memset(sv->fl_page, 0xFF, sizeof sv->fl_page); break;
+        /* Load Byte Page: maps the page buffer; its content "is persisted
+           until either a Page is programmed, or chip power off" (wiki), so
+           B4 does not clear it (libultra sends B4, DMAs the page, then B4
+           again before A5). History: B4 used to fill it with 0xFF, which
+           programmed every page blank (Majora's Mask never saved). */
+        case 0xB4: sv->fl_mode = FL_PAGE; break;
         case 0x3C: sv->fl_erase = 8; break;
         case 0x4B: sv->fl_erase = (int)(page >> 7); break;
         case 0x78: /* erase: without a setup it is ignored */
@@ -99,6 +105,8 @@ void save_dom2_write32(Save *sv, uint32_t a, uint32_t v) {
         case 0xA5: /* program: the page buffer replaces the page (NOT FROM THE WIKI: a real
                       flash only clears bits; games erase first) */
             memcpy(sv->data + page * 128u, sv->fl_page, 128);
+            memset(sv->fl_page, 0xFF, sizeof sv->fl_page); /* "After a Program operation, the content on
+                                                              Internal Page is reset to all bits set" */
             sv->fl_status |= FL_PROGRAM_OK;
             sv->fl_mode = FL_STATUS;
             break;

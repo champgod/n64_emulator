@@ -9,6 +9,12 @@
  *   --rdp-min-pixels N smaller primitives are drawn on one thread (tuning)
  *   --frame-hashes     print a hash of each field's picture (FNV-1a) to
  *                      stdout, to compare runs
+ *   --press F:BUTTON[:N]  hold BUTTON on controller 1 from field F for N
+ *                      fields (default 6); repeatable. BUTTON: a b z start
+ *                      l r cu cd cl cr du dd dl dr, or up down left right
+ *                      (the stick, full)
+ *   --dump-every N DIR save the picture every N fields as DIR/fFIELD.bmp
+ *   --save-file PATH   keep the save in PATH instead of rom.z64.sav
  *
  * Audio: the AI's samples play through the default SDL audio device.
  *
@@ -225,6 +231,10 @@ int main(int argc, char **argv) {
     long rdp_threads = sysconf(_SC_NPROCESSORS_ONLN);
     int frame_hashes = 0;
     long rdp_min_pixels = 1024;
+    static struct { long from, len; uint32_t bits; } press[256];
+    unsigned npress = 0;
+    long dump_every = 0;
+    const char *dump_dir = NULL, *save_file = NULL;
     if (rdp_threads > 8) rdp_threads = 8;
     if (rdp_threads < 1) rdp_threads = 1;
     for (int i = 1; i < argc; i++) {
@@ -235,6 +245,23 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rdp-threads") && i + 1 < argc) rdp_threads = strtol(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--frame-hashes")) frame_hashes = 1;
         else if (!strcmp(argv[i], "--rdp-min-pixels") && i + 1 < argc) rdp_min_pixels = strtol(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--dump-every") && i + 2 < argc) { dump_every = strtol(argv[++i], NULL, 0); dump_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--save-file") && i + 1 < argc) save_file = argv[++i];
+        else if (!strcmp(argv[i], "--press") && i + 1 < argc && npress < 256) {
+            static const struct { const char *name; uint32_t bits; } names[] = {
+                { "a", PAD_A }, { "b", PAD_B }, { "z", PAD_Z }, { "start", PAD_START }, { "l", PAD_L }, { "r", PAD_R },
+                { "cu", PAD_CUP }, { "cd", PAD_CDOWN }, { "cl", PAD_CLEFT }, { "cr", PAD_CRIGHT },
+                { "du", PAD_UP }, { "dd", PAD_DOWN }, { "dl", PAD_LEFT }, { "dr", PAD_RIGHT },
+                { "up", PAD_STICK(0, 80) }, { "down", PAD_STICK(0, -80) },
+                { "left", PAD_STICK(-80, 0) }, { "right", PAD_STICK(80, 0) } };
+            char name[16] = "";
+            long f = 0, n = 6;
+            if (sscanf(argv[++i], "%ld:%15[a-z]:%ld", &f, name, &n) < 2) { fprintf(stderr, "bad --press %s\n", argv[i]); return 2; }
+            uint32_t bits = 0;
+            for (unsigned k = 0; k < sizeof names / sizeof names[0]; k++) if (!strcmp(name, names[k].name)) bits = names[k].bits;
+            if (!bits) { fprintf(stderr, "unknown button %s\n", name); return 2; }
+            press[npress].from = f; press[npress].len = n; press[npress].bits = bits; npress++;
+        }
         else rom_path = argv[i];
     }
     if (!rom_path) {
@@ -259,7 +286,8 @@ int main(int argc, char **argv) {
         save_init(&sys.save, (SaveType)t);
     }
     char save_path[4096];
-    snprintf(save_path, sizeof save_path, "%s.sav", rom_path);
+    if (save_file) snprintf(save_path, sizeof save_path, "%s", save_file);
+    else snprintf(save_path, sizeof save_path, "%s.sav", rom_path);
     memcpy(save_shadow, sys.save.data, sys.save.size);
     if (sys.save.type != SAVE_NONE) {
         FILE *f = fopen(save_path, "rb");
@@ -309,6 +337,18 @@ int main(int argc, char **argv) {
         prev_v = v;
         field++;
         if (field % 60 == 0) save_write(&sys.save, save_path);
+        if (dump_every > 0 && field % dump_every == 0 && fr.w > 0) {
+            char fn[4200];
+            vi_scanout(sys.vi, sys.rdram, N64_RDRAM_SIZE, &fr);
+            snprintf(fn, sizeof fn, "%s/f%05ld.bmp", dump_dir, field);
+            if (save_bmp(fn, &fr) != 0) fprintf(stderr, "cannot write %s\n", fn);
+        }
+        if (npress) { /* scripted input: replaces the keyboard/gamepad on controller 1 */
+            uint32_t b = 0;
+            for (unsigned k = 0; k < npress; k++)
+                if (field >= press[k].from && field < press[k].from + press[k].len) b |= press[k].bits;
+            sys.joy.pad[0] = b;
+        }
         fields_since++;
         vi_scanout(sys.vi, sys.rdram, N64_RDRAM_SIZE, &fr);
         if (frame_hashes) {
@@ -324,7 +364,7 @@ int main(int argc, char **argv) {
             if (e.type == SDL_EVENT_GAMEPAD_ADDED && !gp) gp = SDL_OpenGamepad(e.gdevice.which);
             if (e.type == SDL_EVENT_GAMEPAD_REMOVED && gp && SDL_GetGamepadID(gp) == e.gdevice.which) { SDL_CloseGamepad(gp); gp = NULL; }
         }
-        sys.joy.pad[0] = read_pad(gp);
+        if (!npress) sys.joy.pad[0] = read_pad(gp);
         audio_flush(&astream, n64sys_ai_rate(&sys), &arate);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);

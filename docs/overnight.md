@@ -2071,3 +2071,15 @@ Mutation check, all caught:
 - policy: never stretching (today's behaviour: the queue runs dry), never leaving stretching, no refill boost, floor 0.8.
 
 **Not verifiable here:** how it sounds. Opening a window and audio device on the user's machine from a session was avoided. The behaviour is checked numerically only.
+
+## Fix: Majora's Mask never saved (FlashRAM page buffer) (2026-12-04)
+
+- **Symptom (user):** a newly created file was gone after a restart.
+- **Cause:** a log of the game's FlashRAM commands showed libultra writing each page as B4, a 128-byte DMA, B4 again, then A5. Our B4 refilled the page buffer with 0xFF, so every page was programmed blank. The game kept its file in RAM for that session only, and `rom.z64.sav` was never written because it never differed from an erased chip.
+- **Fix:** B4 now only selects page-load mode. The buffer starts as all 1s and goes back to all 1s after each program, as the wiki's "Flash" page says (its content "is persisted until either a Page is programmed, or chip power off"). The existing `test_save_flash` still passes.
+- **New test:** `test_save_flash_page_buffer_persists` covers the B4/DMA/B4/A5 sequence, the reset after a program, and the buffer surviving status and read modes. It fails under the old behaviour.
+- **Checked with the new n64run options** `--press`, `--dump-every` and `--save-file`:
+  - Title, then name entry, then a file created. The save holds 81,744 non-0xFF bytes.
+  - After a restart the file loads, "Open this file?" appears, and the intro text leads into the forest.
+  - The 3600-field hashes are unchanged, and `make test` reports 4,481,428 checks with 0 failures.
+- **Unresolved:** the user saw a black screen with a short red line at the top left. The intro is about 40 s of mostly black screens with text, which may be what they saw. No red pixels were found in the top-left of any scripted screenshot.
