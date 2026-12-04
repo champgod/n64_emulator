@@ -1223,6 +1223,7 @@ static void test_ai_playback(void) {
    errors) run with and without the Vr4300Bus fast path; CPU state and
    RDRAM must match. Exceptions go to the vector, which holds NOPs. */
 static void put32be(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static uint32_t get_be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint8_t fp_ram[N64_RDRAM_SIZE];
 static unsigned fp_repeat_armed;
 static void fp_run(unsigned seed, int fast, Vr4300 *out_cpu) {
@@ -1288,6 +1289,94 @@ static void test_cpu_fast_path_same(void) {
     (void)rep;
 }
 
+/* ---- idle-loop skip (speed only): same state as stepping ------------------- */
+
+/* An idle loop (`b .` + NOP, or `j .` + NOP) with VI interrupts (MI) and a
+   Count/Compare timer whose handler acknowledges the VI, re-arms Compare
+   and counts calls in RDRAM; the AI plays a buffer. N steps one at a time,
+   then with n64sys_idle_skip wherever it applies: the CPU, VI, MI, AI, RSP
+   clock and RDRAM must end the same, and most steps must have been skipped. */
+static unsigned idle_samples;
+static void idle_cap(void *ctx, int16_t l, int16_t r) { (void)ctx; (void)l; (void)r; idle_samples++; }
+static void idle_setup(unsigned seed, int jump) {
+    boot_sys();
+    srand(seed);
+    /* ack VI; ack AI and queue another 16-sample buffer (added after a
+       mutant of the AI bound survived: AI events must be observable);
+       Compare = Count + n; count the call */
+    static const uint32_t handler[] = { 0x3C1AA440u, 0xAF400010u, 0x3C1AA450u, 0xAF40000Cu, 0x241B0040u,
+                                        0xAF5B0004u, 0x401B4800u, 0x277B0000u, 0x409B5800u, 0x3C1A8000u,
+                                        0x8F5B0100u, 0x277B0001u, 0xAF5B0100u, 0x42000018u };
+    for (unsigned i = 0; i < 14; i++) put32be(sys.rdram + 0x180 + 4 * i, handler[i]);
+    put32be(sys.rdram + 0x180 + 28, 0x277B0000u | (300u + (unsigned)rand() % 3000u)); /* ADDIU k1, k1, n */
+    put32be(sys.rdram + 0x1000, jump ? (0x08000000u | (0x80001000u >> 2 & 0x03FFFFFFu)) : 0x1000FFFFu);
+    put32be(sys.rdram + 0x1004, 0);
+    for (uint32_t i = 0; i < 0x2000; i += 4) put32be(sys.rdram + 0x200000 + i, (uint32_t)rand());
+    Vr4300 *c = &sys.cpu;
+    c->mmu = 1;
+    vr4300_set_pc(c, 0xFFFFFFFF80001000ull);
+    c->cp0_status = VR4300_STATUS_CU0 | 1u /* IE */ | 1u << 10 /* IM2 */ | 1u << 15 /* IM7 */;
+    c->cp0_count = (uint32_t)rand();
+    c->cp0_compare = c->cp0_count + 5000u + (uint32_t)rand() % 20000u;
+    c->cp0_wired = (uint32_t)rand() % 40u; /* also Wired > 31 */
+    c->cp0_random = 31;
+    wr(0x0430000C, 4, 0x80 | 0x20);                /* MI_MASK: VI, AI */
+    wr(0x04400018, 4, 0x20D);                      /* V_SYNC */
+    wr(0x0440000C, 4, 0x10 + 2u * ((unsigned)rand() % 200u));
+    wr(0x0440001C, 4, 3000u + (unsigned)rand() % 200u); /* H_TOTAL */
+    wr(0x04500010, 4, 500u + (unsigned)rand() % 2000u); /* DACRATE */
+    wr(0x04500008, 4, 1);
+    wr(0x04500000, 4, 0x200000);
+    wr(0x04500004, 4, 0x40);
+    wr(0x04500004, 4, 0x40);
+    wr(0x0450000C, 4, 0);
+    sys.audio_out = idle_cap;
+    idle_samples = 0;
+}
+static void test_idle_skip_same(void) {
+    static uint8_t ram_a[N64_RDRAM_SIZE];
+    unsigned bad = 0;
+    uint64_t skipped_total = 0, steps_total = 0, handler_calls = 0;
+    for (unsigned t = 0; t < 6; t++) {
+        const uint64_t N = 400000;
+        idle_setup(77 + t, t & 1);
+        for (uint64_t n = 0; n < N; n++) n64sys_step(&sys);
+        Vr4300 a = sys.cpu;
+        N64Sys sa = sys; /* registers only (pointers are not compared) */
+        unsigned samples_a = idle_samples;
+        memcpy(ram_a, sys.rdram, N64_RDRAM_SIZE);
+        idle_setup(77 + t, t & 1);
+        uint64_t n = 0;
+        while (n < N) {
+            uint64_t k = n64sys_idle_skip(&sys, N - n);
+            if (k) { n += k; skipped_total += k; continue; }
+            n64sys_step(&sys);
+            n++;
+        }
+        steps_total += N;
+        Vr4300 *b = &sys.cpu;
+        int same = memcmp(a.gpr, b->gpr, sizeof a.gpr) == 0 && a.pc == b->pc && a.next_pc == b->next_pc &&
+                   a.cur_pc == b->cur_pc && a.in_delay_slot == b->in_delay_slot &&
+                   a.next_in_delay_slot == b->next_in_delay_slot && a.cp0_count == b->cp0_count &&
+                   a.count_phase == b->count_phase && a.cp0_compare == b->cp0_compare && a.cp0_cause == b->cp0_cause &&
+                   a.cp0_random == b->cp0_random && a.cp0_epc == b->cp0_epc && a.cp0_status == b->cp0_status &&
+                   memcmp(sa.vi, sys.vi, sizeof sa.vi) == 0 && sa.vi_line_clock == sys.vi_line_clock &&
+                   sa.mi_intr == sys.mi_intr && sa.ai_count == sys.ai_count && sa.ai_clock == sys.ai_clock &&
+                   memcmp(sa.ai_len, sys.ai_len, sizeof sa.ai_len) == 0 && sa.rsp_clock == sys.rsp_clock &&
+                   samples_a == idle_samples && memcmp(ram_a, sys.rdram, N64_RDRAM_SIZE) == 0;
+        if (!same && bad < 3)
+            printf("    idle skip differs: t %u pc %llx/%llx count %x/%x random %u/%u vi4 %x/%x line %u/%u ai %llu/%llu samples %u/%u\n", t,
+                   (unsigned long long)a.pc, (unsigned long long)b->pc, a.cp0_count, b->cp0_count, a.cp0_random,
+                   b->cp0_random, sa.vi[4], sys.vi[4], sa.vi_line_clock, sys.vi_line_clock,
+                   (unsigned long long)sa.ai_clock, (unsigned long long)sys.ai_clock, samples_a, idle_samples);
+        bad += !same;
+        handler_calls += get_be32(ram_a + 0x100);
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(skipped_total * 10 > steps_total * 8, 1); /* over 80% skipped */
+    CHECK_EQ(handler_calls > 12, 1);                    /* interrupts were taken */
+}
+
 void run_n64sys_tests(void) {
     RUN(test_memory_map);
     RUN(test_mi);
@@ -1313,6 +1402,7 @@ void run_n64sys_tests(void) {
     RUN(test_ai_queue);
     RUN(test_ai_playback);
     RUN(test_cpu_fast_path_same);
+    RUN(test_idle_skip_same);
     RUN(test_vi);
     RUN(test_hle_boot);
     RUN(test_cart_latch);

@@ -1778,3 +1778,27 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - A decoded-instruction cache, to avoid decoding the same instruction again.
 - Idle-loop fast-forward. libultra's idle thread spins in a loop until an interrupt; skipping ahead to the next event would leave results unchanged, but it needs an event scheduler.
 - Both need a real game workload to judge. None is available here.
+
+## CPU speed, step 2: idle-loop skip (2026-12-04)
+
+**What:** `n64sys_idle_skip`.
+- **Pattern:** libultra's idle thread spins in `b .` (0x1000FFFF) or `j .` with a NOP in the delay slot.
+- **Bulk passes:** once a real pass has finished (pc back at the branch, the NOP run in its delay slot), further passes change only time, so they are applied together.
+- **What advances:** Count (one per pass), Random (one decrement per instruction, cycle-reduced, Wired > 31 included), the VI line clock, the AI clock and the RSP clock (RSP halted).
+- **Stops before any event:** Count reaching Compare, the next VI line, the next AI sample.
+- **Only when:** Kernel mode with KX = 0, the loop in KSEG0/KSEG1 RDRAM, the RSP halted, no cart write latched, no interrupt pending.
+- **Front end:** calls it only after the cheap inline precondition `n64sys_maybe_idle`. systemtest and romtest don't use it.
+
+**Test:** `test_idle_skip_same` runs 6 seeds of 400,000 steps, with both loop forms, a VI interrupt handler that also acks the AI and queues 16-sample buffers, a re-armed Count/Compare, and random Wired. Each seed runs step by step, then with the skip. GPRs, PC/delay state, Count/phase/Compare/Cause/Random/EPC/Status, the VI registers and line clock, MI, AI and RSP clock, sample count and all of RDRAM must match. The test also requires more than 80% of steps skipped and more than 12 interrupts taken.
+
+**Mutation check:**
+- Random not advanced, Compare bound off by one, RSP clock: caught.
+- AI bound +1 pass: caught after the test was strengthened. At first, AI events were not observable because the AI interrupt was masked and buffers were long.
+- Two equivalent survivors: `left/2` for the line bound and `<=` for the AI period. Both put the event exactly on the last skipped step, which the tick applies at the same point stepping would.
+
+**Benchmark:** n64-systemtest never idles, so it shows no gain (0 steps skipped). Timing on this machine is currently noisy (2.4–3.0 s for the same build). The benefit shows only in games; `n64run` reports the number of idle steps skipped at exit.
+
+**Results:**
+- Unit tests: 4,480,838 checks, 0 failures.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.

@@ -127,6 +127,16 @@ void n64sys_hle_boot(N64Sys *sys);
 /* Execute one CPU instruction (taking any exception) and advance the VI. */
 Vr4300Result n64sys_step(N64Sys *sys);
 
+/* Speed: if the CPU is in an idle loop (`b .` or `j .` with a NOP), apply
+   up to max_steps steps of it at once, stopping before any event; returns
+   the steps applied (0: none, step normally). Same state as stepping. */
+uint64_t n64sys_idle_skip(N64Sys *sys, uint64_t max_steps);
+/* Cheap precondition for n64sys_idle_skip: the last instruction was the
+   delay slot of a branch to itself (pc is back at the branch) */
+static inline int n64sys_maybe_idle(const N64Sys *sys) {
+    return sys->cpu.in_delay_slot && sys->cpu.cur_pc == sys->cpu.pc + 4;
+}
+
 /* Advance the VI line counter by n PClocks (VI interrupt on V_INTR). */
 void n64sys_tick(N64Sys *sys, uint32_t pclocks);
 

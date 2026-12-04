@@ -893,3 +893,85 @@ Vr4300Result n64sys_step(N64Sys *s) {
     rsp_run(s, 1);
     return r;
 }
+
+/* ---- idle-loop skip (speed only) ------------------------------------------------ */
+
+/*
+ * libultra's idle thread spins in `b .` (BEQ r0, r0, -1) or `j .` with a NOP
+ * in the delay slot until an interrupt arrives. A pass of the two
+ * instructions changes only time: PClocks (Count/Compare, Random), the VI
+ * line clock, the AI and the RSP clock. When the CPU has just finished a
+ * pass (pc back at the branch, the NOP run in its delay slot), every further
+ * pass leaves the CPU's PC and delay-slot state the same, so up to the next
+ * event they are applied in bulk with exactly the effects of stepping:
+ * stopped before Count reaches Compare, before the next VI line, before the
+ * next AI sample. Only with the RSP halted, no cart write latched, no
+ * interrupt pending, Kernel mode fetches from RDRAM (fast_kseg).
+ */
+static uint32_t random_step(uint32_t r, uint32_t wired) { return r == wired ? 31u : (r - 1u) & 63u; }
+
+uint64_t n64sys_idle_skip(N64Sys *s, uint64_t max_steps) {
+    Vr4300 *c = &s->cpu;
+    uint64_t head = c->pc;
+    if (c->cur_pc != head + 4 || !c->in_delay_slot || c->next_in_delay_slot || c->next_pc != head + 4)
+        return 0;
+    if (!(s->sp_status & N64_SP_HALTED) || s->cart_latch_valid)
+        return 0;
+    uint32_t st = c->cp0_status;
+    if (!c->mmu || (st & (VR4300_STATUS_KSU_MASK | VR4300_STATUS_KX)) ||
+        head - 0xFFFFFFFF80000000ull >= 0x40000000ull)
+        return 0;
+    uint32_t pa = (uint32_t)head & 0x1FFFFFFFu;
+    if (pa + 8 > N64_RDRAM_SIZE)
+        return 0;
+    uint32_t w0 = (uint32_t)get_be(s->rdram + pa, 4), w1 = (uint32_t)get_be(s->rdram + pa + 4, 4);
+    int self_jump = w0 == (0x08000000u | (((uint32_t)head >> 2) & 0x03FFFFFFu));
+    if ((w0 != 0x1000FFFFu && !self_jump) || w1 != 0)
+        return 0;
+    if ((st & VR4300_STATUS_IE) && !(st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)) &&
+        (c->cp0_cause & st & VR4300_STATUS_IM_MASK))
+        return 0; /* an interrupt is taken at the next step */
+    if (s->cart_latch_valid)
+        return 0;
+
+    /* passes (2 steps, 2 PClocks, one Count increment each) before an event */
+    uint64_t m = max_steps / 2;
+    uint32_t to_compare = c->cp0_compare - c->cp0_count; /* Count + j == Compare at j = this (0: 2^32) */
+    uint64_t jc = to_compare ? to_compare : 1ull << 32;
+    if (m > jc - 1) m = jc - 1;
+    if (s->vi_line_len) {
+        uint32_t left = s->vi_line_len - s->vi_line_clock; /* steps before the line event */
+        uint64_t mv = left > 0 ? (left - 1u) / 2u : 0;
+        if (m > mv) m = mv;
+    } else {
+        m = 0; /* line length not cached yet: let a real step set it */
+    }
+    if (s->ai_count && (s->ai[2] & 1u)) {
+        uint64_t period = (uint64_t)((s->ai[4] & 0x3FFFu) + 1u) * 93750000u;
+        if (s->ai_clock >= period) m = 0;
+        else {
+            uint64_t steps = (period - s->ai_clock - 1u) / 48681812u; /* ai_clock + steps*VI < period */
+            if (m > steps / 2) m = steps / 2;
+        }
+    }
+    if (m == 0)
+        return 0;
+
+    uint64_t steps = 2 * m;
+    c->cp0_count += (uint32_t)m; /* count_phase returns to its value after each pass */
+    /* Random: one decrement per instruction; the orbit enters a cycle of at
+       most 64 values, so reduce the step count by the cycle length */
+    uint32_t r = c->cp0_random, wired = c->cp0_wired;
+    uint64_t n = steps;
+    for (unsigned i = 0; i < 64 && n; i++, n--) r = random_step(r, wired);
+    if (n) {
+        uint32_t r0 = r, len = 0;
+        do { r = random_step(r, wired); len++; } while (r != r0);
+        n %= len;
+        while (n--) r = random_step(r, wired);
+    }
+    c->cp0_random = r;
+    n64sys_tick(s, (uint32_t)steps); /* no line or AI event by construction */
+    s->rsp_clock = (uint32_t)((s->rsp_clock + 2u * steps) % 3u); /* halted: steps are only counted */
+    return steps;
+}

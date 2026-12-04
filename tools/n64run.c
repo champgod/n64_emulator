@@ -237,10 +237,13 @@ int main(int argc, char **argv) {
     ViFrame fr = { 0, 0, pixels };
     uint32_t prev_v = sys.vi[4];
     long field = 0;
+    uint64_t idle_steps = 0;
     int quit = 0, status = 0;
     uint64_t t0 = SDL_GetTicksNS(), fields_since = 0;
     while (!quit && (frames < 0 || field < frames)) {
-        Vr4300Result r = n64sys_step(&sys);
+        uint64_t skipped = n64sys_maybe_idle(&sys) ? n64sys_idle_skip(&sys, 1u << 20) : 0; /* speed: idle loops, same results */
+        idle_steps += skipped;
+        Vr4300Result r = skipped ? VR4300_OK : n64sys_step(&sys);
         if (r == VR4300_UNIMPLEMENTED) {
             fprintf(stderr, "unimplemented instruction at pc 0x%016llx\n", (unsigned long long)sys.cpu.pc);
             status = 1;
@@ -289,7 +292,8 @@ int main(int argc, char **argv) {
         else if (save_bmp(dump, &fr) != 0) fprintf(stderr, "cannot write %s\n", dump), status = 1;
     }
     double secs = (double)(SDL_GetTicksNS()) / 1e9;
-    fprintf(stderr, "%ld VI fields, %.2f s, pc 0x%016llx\n", field, secs, (unsigned long long)sys.cpu.pc);
+    fprintf(stderr, "%ld VI fields, %.2f s, pc 0x%016llx, %llu idle steps skipped\n", field, secs,
+            (unsigned long long)sys.cpu.pc, (unsigned long long)idle_steps);
     if (astream) SDL_DestroyAudioStream(astream);
     if (gp) SDL_CloseGamepad(gp);
     if (tex) SDL_DestroyTexture(tex);
