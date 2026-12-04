@@ -1361,3 +1361,55 @@ Every 1-cycle texture mode now draws. What's left: textures in 2-cycle, COPY mod
 - Unit tests: 4,458,960 checks, 0 failures (-Werror, ASan/UBSan).
 - nemu64-test: the same 46 failures by name (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3d-4a: textures in 2-cycle, no LOD (2026-12-03)
+
+**What's in it:** texture inputs in 2-cycle mode:
+- both samples per pixel;
+- per-cycle filters (bi_lerp_0, bi_lerp_1);
+- convert_one;
+- the cycle-2 overlap.
+
+Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4b).
+
+**From the wiki:**
+- Cycle 1: TEX0 is the primitive's tile, and TEX1 is that tile plus one (mod 8).
+- Cycle 2 (RH#002): "TEX0 refers to TEX1 and TEX1 refers to next pixel TEX0".
+- bi_lerp_0 / bi_lerp_1 select conversion (0) or the bilinear filter (1) for the first and second cycle.
+- convert_one makes the second filter's input "the result from the first texture filter cycle".
+
+**From angrylion (render_spans_2cycle_complete, texture_pipeline_cycle, combiner_2cycle_cycle1), NOT FROM THE WIKI:**
+- Both samples of a pixel are taken at the same coordinate.
+- **Cycle 2's TEX1** is the next pixel along the span, also past the span's end on the same line.
+- **Span-end sample:** when the next line is drawn and the span has 3+ pixels with the scissor offset, the next pixel's TEX1 comes from the next line's start. It uses the primitive's tile and the first filter's settings. Only the overlapped first cycle of the pixel past the end reads it (alpha compare, shade alpha).
+- **convert_one** uses the first cycle's texel (9-bit signed):
+  - without bilerp: converted again;
+  - with bilerp, point sampled: every channel is its blue;
+  - with bilerp, filtered: the 3-point filter weighted by its red/green, with its blue as the base (including the mid_texel centre).
+
+**Test history:**
+- `test_rdp_2cycle_not_yet`: the TEX0/TEX1 cases became LOD-fraction cases.
+- `test_rdp_tex_rect_modes_not_yet`: sharpen and detail became sharpen/detail with LOD, and the plain 2-cycle TEX0 case became TEX0 with Z compare.
+- Both have history comments.
+
+**Tests:**
+- `tex2_random`: 400 triangles × 4 combiner set-ups, one per texture input. Every prim tile appears, including 7 → TEX1 tile 0. The (u, v) texture has different shifts on odd tiles. Affine and perspective, scissor, left- and right-major.
+- `tex2_span_end`: the next-line sample, seen through the wiki's alpha compare bug. Spans of length + offset 8, 4 and 3 are rejected at the end; 2 is not; the last line is not. The first filter's settings are shown by an RGBA16 texel whose alpha is 0 and blue 31.
+- `tex2_filters`: 320 random runs. Every bi_lerp_0 / bi_lerp_1 / convert_one combination, random K values, point sampled (YUV16) and bilinear at texel corners (RGBA16), against the wiki's conversion formula.
+- `tex2_convert_bilerp`: hand values 131 / 130 / 131 for the lower, upper and centre cases.
+
+**Corrections made before the tests counted (all in my own new tests):**
+- the scissor case was placed on the wrong side for a right-major span;
+- the TMEM fill didn't cover the upper half;
+- the texture-rectangle argument order;
+- the first convert-bilerp values clamped to 0 (replaced; noted in the test).
+
+**Mutation check:**
+- First run: 29 mutants, 22 caught.
+- Added the span length 3 case, the filtered variant and new hand values. Now 28 are caught.
+- One is equivalent: not sign-extending Y in point-sampled convert, because the output is masked to 9 bits so ±512 cancels.
+
+**Results:**
+- Unit tests: 4,465,152 checks, 0 failures.
+- nemu64-test: the same 46 failures by name.
+- Dillon's: 26 of 26.

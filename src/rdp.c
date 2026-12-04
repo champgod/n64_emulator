@@ -422,7 +422,6 @@ static int cc_uses_tex(CcFields f) {
 static int cc_uses_lod(CcFields f) {
     return (f.a != f.b && f.c == 13) || (f.aa != f.ab && f.ac == 0);
 }
-static int cc_uses_texture(CcFields f) { return cc_uses_tex(f) || cc_uses_lod(f); }
 
 /* Chroma key (wiki "Set Key R/GB"): alpha from the distance to the key */
 static int32_t chroma_key_alpha(const Rdp *rdp, const int32_t col[3]) {
@@ -983,7 +982,17 @@ static int32_t tf_lerp(int32_t c0, int32_t c1, int32_t c2, int32_t c3, int32_t f
    mode (1)"), average mode applying only at the exact centre (16, 16)
    (angrylion, NOT FROM THE WIKI); without bi_lerp_0 the YUV conversion of
    the nearer of t0 / t3 instead. */
-static void tex_sample_filtered(Rdp *rdp, RdpColor *out, int32_t ss, int32_t st, int maxs, int maxt, const RdpTile *tile, int bilerp) {
+/* the texture filter with the first cycle's texel as weights (convert_one,
+   angrylion texture_pipeline_cycle): base prev.b, weights prev.r, prev.g
+   (each 9-bit signed), 1/256 */
+static int32_t tf_conv(int32_t t0, int32_t t1, int32_t t2, int32_t t3, const RdpColor *prev, int upper, int center) {
+    int32_t pr = sext((uint32_t)prev->r, 9), pg = sext((uint32_t)prev->g, 9), pb = sext((uint32_t)prev->b, 9);
+    if (center) return pb + ((pr * (t2 - t3) + pg * (t1 - t3) + (~t3 + t0) * 64 + 0xC0) >> 8);
+    if (upper) return pb + ((pr * (t2 - t3) + pg * (t1 - t3) + 0x80) >> 8);
+    return pb + ((pr * (t1 - t0) + pg * (t2 - t0) + 0x80) >> 8);
+}
+static void tex_sample_filtered(Rdp *rdp, RdpColor *out, int32_t ss, int32_t st, int maxs, int maxt, const RdpTile *tile, int bilerp,
+                                const RdpColor *prev) {
     int sample = (int)((rdp->other_modes >> 45) & 1u), tlut = (int)((rdp->other_modes >> 47) & 1u);
     int32_t sfrac = ss & 0x1F, tfrac = st & 0x1F;
     uint32_t cds = ((tile->sh >> 2) - (tile->sl >> 2)) & 0x3FFu, cdt = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3FFu;
@@ -1001,10 +1010,21 @@ static void tex_sample_filtered(Rdp *rdp, RdpColor *out, int32_t ss, int32_t st,
         upperrg = ((sfracrg + tfrac) & 0x20) != 0;
     }
     RdpColor t[4];
-    if (!sample) fetch_tlut_quad(rdp, t, ss, sdiff, st, tdiff, tile, 1, upper, upperrg);
+    if (prev && !bilerp) t[0] = t[3] = (RdpColor){ sext((uint32_t)prev->r, 9), sext((uint32_t)prev->g, 9), sext((uint32_t)prev->b, 9), prev->a };
+    else if (!sample) fetch_tlut_quad(rdp, t, ss, sdiff, st, tdiff, tile, 1, upper, upperrg);
     else if (tlut) fetch_tlut_quad(rdp, t, ss, sdiff, st, tdiff, tile, 0, upper, upperrg);
     else fetch_quad(rdp, t, ss, sdiff, st, tdiff, tile, upper != upperrg);
-    if (bilerp) {
+    if (bilerp && prev) {
+        /* convert_one, second cycle: the 3-point filter weighted by the
+           first cycle's texel (r, g as weights, b as the base; angrylion
+           texture_pipeline_cycle, NOT FROM THE WIKI) */
+        int mid = (int)((rdp->other_modes >> 44) & 1u);
+        int center = mid && sfrac == 0x10 && tfrac == 0x10, centerrg = mid && sfracrg == 0x10 && tfrac == 0x10;
+        out->r = tf_conv(t[0].r, t[1].r, t[2].r, t[3].r, prev, upperrg, centerrg);
+        out->g = tf_conv(t[0].g, t[1].g, t[2].g, t[3].g, prev, upperrg, centerrg);
+        out->b = tf_conv(t[0].b, t[1].b, t[2].b, t[3].b, prev, upper, center);
+        out->a = tf_conv(t[0].a, t[1].a, t[2].a, t[3].a, prev, upper, center);
+    } else if (bilerp) {
         int mid = (int)((rdp->other_modes >> 44) & 1u);
         int center = mid && sfrac == 0x10 && tfrac == 0x10, centerrg = mid && sfracrg == 0x10 && tfrac == 0x10;
         out->r = tf_lerp(t[0].r, t[1].r, t[2].r, t[3].r, sfracrg, tfrac, upperrg, centerrg);
@@ -1023,19 +1043,24 @@ static void tex_sample_filtered(Rdp *rdp, RdpColor *out, int32_t ss, int32_t st,
 }
 /* One texture sample: s, t the interpolated s10.5 coordinates (16 bits
    used, no perspective) */
-static void tex_sample(Rdp *rdp, RdpColor *out, int32_t s, int32_t t, unsigned tn, int bilerp) {
+static void tex_sample(Rdp *rdp, RdpColor *out, int32_t s, int32_t t, unsigned tn, int bilerp, const RdpColor *prev) {
     const RdpTile *tile = &rdp->tile[tn & 7u];
     /* tcdiv without perspective, then angrylion tclod_tcclamp: keeps 16 bits */
     int32_t ss = (int32_t)(int16_t)(uint16_t)((uint32_t)s & 0xFFFFu), st = (int32_t)(int16_t)(uint16_t)((uint32_t)t & 0xFFFFu);
     ss = tc_shift(ss, tile->shift_s); st = tc_shift(st, tile->shift_t);
     int maxs = (ss >> 3) >= (int32_t)tile->sh, maxt = (st >> 3) >= (int32_t)tile->th;
     ss -= (int32_t)(tile->sl << 3); st -= (int32_t)(tile->tl << 3);
-    if ((rdp->other_modes >> 47) & 1u || (rdp->other_modes >> 45) & 1u) { tex_sample_filtered(rdp, out, ss, st, maxs, maxt, tile, bilerp); return; }
+    if ((rdp->other_modes >> 47) & 1u || (rdp->other_modes >> 45) & 1u) { tex_sample_filtered(rdp, out, ss, st, maxs, maxt, tile, bilerp, prev); return; }
     uint32_t cds = ((tile->sh >> 2) - (tile->sl >> 2)) & 0x3FFu, cdt = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3FFu;
     ss = tc_clamp_mask(ss, maxs, tile->cs || !tile->mask_s, cds, tile->mask_s, tile->ms);
     st = tc_clamp_mask(st, maxt, tile->ct || !tile->mask_t, cdt, tile->mask_t, tile->mt);
     RdpColor t0;
-    fetch_texel(rdp, &t0, ss, st, tile);
+    if (bilerp && prev) { /* convert_one with bilerp, point sampled: the first cycle's b (angrylion) */
+        out->r = out->g = out->b = out->a = prev->b;
+        return;
+    }
+    if (prev) t0 = (RdpColor){ sext((uint32_t)prev->r, 9), sext((uint32_t)prev->g, 9), sext((uint32_t)prev->b, 9), prev->a };
+    else fetch_texel(rdp, &t0, ss, st, tile);
     if (bilerp) { /* no conversion: the texel */
         out->r = t0.r & 0x1FF; out->g = t0.g & 0x1FF; out->b = t0.b; out->a = t0.a;
     } else {      /* YUV conversion (K values scaled 2K + 1, / 256) */
@@ -1280,7 +1305,7 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
                         tc_div_raw(rdp, fs, ft, fw, &rfs, &rft);
                         lod_apply(rdp, rns, rnt, rfs, rft, rdp->prim_tile, &tile1, &rdp->lod_frac);
                     }
-                    tex_sample(rdp, &rdp->texel0, cs0, ct0, tile1, bilerp0);
+                    tex_sample(rdp, &rdp->texel0, cs0, ct0, tile1, bilerp0, NULL);
                 }
                 int nextspan = endspan;
                 endspan = preendspan; preendspan = j == length - 2;
@@ -1303,7 +1328,7 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
                     tc_div_raw(rdp, tc_at(b_s, dsinc, kf), tc_at(b_t, dtinc, kf), tc_at(b_w, dwinc, kf), &rfs, &rft);
                     lod_apply(rdp, rxs, rxt, rfs, rft, rdp->prim_tile, &newtile, &prelodfrac);
                 }
-                tex_sample(rdp, &rdp->texel1, tc_sat(rns), tc_sat(rnt), newtile, bilerp0);
+                tex_sample(rdp, &rdp->texel1, tc_sat(rns), tc_sat(rnt), newtile, bilerp0, NULL);
             }
             shade_pixel(rdp, dv, rgba, cvg, offx, offy);
             for (int c = 0; c < 4; c++) rgba[c] += inc[c];
@@ -1343,24 +1368,66 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
     int32_t cdith = 7, adith = 0, acalpha = 0;
     uint32_t cvg = 0, cvbit = 0, memcvg = 0;
     int32_t offx = 0, offy = 0;
+    /* Textures (wiki: cycle 1 TEX0 the primitive's tile, TEX1 the next
+       tile; cycle 2 TEX0 reads cycle 1's TEX1 and TEX1 the next pixel's
+       TEX0, RH#002). Per pixel both samples are taken at the pixel's
+       coordinate, the second through the second texture filter (bi_lerp_1,
+       convert_one: the first sample as its input). At a span's end, when
+       the next line is drawn and the span has 3+ pixels with the scissor
+       offset, the next pixel's TEX1 (read only by the overlapped cycle 1 of
+       the pixel past the end: alpha compare, shade alpha) comes from the
+       next line's start, tile prim_tile, first-filter settings (angrylion
+       render_spans_2cycle_complete, NOT FROM THE WIKI). */
+    int tex = cc_uses_tex(f0) || cc_uses_tex(f1);
+    int bl0 = (int)((rdp->other_modes >> 43) & 1u), bl1 = (int)((rdp->other_modes >> 42) & 1u);
+    int conv = (int)((rdp->other_modes >> 41) & 1u);
+    unsigned tile1 = rdp->prim_tile, tile2 = (rdp->prim_tile + 1u) & 7u, tile3 = rdp->prim_tile;
+    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
+    RdpColor next0 = { 0, 0, 0, 0 }, next1 = { 0, 0, 0, 0 };
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
         const RdpSpan *sp = &rdp->span[i];
         int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
+        int32_t ts = sp->s, tt = sp->t, tw = sp->w;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
         int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
         compute_cvg(rdp, i, flip);
         if (scdiff) {
             scdiff &= 0xFFF;
             for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
+            ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc * (uint32_t)scdiff);
+            tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc * (uint32_t)scdiff);
+            tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc * (uint32_t)scdiff);
         }
+        int32_t lodlength = length + scdiff;
+        const RdpSpan *nl = (i + 1 < RDP_SPANS && rdp->span[i + 1].valid) ? &rdp->span[i + 1] : NULL;
         for (int32_t j = 0; j <= length; j++) {
             if (j == 0) { /* the first pixel's first cycle */
+                if (tex) {
+                    int32_t cs, ct;
+                    tc_coord(rdp, ts >> 16, tt >> 16, tw >> 16, &cs, &ct);
+                    tex_sample(rdp, &rdp->texel0, cs, ct, tile1, bl0, NULL);
+                    tex_sample(rdp, &rdp->texel1, cs, ct, tile2, bl1, conv ? &rdp->texel0 : NULL);
+                }
                 cvmask_info(rdp->cvgbuf[x & 1023], &cvg, &cvbit, &offx, &offy);
                 shade_pixel(rdp, dv, rgba, cvg, offx, offy);
                 if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
                 cc_cycle0(rdp, f0, &p, adith, cvg, &acalpha);
+            }
+            ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc); tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc);
+            tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc);
+            if (tex) { /* the next pixel's samples */
+                int32_t cs, ct;
+                tc_coord(rdp, ts >> 16, tt >> 16, tw >> 16, &cs, &ct);
+                tex_sample(rdp, &next0, cs, ct, tile1, bl0, NULL);
+                if (j < length || !nl || lodlength < 3) tex_sample(rdp, &next1, cs, ct, tile2, bl1, conv ? &next0 : NULL);
+                else {
+                    tc_coord(rdp, nl->s >> 16, nl->t >> 16, nl->w >> 16, &cs, &ct);
+                    tex_sample(rdp, &next1, cs, ct, tile3, bl0, NULL);
+                }
+                /* second cycle: TEX0 is this pixel's TEX1, TEX1 the next pixel's TEX0 */
+                rdp->texel0 = rdp->texel1; rdp->texel1 = next0;
             }
             cc_final(rdp, f1, &p, adith, &cvg);
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
@@ -1384,6 +1451,7 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
             uint32_t ncvg;
             cvmask_info(j < length ? rdp->cvgbuf[x & 1023] : 0, &ncvg, &cvbit, &offx, &offy);
             shade_pixel(rdp, dv, rgba, ncvg, offx, offy);
+            if (tex) { rdp->texel0 = next0; rdp->texel1 = next1; }
             cc_cycle0(rdp, f0, &p, adith, ncvg, &acalpha);
             if (wen) wen = alpha_compare(rdp, &p, acalpha);
             if (wen) {
@@ -1415,8 +1483,8 @@ static int pipeline_supported(const Rdp *rdp, int two_cycle) {
     uint64_t om = rdp->other_modes;
     if (rdp->ci_size != 2 && rdp->ci_size != 3) return 0;          /* 4/8-bit images */
     if ((om >> 4) & 3u) return 0;                                   /* Z compare/update */
-    if (two_cycle) { /* textures in 2-cycle: later steps */
-        if (cc_uses_texture(cc_fields(rdp->combine, 1)) || cc_uses_texture(cc_fields(rdp->combine, 0))) return 0;
+    if (two_cycle) { /* texture LOD in 2-cycle: a later step (3d-4b) */
+        if (((om >> 48) & 1u) || cc_uses_lod(cc_fields(rdp->combine, 1)) || cc_uses_lod(cc_fields(rdp->combine, 0))) return 0;
         return 1;
     }
     return 1; /* 1-cycle: every texture mode (3d-3c) */

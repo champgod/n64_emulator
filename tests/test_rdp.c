@@ -1548,13 +1548,16 @@ static void test_rdp_2cycle_alpha_compare_next_pixel(void) {
     for (unsigned x = 2; x < 10; x++) CHECK_EQ(px32(x, 3) != 0, x >= 5);
 }
 
-/* 2-cycle combiner inputs not emulated yet: TEX0/TEX1 (or LOD fraction) in
-   either cycle's equations count the primitive in not_drawn and draw
-   nothing; the same input where it can't affect the result (C with A = B)
-   draws. */
+/* 2-cycle combiner inputs not emulated yet: the LOD fraction in either
+   cycle's equations counts the primitive in not_drawn and draws nothing;
+   an input where it can't affect the result (C with A = B) draws.
+   History: until 3d-4a the cases were TEX0 in cycle 1, TEX0 in cycle 2 and
+   TEX1 alpha (D) in cycle 2; 2-cycle textures draw from 3d-4a on (tests
+   "test_rdp_tex2_*"), so they are now the LOD fraction as RGB C in cycle 1
+   and in cycle 2 and as alpha C in cycle 2, still not drawn (3d-4b). */
 static void test_rdp_2cycle_not_yet(void) {
-    unsigned plain[8] = { 15, 15, 31, 3, 7, 7, 7, 6 }, tex0[8] = { 1, 15, 3, 3, 7, 7, 7, 6 } /* (TEX0 - 0) * PRIM + PRIM */;
-    unsigned tex1a[8] = { 15, 15, 31, 7, 7, 7, 7, 2 }, harmless[8] = { 3, 3, 1, 3, 7, 7, 7, 6 };
+    unsigned plain[8] = { 15, 15, 31, 3, 7, 7, 7, 6 }, tex0[8] = { 3, 15, 13, 3, 7, 7, 7, 6 } /* (PRIM - 0) * LOD + PRIM */;
+    unsigned tex1a[8] = { 15, 15, 31, 7, 6, 7, 0, 7 } /* alpha 1 * LOD */, harmless[8] = { 3, 3, 1, 3, 7, 7, 7, 6 };
     const unsigned *cases[4][2] = { { tex0, plain }, { plain, tex0 }, { plain, tex1a }, { harmless, harmless } };
     for (unsigned i = 0; i < 4; i++) {
         uint64_t c[3] = { PASS_OM2, c_combine2(cases[i][0], cases[i][1]), c_prim(0x123456FFu, 0) };
@@ -2256,7 +2259,10 @@ static void test_rdp_tex_rect_position(void) {
    LOD with detail (bits 48 and 50). From 3d-3c every 1-cycle texture mode
    draws (tests "test_rdp_lod_*"), so cases 0-4 (sharpen, detail, LOD with
    detail, LOD, the LOD fraction input) now run in 2-cycle, where textures
-   are not drawn yet; case 5 was already 2-cycle. */
+   are not drawn yet; case 5 was already 2-cycle. From 3d-4a 2-cycle
+   textures draw without LOD (tests "test_rdp_tex2_*"), so cases 0 and 1
+   became sharpen and detail with LOD (bits 48), and case 5 (2-cycle TEX0)
+   became 2-cycle TEX0 with Z compare (bit 4). */
 static void test_rdp_tex_rect_modes_not_yet(void) {
     reset();
     uint64_t r[2];
@@ -2270,10 +2276,10 @@ static void test_rdp_tex_rect_modes_not_yet(void) {
     uint64_t cc[3] = { c_modes(2), r[0], r[1] };
     tex_draw(cc, 3);
     CHECK_EQ(rdp.not_drawn, 1);
-    const uint64_t flags[5] = { 1ull << 49, 1ull << 50, 1ull << 48 | 1ull << 50, 1ull << 48, 0 };
+    const uint64_t flags[5] = { 1ull << 48 | 1ull << 49, 1ull << 48 | 1ull << 50, 1ull << 48 | 1ull << 50, 1ull << 48, 0 };
     for (unsigned k = 0; k < 6; k++) {
         reset();
-        uint64_t om = k < 5 ? (PASS_OM2 | 1ull << 43 | flags[k]) : PASS_OM2;
+        uint64_t om = k < 5 ? (PASS_OM2 | 1ull << 43 | flags[k]) : PASS_OM2 | 1u << 4;
         unsigned ft[8] = { 15, 15, 31, 1, 7, 7, 7, 1 }, fl[8] = { 1, 8, 13, 7, 7, 7, 7, 1 }; /* TEX0; C = LOD fraction */
         uint64_t comb = k == 4 ? c_combine2(fl, fl) : c_combine2(ft, ft);
         uint64_t c3[6] = { om, comb, I8_TILE(0), r[0], r[1] };
@@ -3392,6 +3398,277 @@ static void test_rdp_lod_persp_spans(void) {
     }
 }
 
+/* ---- step 3d-4a: textures in 2-cycle, no LOD --------------------------------- */
+
+/* Eight tiles over the (u, v) texture (tmem_uv16), tile k shifting s and t
+   right by k & 1, so neighbouring tiles read different texels */
+static void tex2_tiles(uint64_t *c) {
+    for (unsigned k = 0; k < 8; k++) {
+        c[2 * k] = c_settile_full(0, 2, 8, 0, k, 0, 0, 0, 0, k & 1u, 0, 0, 0, k & 1u);
+        c[2 * k + 1] = c_tilecmd(0x32, 0, 0, 31 << 2, 31 << 2, k);
+    }
+}
+static uint32_t m_uv_tile(const int32_t v[3], const int32_t dx[3], const int32_t de[3], int32_t xh, int32_t x, int32_t y, int persp, unsigned tile) {
+    int32_t val[3];
+    for (int c = 0; c < 3; c++)
+        val[c] = (int32_t)((uint32_t)v[c] + (uint32_t)dx[c] * (uint32_t)(x - xh) + (uint32_t)de[c] * (uint32_t)(y - 1)) >> 16;
+    int32_t cs = persp ? m_persp(val[0], val[2]) : m_s16(val[0]), ct = persp ? m_persp(val[1], val[2]) : m_s16(val[1]);
+    int sh = (int)(tile & 1u);
+    int32_t u = (m_s16(cs) >> sh) >> 5, w = (m_s16(ct) >> sh) >> 5;
+    u = u < 0 ? 0 : u > 31 ? 31 : u; w = w < 0 ? 0 : w > 31 ? 31 : w;
+    return uv_px(u, w);
+}
+
+/* Random triangles in 2-cycle mode, point sampled, affine or perspective,
+   left/right major, scissor, random primitive tile (7 included: its TEX1
+   tile is 0, wiki "mod 8"). Four combiner set-ups read each texture input:
+   - cycle 1 TEX0: the primitive's tile at the pixel (wiki), through
+     COMBINED in cycle 2;
+   - cycle 1 TEX1: the next tile at the pixel (wiki: "plus one (mod 8)");
+   - cycle 2 TEX0: cycle 1's TEX1 (wiki RH#002 "TEX0 refers to TEX1");
+   - cycle 2 TEX1: the next pixel's TEX0 (RH#002), the next pixel along
+     the span, also past the span's end on the same line (angrylion: the
+     next-line sample only feeds the overlapped first cycle of the pixel
+     past the end; NOT FROM THE WIKI, which leaves the line ends open). */
+static void test_rdp_tex2_random(void) {
+    unsigned prims[8] = { 0 };
+    for (unsigned t = 0; t < 400; t++) {
+        unsigned lft = rnd(2), persp = t % 3 == 2, pt = rnd(8);
+        int32_t xa = 2, xb = 3 + (int32_t)rnd(12), n = 1 + (int32_t)rnd(5);
+        uint32_t sc = rnd(4) == 0 ? 2 + rnd(5) : 0;
+        int32_t v[3], dx[3], de[3];
+        for (int c = 0; c < 2; c++) {
+            v[c] = (int32_t)(rnd(0x400) << 16);
+            dx[c] = ((int32_t)rnd(0x800) - 0x400) * 1024;
+            de[c] = ((int32_t)rnd(0x800) - 0x400) * 1024;
+        }
+        v[2] = (int32_t)((0x1000 + rnd(0x7000)) << 16);
+        dx[2] = ((int32_t)rnd(0x400) - 0x200) * 8192;
+        de[2] = ((int32_t)rnd(0x400) - 0x200) * 8192;
+        int32_t xh = lft ? xa : xb, inc = lft ? 1 : -1;
+        for (unsigned pass = 0; pass < 4; pass++) {
+            unsigned in0 = pass == 1 ? 2 : 1, in1 = pass < 2 ? 0 : pass == 2 ? 1 : 2;
+            unsigned f0[8] = { 15, 15, 31, in0, 7, 7, 7, in0 }, f1[8] = { 15, 15, 31, in1, 7, 7, 7, in1 };
+            uint64_t w[12];
+            int32_t major = lft ? xa : xb, minor = lft ? xb : xa;
+            tri_words(w, 0x0A, (int)lft, (1 + n) * 4, (1 + n) * 4, 1 << 2, PX(minor), 0, PX(major), 0, PX(minor), 0);
+            w[0] |= (uint64_t)pt << 48;
+            const int32_t v4[4] = { v[0], v[1], v[2], 0 }, dx4[4] = { dx[0], dx[1], dx[2], 0 }, de4[4] = { de[0], de[1], de[2], 0 };
+            shade_words(w + 4, v4, dx4, de4, de4);
+            uint64_t c[31];
+            reset();
+            tmem_uv16();
+            tex2_tiles(c);
+            c[16] = c_scissor(sc << 2, 0, (TW - 1) << 2, TH << 2);
+            c[17] = PASS_OM2 | 3ull << 42 | (uint64_t)persp << 51;
+            c[18] = c_combine2(f0, f1);
+            for (int i = 0; i < 12; i++) c[19 + i] = w[i];
+            tex_draw(c, 31);
+            unsigned bad = 0;
+            for (int32_t y = 0; y < 8; y++)
+                for (int32_t x = 0; x < 16; x++) {
+                    uint32_t want = 0;
+                    if (y >= 1 && y <= n && x >= xa && x < xb && x >= (int32_t)sc) {
+                        unsigned tile = pass == 0 || pass == 3 ? pt : (pt + 1) & 7u;
+                        want = m_uv_tile(v, dx, de, xh, pass == 3 ? x + inc : x, y, (int)persp, tile);
+                        prims[pt]++;
+                    }
+                    bad += px32((unsigned)x, (unsigned)y) != want;
+                }
+            if (bad) printf("    tex2 %u pass %u: lft %u xb %d n %d sc %u persp %u tile %u: %u bad\n", t, pass, lft, xb, n, sc, persp, pt, bad);
+            CHECK_EQ(bad, 0);
+            CHECK_EQ(rdp.not_drawn, 0);
+        }
+    }
+    for (unsigned k = 0; k < 8; k++) CHECK_EQ(prims[k] > 0, 1);
+}
+
+/* The next-line sample at a span's end (angrylion, NOT FROM THE WIKI):
+   when the next line is drawn and the span has 3+ pixels (with the scissor
+   offset), the overlapped first cycle of the pixel past the end takes TEX1
+   from the next line's start with the primitive's tile and the first
+   filter's settings. The wiki's alpha compare bug ("uses the output of the
+   first combiner cycle of the next pixel") makes it visible: tiles 2 and 3
+   I8 constants 84 and 112, cycle 1 alpha = TEX1 alpha, threshold 100:
+   every pixel passes (112) except a span's last when the next line is
+   drawn (84 from tile 2), unless the span is under 3 pixels with the
+   scissor offset. Right-major spans start at the major edge, one past the
+   first pixel (offset 1): spans 2..9: x 2 rejected on lines 1-3, drawn on
+   line 4 (no next line); spans 2..3 (length 1 + offset 1 = 2): all drawn;
+   spans 2..5 cut by the scissor's right edge at 4 (pixels 2, 3: length 1
+   + offset 3 = 4): x 2 rejected; spans 2..4 (length 2 + offset 1 = 3,
+   the boundary; added after the 3d-4a mutation run): x 2 rejected. Then the
+   filter: tile 2 an RGBA16 texel with alpha 0 and blue 31: with the first
+   filter (bi_lerp_0 = 1, no conversion) alpha 0; through the second
+   filter (bi_lerp_1 = 0, conversion: alpha = blue) it would be 255. */
+static void test_rdp_tex2_span_end(void) {
+    static const struct { int32_t xb; uint32_t lrx; } cs[] = { { 10, TW - 1 }, { 4, TW - 1 }, { 6, 4 }, { 5, TW - 1 } };
+    for (unsigned k = 0; k < 4; k++) {
+        uint64_t c[34];
+        reset();
+        tmem_lod_tiles(c);
+        unsigned f0[8] = { 15, 15, 31, 1, 7, 7, 7, 2 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+        c[16] = c_scissor(0, 0, cs[k].lrx << 2, TH << 2);
+        c[17] = c_om2(BL0_PASS, BL1_PASS, 3, 3, 2, OM_ALPHA_COMPARE) | 3ull << 42;
+        c[18] = c_combine2(f0, f1);
+        c[19] = c_rgba(0x39, 100);
+        uint64_t w[12];
+        tri_words(w, 0x0A, 0, 5 * 4, 5 * 4, 1 << 2, PX(2), 0, PX(cs[k].xb), 0, PX(2), 0);
+        w[0] |= 2ull << 48;
+        const int32_t z4[4] = { 0, 0, 0x4000 << 16, 0 }, zz[4] = { 0, 0, 0, 0 };
+        shade_words(w + 4, z4, zz, zz, zz);
+        for (int i = 0; i < 12; i++) c[20 + i] = w[i];
+        tex_draw(c, 32);
+        for (uint32_t y = 1; y <= 4; y++) {
+            uint32_t lo = 2, hi = (uint32_t)cs[k].xb < cs[k].lrx ? (uint32_t)cs[k].xb : cs[k].lrx;
+            for (uint32_t x = lo; x < hi; x++) {
+                int drawn = !(x == lo && y < 4 && k != 1);
+                if ((px32(x, y) != 0) != drawn) printf("    tex2_span_end case %u (%u,%u): %08x\n", k, x, y, px32(x, y));
+                CHECK_EQ(px32(x, y) != 0, drawn);
+            }
+        }
+    }
+    /* filter settings: tile 2 RGBA16 (blue 31, alpha 0), tile 3 I8 112 */
+    uint64_t c[34];
+    reset();
+    tmem_lod_tiles(c);
+    for (unsigned i = 0; i < 64; i += 2) { rdp.tmem[2 * 64 + i] = 0x00; rdp.tmem[2 * 64 + i + 1] = 0x3E; }
+    c[4] = c_settile_full(0, 2, 1, 2 * 8, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0);
+    unsigned f0[8] = { 15, 15, 31, 1, 7, 7, 7, 2 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+    c[16] = c_scissor(0, 0, (TW - 1) << 2, TH << 2);
+    c[17] = c_om2(BL0_PASS, BL1_PASS, 3, 3, 2, OM_ALPHA_COMPARE) | 1ull << 43;
+    c[18] = c_combine2(f0, f1);
+    c[19] = c_rgba(0x39, 100);
+    uint64_t w[12];
+    tri_words(w, 0x0A, 0, 5 * 4, 5 * 4, 1 << 2, PX(2), 0, PX(10), 0, PX(2), 0);
+    w[0] |= 2ull << 48;
+    const int32_t z4[4] = { 0, 0, 0x4000 << 16, 0 }, zz[4] = { 0, 0, 0, 0 };
+    shade_words(w + 4, z4, zz, zz, zz);
+    for (int i = 0; i < 12; i++) c[20 + i] = w[i];
+    tex_draw(c, 32);
+    /* tile 3 through the second filter (conversion): alpha = its blue,
+       the intensity 112: drawn; the line ends: rejected (alpha 0) */
+    for (uint32_t y = 1; y <= 4; y++)
+        for (uint32_t x = 2; x < 10; x++) CHECK_EQ(px32(x, y) != 0, !(x == 2 && y < 4));
+}
+
+/* Per-cycle texture filters in 2-cycle (point sampled), random TMEM read
+   as YUV16 through tile p (TMEM 0) and tile p + 1 (TMEM word 32), random
+   SET_CONVERT K0-K3 (wiki "Set Convert": R = Y + K0 V, G = Y + K1 U + K2 V,
+   B = Y + K3 U; the hardware's 2K + 1 / 256 as in test_rdp_tex_yuv_convert):
+   - bi_lerp_0 / bi_lerp_1 (wiki: "texture filter mode for the first /
+     second cycle. Either YUV to RGB conversion (0) or bilinear filter
+     (1)"): the first sample (TEX0) converted unless bi_lerp_0, the second
+     (TEX1) unless bi_lerp_1;
+   - convert_one (wiki: "the input to the second texture filter stage ...
+     the result from the first texture filter cycle (1)"): TEX1 is then
+     made from TEX0's result, not from tile p + 1: converted again, the
+     first result read as 9-bit signed (all of U, V and Y; angrylion);
+     with bi_lerp_1 point sampled every channel is TEX0's blue (angrylion
+     texture_pipeline_cycle, NOT FROM THE WIKI).
+   Read through cycle 1 TEX0 / TEX1, cycle 2 COMBINED. Half the runs use
+   the bilinear filter (sample_type) on RGBA16 at texel corners, where it
+   returns the texel itself, except convert_one with bi_lerp_1: the
+   filter weighted by TEX0 (test_rdp_tex2_convert_bilerp); added after the
+   3d-4a mutation run. */
+static void m_conv(const int32_t in[3], const int32_t k[4], int sign_y, int32_t out[3]) {
+    int32_t U = sext9(in[0]), V = sext9(in[1]), Y = sign_y ? sext9(in[2]) : in[2];
+    out[0] = (Y + (((2 * k[0] + 1) * V + 0x80) >> 8)) & 0x1FF;
+    out[1] = (Y + (((2 * k[1] + 1) * U + (2 * k[2] + 1) * V + 0x80) >> 8)) & 0x1FF;
+    out[2] = (Y + (((2 * k[3] + 1) * U + 0x80) >> 8)) & 0x1FF;
+}
+static void test_rdp_tex2_filters(void) {
+    unsigned seen = 0;
+    for (unsigned t = 0; t < 320; t++) {
+        unsigned bl0 = t & 1u, bl1 = (t >> 1) & 1u, conv = (t >> 2) & 1u, pt = rnd(8), filt = t >= 160;
+        unsigned fmt = filt ? 0 : 1; /* filtered: RGBA16 (YUV filters the colour at half steps) */
+        reset();
+        for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)rnd(256);
+        int32_t k[4];
+        uint64_t cv = 0x2Cull << 56;
+        for (int i = 0; i < 4; i++) {
+            k[i] = (int32_t)rnd(512) - 256;
+            cv |= (uint64_t)((uint32_t)k[i] & 0x1FFu) << (45 - 9 * i);
+        }
+        seen |= 1u << (t & 7u);
+        for (unsigned pass = 0; pass < 2; pass++) {
+            uint64_t r[2];
+            c_texrect(r, 0, 0, 0, 8 << 2, 2 << 2, pt, 0, 0, 1 << 10, 1 << 10);
+            unsigned in = pass ? 2 : 1, f0[8] = { 15, 15, 31, in, 7, 7, 7, in }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+            uint64_t c[9] = { PASS_OM2 | (uint64_t)bl0 << 43 | (uint64_t)bl1 << 42 | (uint64_t)conv << 41 | (uint64_t)filt << 45, c_combine2(f0, f1), cv,
+                              c_settile_full(fmt, 2, 2, 0, pt, 0, 0, 0, 0, 0, 0, 0, 0, 0), c_tilecmd(0x32, 0, 0, 15 << 2, 15 << 2, pt),
+                              c_settile_full(fmt, 2, 2, 32, (pt + 1) & 7u, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                              c_tilecmd(0x32, 0, 0, 15 << 2, 15 << 2, (pt + 1) & 7u), r[0], r[1] };
+            tex_draw(c, 9);
+            unsigned bad = 0;
+            for (uint32_t y = 0; y < 2; y++)
+                for (uint32_t x = 0; x < 8; x++) {
+                    int32_t a[4], b[4], t0[3], t1[3];
+                    m_texel(fmt, 2, 0, 2, 0, x, y, a);
+                    m_texel(fmt, 2, 32, 2, 0, x, y, b);
+                    if (bl0) for (int i = 0; i < 3; i++) t0[i] = a[i] & 0x1FF;
+                    else m_conv(a, k, 0, t0);
+                    if (conv) {
+                        if (bl1 && filt) { /* the convert filter at a texel corner (lower): base b, weights r, g */
+                            int32_t b1[4], b2[4];
+                            m_texel(fmt, 2, 32, 2, 0, x + 1, y, b1);
+                            m_texel(fmt, 2, 32, 2, 0, x, y + 1, b2);
+                            int32_t pr = sext9(t0[0]), pg = sext9(t0[1]), pb = sext9(t0[2]);
+                            for (int i = 0; i < 3; i++) t1[i] = (pb + ((pr * (b1[i] - b[i]) + pg * (b2[i] - b[i]) + 0x80) >> 8)) & 0x1FF;
+                        } else if (bl1) t1[0] = t1[1] = t1[2] = t0[2];
+                        else m_conv(t0, k, 1, t1);
+                    } else if (bl1) for (int i = 0; i < 3; i++) t1[i] = b[i] & 0x1FF;
+                    else m_conv(b, k, 0, t1);
+                    const int32_t *o = pass ? t1 : t0;
+                    uint32_t want = (uint32_t)m_c9(o[0]) << 24 | (uint32_t)m_c9(o[1]) << 16 | (uint32_t)m_c9(o[2]) << 8 | 0xE0u;
+                    bad += px32(x, y) != want;
+                }
+            if (bad) printf("    tex2_filters %u pass %u (bl0 %u bl1 %u conv %u): %u bad\n", t, pass, bl0, bl1, conv, bad);
+            CHECK_EQ(bad, 0);
+        }
+    }
+    CHECK_EQ(seen, 0xFFu);
+}
+
+/* convert_one with the bilinear filter (sample_type 1, bi_lerp_1 1): the
+   3-point filter of tile p + 1's texels weighted by TEX0's red and green,
+   TEX0's blue as the base, 1/256 (angrylion texture_pipeline_cycle, NOT
+   FROM THE WIKI). TEX0 an RGBA32 texel (0x40, 0x80, 0x80) everywhere (tile
+   p, bi_lerp_0 1); tile p + 1 a 2 x 2 RGBA32 texture, every channel of
+   t0 (0,0) = 2, t1 (1,0) = 0, t2 (0,1) = 8, t3 (1,1) = 0:
+   - at a texel corner (lower triangle): 0x80 + (0x40 (t1 - t0) + 0x80
+     (t2 - t0) + 0x80) >> 8 = 128 + (-128 + 768 + 128) >> 8 = 131;
+   - from 0.75, 0.75 (upper): 0x80 + (0x40 (t2 - t3) + 0x80 (t1 - t3) +
+     0x80) >> 8 = 128 + 640 >> 8 = 130 (weights the other way round: 132);
+   - mid_texel at 0.5, 0.5 (centre): 0x80 + (0x40 (t2 - t3) + 0x80 (t1 -
+     t3) + (~t3 + t0) 64 + 0xC0) >> 8 = 128 + (512 + 64 + 192) >> 8 = 131
+     (rounding with 0x80: 130).
+   History: until the 3d-4a mutation run the values were t0..t3 = 0, 0x40,
+   0x20, 0x60 with base 0x10, whose upper result clamped to 0 and so could
+   not tell the variants apart. */
+static void test_rdp_tex2_convert_bilerp(void) {
+    static const struct { int32_t st0; uint64_t mid; uint32_t want; } cs[] = { { 0, 0, 131 }, { 24, 0, 130 }, { 16, 1ull << 44, 131 } };
+    for (unsigned k = 0; k < 3; k++) {
+        reset();
+        for (unsigned i = 0; i < 8; i++) { rdp.tmem[2 * i] = 0x40; rdp.tmem[2 * i + 1] = 0x80; rdp.tmem[0x800 + 2 * i] = 0x80; rdp.tmem[0x801 + 2 * i] = 0; }
+        static const uint8_t ch[4] = { 2, 0, 8, 0 }; /* (0,0) (1,0) (0,1) (1,1) */
+        for (unsigned v = 0; v < 2; v++)
+            for (unsigned u = 0; u < 2; u++) {
+                uint32_t a = m_taddr(64, 2, u, v, 16); /* RGBA32: red/green in low TMEM, blue/alpha in high */
+                rdp.tmem[a] = rdp.tmem[a + 1] = rdp.tmem[a + 0x800] = rdp.tmem[a + 0x801] = ch[v * 2 + u];
+            }
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 2, cs[k].st0, cs[k].st0, 1 << 10, 1 << 10);
+        unsigned f0[8] = { 15, 15, 31, 2, 7, 7, 7, 2 }, f1[8] = { 15, 15, 31, 0, 7, 7, 7, 0 };
+        uint64_t c[8] = { PASS_OM2 | 1ull << 45 | 1ull << 43 | 1ull << 42 | 1ull << 41 | cs[k].mid, c_combine2(f0, f1),
+                          c_settile_full(0, 3, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0), c_tilecmd(0x32, 0, 0, 0, 0, 2),
+                          c_settile_full(0, 3, 2, 64, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0), c_tilecmd(0x32, 0, 0, 1 << 2, 1 << 2, 3), r[0], r[1] };
+        tex_draw(c, 8);
+        if (red(0, 0) != cs[k].want) printf("    tex2_convert_bilerp %u: %u want %u\n", k, red(0, 0), cs[k].want);
+        CHECK_EQ(red(0, 0), cs[k].want);
+    }
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -3472,4 +3749,8 @@ void run_rdp_tests(void) {
     RUN(test_rdp_lod_rect);
     RUN(test_rdp_lod_mutation_gaps);
     RUN(test_rdp_lod_persp_spans);
+    RUN(test_rdp_tex2_random);
+    RUN(test_rdp_tex2_span_end);
+    RUN(test_rdp_tex2_filters);
+    RUN(test_rdp_tex2_convert_bilerp);
 }
