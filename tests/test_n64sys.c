@@ -1426,6 +1426,9 @@ static void test_idle_skip_rsp_same(void) {
             wr(0x0430000C, 4, 0x2);       /* MI_MASK: SP too */
             wr(0x04080000, 4, 0);         /* SP_PC */
             wr(0x04040010, 4, 1);         /* clear halt: the RSP runs */
+            if (t == 4) /* timer interrupt masked: Count = Compare sets IP7 without an interrupt, so
+                           the idle loop goes on from the middle of a pass (a mutant survived) */
+                sys.cpu.cp0_status &= ~(1u << 15);
             if (t == 5) { /* addi $6, $0, 0x40; mtc0 $6, SP_STATUS (a mutant survived without it) */
                 put32be(sys.spmem + 0x1000 + 4 * 10, 0x20060040u);
                 put32be(sys.spmem + 0x1000 + 4 * 11, 0x40862000u);

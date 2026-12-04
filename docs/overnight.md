@@ -1990,3 +1990,20 @@ vr4300_execute dispatches through one 128-entry table: entries 0–63 by opcode,
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
 - MM: 3,600 frames identical.
+
+## Idle loop while the RSP runs: windows instead of per-step checks (2026-12-04)
+
+**Why.** A single-thread profile of the heavy MM stretch puts about half of the main thread under idle_run_rsp: the CPU waits in its idle loop while the RSP works. On top of the RSP work itself there were about 1,500 samples of per-step bookkeeping (interrupt check, code check, CPU fields, Random, Count).
+
+**Change.** idle_run_rsp runs windows of steps doing only what n64sys_step does outside the CPU: the lazy-clock count and sync, the RSP clock and step, and SSTEP. Within a window the CPU's interrupt state can change only through an RSP step, a clock event or Count reaching Compare. The window ends after either of the first two (if an interrupt is then pending, or the code at the loop changed) and exactly at the third. The CPU's part of the window (branch/NOP state by parity, Random by `random_advance`, Count and IP7) is applied at its end in closed form. `random_advance` was factored out of the halted-RSP path, which still uses it.
+
+**Test.** Seed 4 of test_idle_skip_rsp_same now masks the timer interrupt (IM7 off), so Count = Compare sets IP7 without an interrupt and the loop continues from mid-pass. Without that, a mutant computing the CPU state from the window length instead of the total step parity survived.
+
+Mutation check, all caught: compare window +1; Count increments swapped by phase; no stop after an RSP step; no stop after a sync; wrong parity; IP7 never raised; Random not advanced.
+
+**Results:**
+- Unit tests: 4,481,146 checks, 0 failures (threaded build too).
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+- MM: 3,600 frames identical.
+- MM 3,600 fields with 1 RDP thread: user time 76.1/76.0 → 73.6/73.5 s.

@@ -978,41 +978,55 @@ static uint32_t random_step(uint32_t r, uint32_t wired) { return r == wired ? 31
  * slot) and when the code at head changes (RSP DMA). Returns the steps
  * done, possibly odd.
  */
+/* Random after n decrements (one per instruction); the orbit enters a cycle
+   of at most 64 values, so the count is reduced by the cycle length */
+static uint32_t random_advance(uint32_t r, uint32_t wired, uint64_t n) {
+    for (unsigned i = 0; i < 64 && n; i++, n--) r = random_step(r, wired);
+    if (n) {
+        uint32_t r0 = r, len = 0;
+        do { r = random_step(r, wired); len++; } while (r != r0);
+        n %= len;
+        while (n--) r = random_step(r, wired);
+    }
+    return r;
+}
+
 static uint64_t idle_run_rsp(N64Sys *s, uint64_t max_steps, uint64_t head, uint32_t pa) {
     Vr4300 *c = &s->cpu;
-    uint32_t w0, w1;
+    uint32_t w0, w1, w;
     memcpy(&w0, s->rdram + pa, 4);
     memcpy(&w1, s->rdram + pa + 4, 4);
     uint64_t steps = 0;
+    /*
+     * Speed: windows of steps. Within one, the CPU's interrupt state can
+     * change only through an RSP step (its COP0 accesses, BREAK, the RDP
+     * it starts), a clock event (n64sys_sync) or Count reaching Compare;
+     * the window ends after the first two and exactly at the third, and the
+     * interrupt and code checks are made there, which is where the
+     * step-by-step loop would first see a change. The CPU's own part of the
+     * window's steps (the branch/NOP state, Random, Count) is applied at
+     * its end in closed form; nothing in the window reads it.
+     */
     for (;;) {
-        for (int half = 0; half < 2; half++) {
-            if (steps >= max_steps || vr4300_interrupt_pending(c))
-                return steps;
-            uint32_t w;
-            memcpy(&w, s->rdram + pa + 4u * (unsigned)half, 4);
-            if (w != (half ? w1 : w0))
-                return steps;
-            c->exc_ce = 0;
-            c->random_hold = 0;
-            if (!half) { /* the branch at head */
-                c->in_delay_slot = 0;
-                c->cur_pc = head;
-                c->pc = head + 4;
-                c->next_pc = head;
-                c->next_in_delay_slot = 1;
-            } else {     /* the NOP in its delay slot */
-                c->in_delay_slot = 1;
-                c->cur_pc = head + 4;
-                c->pc = head;
-                c->next_pc = head + 4;
-                c->next_in_delay_slot = 0;
-            }
-            c->cp0_random = random_step(c->cp0_random, c->cp0_wired);
-            c->count_phase ^= 1u; /* as vr4300_step */
-            if (c->count_phase == 0 && ++c->cp0_count == c->cp0_compare)
-                c->cp0_cause |= VR4300_CAUSE_IP7;
-            if (++s->tick_pending >= s->tick_left) /* as n64sys_step */
+        if (steps >= max_steps || vr4300_interrupt_pending(c))
+            return steps;
+        memcpy(&w, s->rdram + pa + 4u * (unsigned)(steps & 1u), 4);
+        if (w != ((steps & 1u) ? w1 : w0))
+            return steps;
+        uint64_t lim = max_steps - steps;
+        uint32_t to_compare = c->cp0_compare - c->cp0_count; /* increments to IP7; 0: 2^32 */
+        if (to_compare) { /* the increment reaching Compare is at step 2 * to_compare - count_phase */
+            uint64_t k = 2ull * to_compare - c->count_phase;
+            if (k < lim) lim = k;
+        }
+        uint64_t n = 0;
+        while (n < lim) {
+            n++;
+            int stop = 0;
+            if (++s->tick_pending >= s->tick_left) { /* as n64sys_step */
                 n64sys_sync(s);
+                stop = 1;
+            }
             s->rsp_clock += 2u;
             if (s->rsp_clock >= 3u) {
                 s->rsp_clock -= 3u;
@@ -1020,10 +1034,37 @@ static uint64_t idle_run_rsp(N64Sys *s, uint64_t max_steps, uint64_t head, uint3
                     rsp_step(&s->rsp);
                     if (s->sp_status & N64_SP_SSTEP)
                         s->sp_status |= N64_SP_HALTED;
+                    stop = 1;
                 }
             }
-            steps++;
+            if (stop && (vr4300_interrupt_pending(c) || memcmp(s->rdram + pa, &w0, 4) || memcmp(s->rdram + pa + 4, &w1, 4)))
+                break;
         }
+        /* the CPU's part of the n steps: alternate branch / NOP from the
+           state at steps (even: at head after the NOP) */
+        uint64_t end = steps + n;
+        c->exc_ce = 0;
+        c->random_hold = 0;
+        if (end & 1u) { /* after the branch at head */
+            c->in_delay_slot = 0;
+            c->cur_pc = head;
+            c->pc = head + 4;
+            c->next_pc = head;
+            c->next_in_delay_slot = 1;
+        } else {        /* after the NOP in its delay slot */
+            c->in_delay_slot = 1;
+            c->cur_pc = head + 4;
+            c->pc = head;
+            c->next_pc = head + 4;
+            c->next_in_delay_slot = 0;
+        }
+        c->cp0_random = random_advance(c->cp0_random, c->cp0_wired, n);
+        uint32_t inc = (uint32_t)(c->count_phase ? (n + 1) / 2 : n / 2); /* as vr4300_step */
+        c->count_phase ^= (unsigned)(n & 1u);
+        c->cp0_count += inc;
+        if (to_compare && inc == to_compare)
+            c->cp0_cause |= VR4300_CAUSE_IP7;
+        steps = end;
     }
 }
 
@@ -1077,18 +1118,7 @@ uint64_t n64sys_idle_skip(N64Sys *s, uint64_t max_steps) {
 
     uint64_t steps = 2 * m;
     c->cp0_count += (uint32_t)m; /* count_phase returns to its value after each pass */
-    /* Random: one decrement per instruction; the orbit enters a cycle of at
-       most 64 values, so reduce the step count by the cycle length */
-    uint32_t r = c->cp0_random, wired = c->cp0_wired;
-    uint64_t n = steps;
-    for (unsigned i = 0; i < 64 && n; i++, n--) r = random_step(r, wired);
-    if (n) {
-        uint32_t r0 = r, len = 0;
-        do { r = random_step(r, wired); len++; } while (r != r0);
-        n %= len;
-        while (n--) r = random_step(r, wired);
-    }
-    c->cp0_random = r;
+    c->cp0_random = random_advance(c->cp0_random, c->cp0_wired, steps);
     n64sys_tick(s, (uint32_t)steps); /* no line or AI event by construction */
     s->rsp_clock = (uint32_t)((s->rsp_clock + 2u * steps) % 3u); /* halted: steps are only counted */
     return steps;
