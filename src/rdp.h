@@ -17,7 +17,11 @@
  * behind the wiki's 2-cycle bugs (memory color from the previous pixel;
  * shade alpha and the alpha compare value from the next pixel).
  * Step 3d-1: texture loading into TMEM (SET_TEXTURE_IMAGE, SET_TILE,
- * SET_TILE_SIZE, LOAD_BLOCK, LOAD_TILE, LOAD_TLUT); sampling comes later.
+ * SET_TILE_SIZE, LOAD_BLOCK, LOAD_TILE, LOAD_TLUT).
+ * Step 3d-2a: point-sampled textures without TLUT in 1-cycle mode (texture
+ * coordinates, shift/clamp/mirror/mask, every texel format, the YUV
+ * conversion), TEXTURE_RECTANGLE(_FLIP); no perspective, LOD, bilinear
+ * filtering or TLUT yet (counted in not_drawn).
  * Every other drawing command, cycle type and feature (textures, Z, COPY,
  * 4/8-bit color images in 1/2-cycle) is parsed and counted in
  * not_drawn, not drawn yet (later steps); for triangles the edge walker still
@@ -68,7 +72,7 @@ typedef struct RdpSpan {
     int32_t lx, rx;
     int32_t unscrx;           /* major edge x before scissoring (integer) */
     int32_t r, g, b, a, z;    /* shade/depth at the span's start (s15.16 etc.) */
-    int32_t s, t;             /* texture coordinates at the span's start */
+    int32_t s, t, w;          /* texture coordinates at the span's start */
     int valid;
     int32_t majorx[4], minorx[4];
     int invalid[4];
@@ -121,6 +125,9 @@ typedef struct Rdp {
        in 1-cycle mode reads the previous pixel's output, wiki RH#003) */
     RdpColor combined, pixel, shade, memory;
     RdpColor blended;                 /* 2-cycle: the first blender cycle's result */
+    RdpColor texel0, texel1;          /* texture samples (TEX0, TEX1 combiner inputs) */
+    int32_t k0, k1, k2, k3;           /* SET_CONVERT texture filter constants (9-bit signed) */
+    unsigned prim_tile;               /* tile of the primitive being drawn */
     int32_t noise, blender_shade_alpha;
     uint32_t rseed;                   /* noise generator (NOT FROM HARDWARE) */
     uint8_t cvgbuf[1024];             /* coverage masks of the current line */

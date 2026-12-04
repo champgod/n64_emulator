@@ -1116,3 +1116,56 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,444,416 checks, 0 failures.
 - nemu64-test: 46, unchanged (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3d-2a: point-sampled textures in 1-cycle, texture rectangles (2026-12-03)
+
+**What's in it:**
+- TEXTURE_RECTANGLE / _FLIP.
+- Texture coordinates in the edge walker (s, t, w; triangles carry them too).
+- Shift, clamp, mask and mirror.
+- The texel fetch for every format.
+- The YUV conversion (SET_CONVERT K0–K3).
+- TEX0/TEX1 and their alphas as combiner inputs.
+
+**Not yet** (counted in not_drawn): bilinear filtering, TLUT, perspective, LOD/detail/sharpen, the LOD fraction input, textures in 2-cycle, and COPY.
+
+**From the wiki:**
+- s, t belong to the pixel at (ulx, uly) and step by dsdx, dtdy (s10.5 / s5.10).
+- Rectangles are left-major triangles.
+- The shift table.
+- Clamp gives the nearest texel within the tile; mask keeps that many integer bits; mirror flips.
+- Tile (sl, tl) is coordinate 0.
+- The convert matrix (R = Y + K0·V, G = Y + K1·U + K2·V, B = Y + K3·U, A = Y), used when bi_lerp_0 = 0.
+- TEX1 in 1-cycle is the next pixel's TEX0 (RH#001).
+- In FILL mode a texture rectangle acts as FILL_RECTANGLE.
+
+**From angrylion (tex.c texture_pipeline_cycle non-TLUT point path, tcoord.c, tmem.c fetch_texel, rasterizer.c rdp_tex_rect / render_spans_1cycle_complete), NOT FROM THE WIKI:**
+- Texel formats and their expansion by bit replication: 5→8 bits, IA4's 3-bit intensity, nibbles.
+- Unofficial formats read a halfword as two bytes.
+- Clamping is on when the mask is 0, and clamp comes before mask.
+- Masks and mirror bits above 10 act as 10.
+- The clamp compares with sh at quarter-texel precision.
+- t addresses TMEM with its low 8 bits.
+- The K scaling is (2K+1)/256 with rounding.
+- TEX1 at the end of a span longer than 7 pixels, when the next line is drawn, comes from that line's start. The wiki says only "some ambiguity at scanline edges".
+- For rectangles, t starts at the line uly is in, whatever its fraction, while s honours ulx's fraction.
+- Texture Rectangle Flip exchanges the axes. That matches the SDK; the wiki has only the command.
+
+**Test history:** 1-cycle `not_yet` case 0 (any TEX0 input) now draws. It now uses TEX0 with bilinear filtering, with a history comment.
+
+**Tests (8 new suites):**
+- All formats: 520 random rectangles × 192 pixels, colour and alpha, fractional and negative steps, random tile positions.
+- Shift/clamp/mask/mirror against a wiki-rule model: 600 random tiles, with more than 500 each of wrap, mirror and clamp.
+- TEX1 as the next pixel, plus the line-end rule.
+- The YUV conversion: 100 random K sets.
+- Flip.
+- Scissor and fractional position.
+- FILL/COPY/not-yet modes.
+- Gaps found by mutation.
+
+**Mutation check:** 40 mutants. 9 survived the first run: 5 had to be rewritten (4 didn't compile, 1 pattern was ambiguous), and 4 were real gaps, each now tested. Now 40 of 40 are caught.
+
+**Results:**
+- Unit tests: 4,447,542 checks, 0 failures.
+- nemu64-test: 46, unchanged (cache only).
+- Dillon's: 26 of 26.

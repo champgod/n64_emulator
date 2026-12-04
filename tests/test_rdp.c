@@ -1225,9 +1225,12 @@ static void test_rdp_1cycle_chroma_key(void) {
 
 /* What 1-cycle does not draw yet (later steps): texture inputs, Z, 8-bit
    images. Counted, nothing written. A texture input that cannot affect the
-   result (C when A = B) does not count. */
+   result (C when A = B) does not count.
+   History: until step 3d-2a case 0 was any TEX0 input; point-sampled
+   textures draw from 3d-2a on (tests "test_rdp_tex_*"), so case 0 is now
+   TEX0 with bilinear filtering (sample_type, bit 45), still not drawn. */
 static void test_rdp_1cycle_not_yet(void) {
-    uint64_t cases[3][2] = { { PASS_OM, c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
+    uint64_t cases[3][2] = { { PASS_OM | (1ull << 45), c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
                              { PASS_OM | (1u << 4), c_combine(15, 15, 31, 6, 7, 7, 7, 6) },
                              { PASS_OM | (1u << 5), c_combine(15, 15, 31, 6, 7, 7, 7, 6) } };
     for (int k = 0; k < 3; k++) {
@@ -1912,6 +1915,388 @@ static void test_rdp_load_tile_32bit_not_rgba(void) {
             }
 }
 
+/* ---- step 3d-2a: point-sampled textures, 1-cycle --------------------------- */
+
+static uint64_t c_settile_full(unsigned fmt, unsigned size, unsigned line, unsigned tmem, unsigned tile, unsigned pal,
+                               unsigned ct, unsigned mt, unsigned maskt, unsigned shiftt,
+                               unsigned cs, unsigned ms, unsigned masks, unsigned shifts) {
+    return c_settile(fmt, size, line, tmem, tile, pal) | (uint64_t)ct << 19 | (uint64_t)mt << 18 | (uint64_t)maskt << 14 |
+           (uint64_t)shiftt << 10 | (uint64_t)cs << 9 | (uint64_t)ms << 8 | (uint64_t)masks << 4 | shifts;
+}
+/* TEXTURE_RECTANGLE (flip: 0x25): two words */
+static void c_texrect(uint64_t w[2], int flip, uint32_t ulx, uint32_t uly, uint32_t lrx, uint32_t lry, unsigned tile,
+                      int32_t s, int32_t t, int32_t dsdx, int32_t dtdy) {
+    w[0] = (uint64_t)(flip ? 0x25u : 0x24u) << 56 | (uint64_t)(lrx & 0xFFFu) << 44 | (uint64_t)(lry & 0xFFFu) << 32 |
+           (uint64_t)tile << 24 | (uint64_t)(ulx & 0xFFFu) << 12 | (uly & 0xFFFu);
+    w[1] = (uint64_t)((uint32_t)s & 0xFFFFu) << 48 | (uint64_t)((uint32_t)t & 0xFFFFu) << 32 |
+           (uint64_t)((uint32_t)dsdx & 0xFFFFu) << 16 | ((uint32_t)dtdy & 0xFFFFu);
+}
+/* Run cmds (32-bit image TW wide at TIMG, full scissor first) without
+   touching TMEM; the caller set up rdp.tmem after reset(). */
+static void tex_draw(const uint64_t *cmds, unsigned n) {
+    irqs = 0;
+    uint32_t a = 0x100;
+    put64(ram, a, c_image(0, 3, TW, TIMG)); a += 8;
+    put64(ram, a, c_scissor(0, 0, (TW - 1) << 2, TH << 2)); a += 8;
+    for (unsigned i = 0; i < n; i++, a += 8) put64(ram, a, cmds[i]);
+    put64(ram, a, SYNC_FULL); a += 8;
+    run_list(0x100, a);
+    CHECK_EQ(irqs, 1);
+}
+/* Combiner: RGB = TEX0 (D), or TEX0_ALPHA as (1 - 0) * TEX0_ALPHA; the
+   same for TEX1 */
+#define CC_TEX0 c_combine(15, 15, 31, 1, 7, 7, 7, 1)
+#define CC_TEX0_ALPHA c_combine(6, 8, 8, 7, 7, 7, 7, 1)
+#define CC_TEX1 c_combine(15, 15, 31, 2, 7, 7, 7, 2)
+static int32_t m_c9(int32_t v) { return m_clamp(v & 0x1FF); } /* a 9-bit texel channel through the combiner */
+/* Model texel address (wiki: rows `line` words apart from the tile's TMEM
+   address, odd rows with 32-bit halves swapped): byte address of the texel
+   at (u, v) for bits-per-texel b, and the nibble (4-bit). t uses its low 8
+   bits (angrylion, NOT FROM THE WIKI). */
+static uint32_t m_taddr(unsigned tmem, unsigned line, uint32_t u, uint32_t v, unsigned bits) {
+    uint32_t a = tmem * 8 + (v & 0xFFu) * line * 8 + (u * bits) / 8;
+    return (a ^ ((v & 1u) ? 4u : 0u)) & 0xFFFu;
+}
+static uint8_t rep4(uint32_t n) { return (uint8_t)((n & 0xF) << 4 | (n & 0xF)); }
+static uint8_t rep5m(uint32_t n) { n &= 0x1F; return (uint8_t)(n << 3 | n >> 2); }
+/* Decoded texel (r, g, b, a) per the documented formats (RGBA 5551 and
+   8888, IA 31/44/88, I 4/8, CI index), bit-depth expansion by replication
+   (NOT FROM THE WIKI: angrylion; the wiki gives no texel formats) */
+static void m_texel(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v, int32_t c[4]) {
+    const uint8_t *tm = rdp.tmem;
+    if (size == 0) {
+        uint8_t byte = tm[m_taddr(tmem, line, u, v, 4)];
+        uint32_t n = (u & 1u) ? (byte & 0xFu) : (uint32_t)(byte >> 4);
+        if (fmt == 3) { uint32_t i = n >> 1; int32_t iv = (int32_t)(i << 5 | i << 2 | i >> 1); c[0] = c[1] = c[2] = iv; c[3] = (n & 1u) ? 255 : 0; }
+        else if (fmt == 2) c[0] = c[1] = c[2] = c[3] = (int32_t)((pal << 4 | n) & 0xFFu);
+        else c[0] = c[1] = c[2] = c[3] = rep4(n);
+    } else if (size == 1) {
+        uint8_t byte = tm[m_taddr(tmem, line, u, v, 8)];
+        if (fmt == 3) { c[0] = c[1] = c[2] = rep4(byte >> 4); c[3] = rep4(byte); }
+        else c[0] = c[1] = c[2] = c[3] = byte;
+    } else if (size == 2 && fmt != 1) {
+        uint32_t a = m_taddr(tmem, line, u, v, 16);
+        uint16_t h = (uint16_t)(tm[a] << 8 | tm[a + 1]);
+        if (fmt == 0) { c[0] = rep5m(h >> 11); c[1] = rep5m(h >> 6); c[2] = rep5m(h >> 1); c[3] = (h & 1u) ? 255 : 0; }
+        else if (fmt == 3) { c[0] = c[1] = c[2] = h >> 8; c[3] = h & 0xFF; }
+        else { c[0] = c[2] = h >> 8; c[1] = c[3] = h & 0xFF; } /* CI16, I16: unofficial, two bytes (angrylion) */
+    } else if (size == 3 && fmt == 0) { /* RGBA32: RG lower half, BA upper half (as loaded) */
+        uint32_t a = m_taddr(tmem, line, u, v, 16) & 0x7FFu;
+        c[0] = tm[a]; c[1] = tm[a + 1]; c[2] = tm[a + 0x800]; c[3] = tm[a + 0x801];
+    } else { /* YUV16 (bi_lerp: no conversion): U, V - 128 (9 bits), Y; UV lower half one per 2 texels, Y upper */
+        uint32_t ya = m_taddr(tmem, line, u, v, 8) & 0x7FFu;
+        uint32_t uva = m_taddr(tmem, line, u & ~1u, v, 8) & 0x7FEu;
+        c[0] = (tm[uva] - 0x80) & 0x1FF; c[1] = (tm[uva + 1] - 0x80) & 0x1FF; c[2] = c[3] = tm[0x800 + ya];
+    }
+}
+
+/* Texture rectangles sample (s + dsdx * (x - ulx), t + dtdy * (y - uly))
+   (wiki: s, t at (ulx, uly), s10.5; dsdx, dtdy s5.10) from the tile, the
+   tile's (sl, tl) being coordinate 0, clamped to the tile's extent (mask 0
+   clamps, NOT FROM THE WIKI: angrylion); the rectangle's lower-right edges
+   exclusive (1-cycle). Every format, color and alpha, random TMEM,
+   coordinates and steps (fractional, negative). */
+static void test_rdp_tex_rect_formats(void) {
+    static const unsigned fs[][2] = { { 0, 2 }, { 0, 3 }, { 3, 0 }, { 3, 1 }, { 3, 2 }, { 4, 0 }, { 4, 1 }, { 2, 0 }, { 2, 1 }, { 1, 2 }, { 0, 0 }, { 0, 1 }, { 2, 2 } };
+    unsigned checked = 0;
+    for (unsigned t = 0; t < 520; t++) {
+        unsigned fmt = fs[t % 13][0], size = fs[t % 13][1], alpha = (t / 13) & 1u;
+        unsigned line = 1 + rnd(6), tm = rnd(0x200), pal = rnd(16), tn = rnd(8);
+        if (size == 3 || fmt == 1) tm &= 0xFF;
+        uint32_t sl = rnd(8), tl = rnd(8), ws = 2 + rnd(14), ht = 2 + rnd(14);
+        uint32_t ulx = rnd(8), uly = rnd(6), w = 1 + rnd(14), h = 1 + rnd(6);
+        int32_t s0 = (int32_t)rnd(40 * 32) - 8 * 32, t0 = (int32_t)rnd(40 * 32) - 8 * 32;
+        int32_t dsdx = (int32_t)rnd(4 << 10) - (2 << 10), dtdy = (int32_t)rnd(4 << 10) - (2 << 10);
+        reset();
+        for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)rnd(256);
+        uint64_t r[2];
+        c_texrect(r, 0, ulx << 2, uly << 2, (ulx + w) << 2, (uly + h) << 2, tn, s0, t0, dsdx, dtdy);
+        uint64_t c[6] = { PASS_OM | 1ull << 43 /* bi_lerp_0: no YUV conversion */, alpha ? CC_TEX0_ALPHA : CC_TEX0,
+                          c_settile(fmt, size, line, tm, tn, pal),
+                          c_tilecmd(0x32, sl << 2, tl << 2, (sl + ws - 1) << 2, (tl + ht - 1) << 2, tn), r[0], r[1] };
+        tex_draw(c, 6);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < 8; y++)
+            for (uint32_t x = 0; x < 24; x++) {
+                uint32_t want = 0;
+                if (x >= ulx && x < ulx + w && y >= uly && y < uly + h) {
+                    int32_t ss = (s0 * 32 + dsdx * (int32_t)(x - ulx)) >> 5, st = (t0 * 32 + dtdy * (int32_t)(y - uly)) >> 5;
+                    int32_t us = (ss >> 5) - (int32_t)sl, vt = (st >> 5) - (int32_t)tl;
+                    if (us < 0) us = 0;
+                    if (us > (int32_t)ws - 1) us = (int32_t)ws - 1;
+                    if (vt < 0) vt = 0;
+                    if (vt > (int32_t)ht - 1) vt = (int32_t)ht - 1;
+                    int32_t tc[4];
+                    m_texel(fmt, size, tm, line, pal, (uint32_t)us, (uint32_t)vt, tc);
+                    if (alpha) tc[0] = tc[1] = tc[2] = tc[3];
+                    want = (uint32_t)m_c9(tc[0]) << 24 | (uint32_t)m_c9(tc[1]) << 16 | (uint32_t)m_c9(tc[2]) << 8 | 0xE0u;
+                }
+                bad += px32(x, y) != want;
+                checked++;
+            }
+        if (bad) printf("    tex_rect_formats %u: fmt %u size %u alpha %u s %d t %d dsdx %d dtdy %d: %u bad\n", t, fmt, size, alpha, s0, t0, dsdx, dtdy, bad);
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(rdp.not_drawn, 0);
+    }
+    CHECK_EQ(checked, 520u * 8 * 24);
+}
+
+/* Shift, clamp, mask, mirror (wiki "Set Tile"): shift 1-10 >>, 11-15 <<
+   (16 - shift); clamp: outside the tile the nearest texel in it; mask: the
+   low `mask` integer bits (wrap); mirror: flip on odd repeats. Order shift,
+   clamp, mask; clamp is on when clamp_x is set or mask is 0; masks above 10
+   act as 10 (NOT FROM THE WIKI: angrylion). The shifted coordinate keeps 16
+   bits (s10.5). 600 random tiles over an I8 texture, coordinates walking
+   well outside the tile. */
+static void test_rdp_tex_clamp_mask_mirror(void) {
+    unsigned wrapped = 0, mirrored = 0, clamped = 0;
+    for (unsigned t = 0; t < 600; t++) {
+        unsigned line = 4 + rnd(3), tm = rnd(0x200);
+        unsigned cs = rnd(2), ms = rnd(2), masks = rnd(t % 4 ? 7 : 16), shs = rnd(16);
+        unsigned ct = rnd(2), mt = rnd(2), maskt = rnd(t % 4 ? 7 : 16), sht = rnd(16);
+        uint32_t sl = rnd(10), tl = rnd(10), sh = sl + rnd(40), th = tl + rnd(40);
+        uint32_t w = 1 + rnd(20), h = 1 + rnd(6);
+        int32_t s0 = (int32_t)rnd(160 * 32) - 80 * 32, t0 = (int32_t)rnd(160 * 32) - 80 * 32;
+        int32_t dsdx = (int32_t)rnd(8 << 10) - (4 << 10), dtdy = (int32_t)rnd(8 << 10) - (4 << 10);
+        reset();
+        for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)rnd(256);
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, w << 2, h << 2, 3, s0, t0, dsdx, dtdy);
+        uint64_t c[6] = { PASS_OM | 1ull << 43, CC_TEX0, c_settile_full(4, 1, line, tm, 3, 0, ct, mt, maskt, sht, cs, ms, masks, shs),
+                          c_tilecmd(0x32, sl << 2, tl << 2, sh << 2, th << 2, 3), r[0], r[1] };
+        tex_draw(c, 6);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                int32_t crd[2] = { (s0 * 32 + dsdx * (int32_t)x) >> 5, (t0 * 32 + dtdy * (int32_t)y) >> 5 };
+                const unsigned shf[2] = { shs, sht }, clampb[2] = { cs, ct }, mir[2] = { ms, mt }, msk[2] = { masks, maskt };
+                const uint32_t lo[2] = { sl, tl }, hi[2] = { sh, th };
+                int32_t idx[2];
+                for (int k = 0; k < 2; k++) {
+                    int32_t v = (int16_t)(uint16_t)((uint32_t)crd[k] & 0xFFFFu);
+                    if (shf[k] >= 1 && shf[k] <= 10) v >>= shf[k];
+                    else if (shf[k] >= 11) v = (int16_t)(uint16_t)(((uint32_t)v << (16 - shf[k])) & 0xFFFFu);
+                    int32_t texel = v >> 5; /* floor */
+                    int32_t rel = texel - (int32_t)lo[k];
+                    if (clampb[k] || msk[k] == 0) {
+                        if (texel >= (int32_t)hi[k]) { rel = (int32_t)(hi[k] - lo[k]); clamped++; }
+                        else if (rel < 0) { rel = 0; clamped++; }
+                    }
+                    if (msk[k]) {
+                        unsigned m = msk[k] > 10 ? 10 : msk[k];
+                        if (mir[k] && ((rel >> m) & 1)) { rel = ~rel; mirrored++; }
+                        if (rel < 0 || rel >= (1 << m)) wrapped++;
+                        rel &= (1 << m) - 1;
+                    }
+                    idx[k] = rel;
+                }
+                int32_t tc[4];
+                m_texel(4, 1, tm, line, 0, (uint32_t)idx[0], (uint32_t)idx[1], tc);
+                uint32_t want = (uint32_t)tc[0] * 0x01010100u | 0xE0u;
+                bad += px32(x, y) != want;
+            }
+        if (bad) printf("    clamp_mask %u: s %u/%u/%u/%u t %u/%u/%u/%u sl %u sh %u tl %u th %u s0 %d dsdx %d t0 %d dtdy %d: %u bad\n",
+                        t, cs, ms, masks, shs, ct, mt, maskt, sht, sl, sh, tl, th, s0, dsdx, t0, dtdy, bad);
+        CHECK_EQ(bad, 0);
+    }
+    CHECK_EQ(wrapped > 500, 1);
+    CHECK_EQ(mirrored > 500, 1);
+    CHECK_EQ(clamped > 500, 1);
+}
+
+/* An I8 texture whose texel (u, v) is u + 16 v (8x... rows of 16) */
+static void tmem_i8_ramp(unsigned line) {
+    for (uint32_t v = 0; v < 16; v++)
+        for (uint32_t u = 0; u < 16; u++) rdp.tmem[m_taddr(0, line, u, v, 8)] = (uint8_t)(u + 16 * v);
+}
+#define I8_TILE(tn) c_settile(4, 1, 2, 0, tn, 0), c_tilecmd(0x32, 0, 0, 15 << 2, 15 << 2, tn)
+static unsigned red(unsigned x, unsigned y) { return px32(x, y) >> 24; }
+
+/* Wiki RH#001: "In 1-Cycle mode, TEX1 reads next pixel TEX0 (with some
+   ambiguity at scanline edges)". With s stepping one texel per pixel, TEX1
+   at x shows the texel of x + 1. At a span's end, for spans longer than 8
+   pixels whose next line is drawn, the "next pixel" is the next line's
+   first (angrylion, NOT FROM THE WIKI: the wiki leaves the edges open); a
+   right edge at x + 0.5 makes the last pixel part of the drawn span. */
+static void test_rdp_tex_tex1_next_pixel(void) {
+    for (unsigned wide = 0; wide < 2; wide++) {
+        uint32_t lrxq = wide ? (10u << 2) | 2 : (5u << 2) | 2; /* pixels 0..10 / 0..5, the last half covered */
+        reset();
+        tmem_i8_ramp(2);
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, lrxq, 3 << 2, 0, 0, 0, 1 << 10, 1 << 10);
+        uint64_t c[6] = { PASS_OM | 1ull << 43, CC_TEX1, I8_TILE(0), r[0], r[1] };
+        tex_draw(c, 6);
+        uint32_t last = lrxq >> 2;
+        for (uint32_t y = 0; y < 3; y++) {
+            for (uint32_t x = 0; x < last; x++) CHECK_EQ(red(x, y), x + 1 + 16 * y);
+            /* the last pixel: next line's start (texel (0, y + 1)) for the
+               long span with a next line; else the next texel along */
+            unsigned want = (wide && y < 2) ? 16 * (y + 1) : last + 1 + 16 * y;
+            CHECK_EQ(red(last, y), want);
+        }
+        /* TEX0 for comparison: own texel */
+        c[1] = CC_TEX0;
+        tex_draw(c, 6);
+        for (uint32_t x = 0; x <= last; x++) CHECK_EQ(red(x, 1), x + 16);
+    }
+}
+
+/* Wiki "Set Convert": R = Y + K0 V, G = Y + K1 U + K2 V, B = Y + K3 U, A = Y,
+   applied when bi_lerp_0 is 0 (wiki: "YUV to RGB conversion (0)"). K
+   scaling: (2K + 1) / 256 per unit with rounding (angrylion, NOT FROM THE
+   WIKI: the wiki gives the matrix only). A YUV16 texture with random
+   texels and random K0-K3. */
+static void test_rdp_tex_yuv_convert(void) {
+    for (unsigned t = 0; t < 100; t++) {
+        reset();
+        for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)rnd(256);
+        int32_t k[4];
+        uint64_t conv = 0x2Cull << 56;
+        for (int i = 0; i < 4; i++) {
+            k[i] = (int32_t)rnd(512) - 256;
+            conv |= (uint64_t)((uint32_t)k[i] & 0x1FFu) << (45 - 9 * i);
+        }
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, 8 << 2, 2 << 2, 0, 0, 0, 1 << 10, 1 << 10);
+        uint64_t c[7] = { PASS_OM, CC_TEX0, conv, c_settile(1, 2, 2, 0, 0, 0), c_tilecmd(0x32, 0, 0, 15 << 2, 15 << 2, 0), r[0], r[1] };
+        tex_draw(c, 7);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < 2; y++)
+            for (uint32_t x = 0; x < 8; x++) {
+                int32_t tc[4];
+                m_texel(1, 2, 0, 2, 0, x, y, tc);
+                int32_t U = (int32_t)(int16_t)(uint16_t)(((uint32_t)tc[0] << 7) & 0xFFFFu) >> 7;
+                int32_t V = (int32_t)(int16_t)(uint16_t)(((uint32_t)tc[1] << 7) & 0xFFFFu) >> 7, Y = tc[2];
+                int32_t R = Y + (((2 * k[0] + 1) * V + 0x80) >> 8);
+                int32_t G = Y + (((2 * k[1] + 1) * U + (2 * k[2] + 1) * V + 0x80) >> 8);
+                int32_t B = Y + (((2 * k[3] + 1) * U + 0x80) >> 8);
+                uint32_t want = (uint32_t)m_c9(R) << 24 | (uint32_t)m_c9(G) << 16 | (uint32_t)m_c9(B) << 8 | 0xE0u;
+                bad += px32(x, y) != want;
+            }
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Texture Rectangle Flip (0x25) exchanges the texture axes: s steps with
+   y (by dsdx) and t with x (by dtdy) (angrylion rdp_tex_rect_flip / the
+   SDK's gSPTextureRectangleFlip; the wiki gives only the command). */
+static void test_rdp_tex_rect_flip(void) {
+    reset();
+    tmem_i8_ramp(2);
+    uint64_t r[2];
+    c_texrect(r, 1, 1 << 2, 1 << 2, 6 << 2, 4 << 2, 0, 2 << 5, 1 << 5, 1 << 10, 2 << 10);
+    uint64_t c[6] = { PASS_OM | 1ull << 43, CC_TEX0, I8_TILE(0), r[0], r[1] };
+    tex_draw(c, 6);
+    for (uint32_t y = 1; y < 4; y++)
+        for (uint32_t x = 1; x < 6; x++) {
+            uint32_t u = 2 + (y - 1), v = 1 + 2 * (x - 1);
+            CHECK_EQ(red(x, y), u + 16 * v);
+        }
+}
+
+/* Scissoring a rectangle's left part keeps each pixel's coordinates (wiki:
+   s, t belong to (ulx, uly)); a fractional upper-left x moves s by the
+   fraction (s is at x = ulx exactly: pixel x samples s + dsdx (x - ulx));
+   t starts at the line uly is in, whatever its fraction (angrylion: the
+   attributes are taken at each line's first subscanline for rectangles,
+   NOT FROM THE WIKI). */
+static void test_rdp_tex_rect_position(void) {
+    reset();
+    tmem_i8_ramp(2);
+    uint64_t r[2];
+    c_texrect(r, 0, 0, 0, 10 << 2, 2 << 2, 0, 0, 0, 1 << 10, 1 << 10);
+    uint64_t c[7] = { c_scissor(4 << 2, 0, 12 << 2, 8 << 2), PASS_OM | 1ull << 43, CC_TEX0, I8_TILE(0), r[0], r[1] };
+    tex_draw(c, 7);
+    for (uint32_t x = 0; x < 10; x++) CHECK_EQ(red(x, 1), x < 4 ? 0u : x + 16);
+    /* ulx = 2.5, uly = 1.75, dsdx = 2: pixel 3 samples s = 2 * 0.5 = 1 */
+    reset();
+    tmem_i8_ramp(2);
+    c_texrect(r, 0, (2 << 2) | 2, (1 << 2) | 3, 8 << 2, 4 << 2, 0, 0, 0, 2 << 10, 1 << 10);
+    uint64_t c2[6] = { PASS_OM | 1ull << 43, CC_TEX0, I8_TILE(0), r[0], r[1] };
+    tex_draw(c2, 6);
+    for (uint32_t y = 2; y < 4; y++)
+        for (uint32_t x = 3; x < 8; x++) CHECK_EQ(red(x, y), 1 + 2 * (x - 3) + 16 * (y - 1));
+}
+
+/* Wiki: "In FILL mode this behaves identically to Fill Rectangle, the
+   texturing properties are ignored" (inclusive edges, fill color); COPY
+   mode: a later step (counted). 2-cycle with textures and the texture
+   modes not done yet (bilinear, TLUT, perspective, LOD, LOD fraction):
+   counted, nothing drawn. */
+static void test_rdp_tex_rect_modes_not_yet(void) {
+    reset();
+    uint64_t r[2];
+    c_texrect(r, 0, 1 << 2, 1 << 2, 3 << 2, 2 << 2, 0, 0, 0, 1 << 10, 1 << 10);
+    uint64_t c[4] = { c_modes(3), FILL_COLOR(0x11223344u), r[0], r[1] };
+    tex_draw(c, 4);
+    for (uint32_t y = 0; y < 4; y++)
+        for (uint32_t x = 0; x < 5; x++) CHECK_EQ(px32(x, y), (x >= 1 && x <= 3 && y >= 1 && y <= 2) ? 0x11223344u : 0u);
+    CHECK_EQ(rdp.not_drawn, 0);
+    reset();
+    uint64_t cc[3] = { c_modes(2), r[0], r[1] };
+    tex_draw(cc, 3);
+    CHECK_EQ(rdp.not_drawn, 1);
+    const uint64_t flags[5] = { 1ull << 45, 1ull << 47, 1ull << 51, 1ull << 48, 0 };
+    for (unsigned k = 0; k < 6; k++) {
+        reset();
+        uint64_t om = k < 5 ? (PASS_OM | 1ull << 43 | flags[k]) : PASS_OM2;
+        uint64_t comb = k == 4 ? c_combine(1, 8, 13, 7, 7, 7, 7, 1) /* C = LOD fraction */ : CC_TEX0;
+        if (k == 5) { unsigned f[8] = { 15, 15, 31, 1, 7, 7, 7, 1 }; comb = c_combine2(f, f); }
+        uint64_t c3[6] = { om, comb, I8_TILE(0), r[0], r[1] };
+        tex_draw(c3, 6);
+        CHECK_EQ(rdp.not_drawn, 1);
+        CHECK_EQ(px32(1, 1), 0);
+    }
+}
+
+/* Boundaries found by mutation testing (3d-2a), each pinned to angrylion
+   (NOT FROM THE WIKI unless noted):
+   - a span counts as long from 8 pixels past its start (length + scissor
+     offset > 7): a 9-pixel span (0..8, the last half covered) takes TEX1
+     of its last pixel from the next line;
+   - clamping compares the coordinate with the tile's sh at quarter-texel
+     precision, "at or past sh" clamping: with sl = 0.5, sh = 5.0, s = 5.0
+     clamps to sh - sl integer parts = 5, where unclamped (5.0 - 0.5) gives 4;
+   - mirroring tests bit 10 for masks above 10: s = -1000, sl = 500 is
+     relative -1500 (bit 10 clear, so not mirrored; bit 11 set);
+   - the YUV conversion's A is the texel's "Y" (wiki: A = Y), the blue slot,
+     also for an RGBA16 texel run through it (bi_lerp_0 = 0). */
+static void test_rdp_tex_mutation_gaps(void) {
+    reset();
+    tmem_i8_ramp(2);
+    uint64_t r[2];
+    c_texrect(r, 0, 0, 0, (8u << 2) | 2, 2 << 2, 0, 0, 0, 1 << 10, 1 << 10);
+    uint64_t c[6] = { PASS_OM | 1ull << 43, CC_TEX1, I8_TILE(0), r[0], r[1] };
+    tex_draw(c, 6);
+    CHECK_EQ(red(8, 0), 16);
+    /* clamp at sh */
+    reset();
+    tmem_i8_ramp(2);
+    c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 0, 5 << 5, 0, 0, 0);
+    uint64_t c2[6] = { PASS_OM | 1ull << 43, CC_TEX0, c_settile(4, 1, 2, 0, 0, 0), c_tilecmd(0x32, 2, 0, 5 << 2, 15 << 2, 0), r[0], r[1] };
+    tex_draw(c2, 6);
+    CHECK_EQ(red(0, 0), 5);
+    /* mirror with mask 12 */
+    reset();
+    for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)i;
+    c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 0, -1000 * 32, 0, 0, 0);
+    uint64_t c3[6] = { PASS_OM | 1ull << 43, CC_TEX0, c_settile_full(4, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 12, 0),
+                       c_tilecmd(0x32, 500 << 2, 0, 600 << 2, 15 << 2, 0), r[0], r[1] };
+    tex_draw(c3, 6);
+    CHECK_EQ(red(0, 0), rdp.tmem[(uint32_t)(-1500) & 0x3FFu]);
+    /* conversion alpha = blue slot: RGBA16 0x003F is b 31 (255), a 1 */
+    reset();
+    rdp.tmem[0] = 0x00; rdp.tmem[1] = 0x3F; /* r 0, g 0, b 31 (255), a 1 */
+    c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 0, 0, 0, 0, 0);
+    uint64_t c4[6] = { PASS_OM, CC_TEX0_ALPHA, c_settile(0, 2, 2, 0, 0, 0), c_tilecmd(0x32, 0, 0, 15 << 2, 15 << 2, 0), r[0], r[1] };
+    tex_draw(c4, 6);
+    CHECK_EQ(red(0, 0), 255);
+    rdp.tmem[1] = 0x01; /* b 0, a 1: A = 0 */
+    tex_draw(c4, 6);
+    CHECK_EQ(red(0, 0), 0);
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -1969,4 +2354,12 @@ void run_rdp_tests(void) {
     RUN(test_rdp_load_tlut);
     RUN(test_rdp_load_crash_and_range);
     RUN(test_rdp_load_tile_32bit_not_rgba);
+    RUN(test_rdp_tex_rect_formats);
+    RUN(test_rdp_tex_clamp_mask_mirror);
+    RUN(test_rdp_tex_tex1_next_pixel);
+    RUN(test_rdp_tex_yuv_convert);
+    RUN(test_rdp_tex_rect_flip);
+    RUN(test_rdp_tex_rect_position);
+    RUN(test_rdp_tex_rect_modes_not_yet);
+    RUN(test_rdp_tex_mutation_gaps);
 }

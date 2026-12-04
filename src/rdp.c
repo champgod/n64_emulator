@@ -119,6 +119,7 @@ typedef struct Derivs {
     int32_t cdr, cdg, cdb, cda;       /* d/dx for coverage correction */
     int32_t drdy, dgdy, dbdy, dady;   /* d/dy for coverage correction */
     int32_t dzpix;
+    int32_t ds, dt, dw;               /* texture coordinates d/dx along a span */
 } Derivs;
 
 static int32_t normalize_dzpix(int32_t sum) {
@@ -155,6 +156,12 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
     int32_t drde = join(e, 16, 20, 1), dgde = join(e, 16, 20, 0), dbde = join(e, 17, 21, 1), dade = join(e, 17, 21, 0);
     int32_t drdy = join(e, 18, 22, 1), dgdy = join(e, 18, 22, 0), dbdy = join(e, 19, 23, 1), dady = join(e, 19, 23, 0);
     int32_t z = e[40], dzdx = e[41], dzde = e[42], dzdy = e[43];
+    /* texture (wiki "Optional Texturing Properties"): s t w, same layout */
+    int32_t ts = join(e, 24, 28, 1), tt = join(e, 24, 28, 0), tw = join(e, 25, 29, 1);
+    int32_t dsdx = join(e, 26, 30, 1), dtdx = join(e, 26, 30, 0), dwdx = join(e, 27, 31, 1);
+    int32_t dsde = join(e, 32, 36, 1), dtde = join(e, 32, 36, 0), dwde = join(e, 33, 37, 1);
+    int32_t dsdy = join(e, 34, 38, 1), dtdy = join(e, 34, 38, 0), dwdy = join(e, 35, 39, 1);
+    dv->ds = dsdx & ~0x1F; dv->dt = dtdx & ~0x1F; dv->dw = dwdx & ~0x1F;
 
     dv->dr = drdx & ~0x1F; dv->dg = dgdx & ~0x1F; dv->db = dbdx & ~0x1F; dv->da = dadx & ~0x1F; dv->dz = dzdx;
     dv->drdy = sext((uint32_t)(drdy >> 14), 13); dv->dgdy = sext((uint32_t)(dgdy >> 14), 13);
@@ -171,15 +178,17 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
        grid (do_offset) and back along x by the major edge's fraction. */
     int sign_dxhdy = (uint32_t)e[5] >> 31;
     int do_offset = !(sign_dxhdy ^ flip);
-    int32_t drdiff = 0, dgdiff = 0, dbdiff = 0, dadiff = 0, dzdiff = 0;
+    int32_t drdiff = 0, dgdiff = 0, dbdiff = 0, dadiff = 0, dzdiff = 0, dsdiff = 0, dtdiff = 0, dwdiff = 0;
     if (do_offset) {
 #define DIFF(de, dy) (((de) & ~0x1FF) - (((de) & ~0x1FF) >> 2) - ((dy) & ~0x1FF) + (((dy) & ~0x1FF) >> 2))
         drdiff = DIFF(drde, drdy); dgdiff = DIFF(dgde, dgdy); dbdiff = DIFF(dbde, dbdy);
         dadiff = DIFF(dade, dady); dzdiff = DIFF(dzde, dzdy);
+        dsdiff = DIFF(dsde, dsdy); dtdiff = DIFF(dtde, dtdy); dwdiff = DIFF(dwde, dwdy);
 #undef DIFF
     }
     int32_t drdxh = (drdx >> 8) & ~1, dgdxh = (dgdx >> 8) & ~1, dbdxh = (dbdx >> 8) & ~1,
             dadxh = (dadx >> 8) & ~1, dzdxh = (dzdx >> 8) & ~1;
+    int32_t dsdxh = (dsdx >> 8) & ~1, dtdxh = (dtdx >> 8) & ~1, dwdxh = (dwdx >> 8) & ~1;
     int ldflag = (sign_dxhdy ^ flip) ? 0 : 3;
     int32_t clyl = (int32_t)rdp->sc_lry, clyh = (int32_t)rdp->sc_uly;
     int32_t clipxl = (int32_t)rdp->sc_lrx << 1, clipxh = (int32_t)rdp->sc_ulx << 1;
@@ -241,6 +250,9 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
                 sp->b = ((b & ~0x1FF) + dbdiff - xfrac * dbdxh) & ~0x3FF;
                 sp->a = ((a & ~0x1FF) + dadiff - xfrac * dadxh) & ~0x3FF;
                 sp->z = ((z & ~0x1FF) + dzdiff - xfrac * dzdxh) & ~0x3FF;
+                sp->s = ((ts & ~0x1FF) + dsdiff - xfrac * dsdxh) & ~0x3FF;
+                sp->t = ((tt & ~0x1FF) + dtdiff - xfrac * dtdxh) & ~0x3FF;
+                sp->w = ((tw & ~0x1FF) + dwdiff - xfrac * dwdxh) & ~0x3FF;
             }
             if (j >= 0 && j < RDP_SPANS) {
                 RdpSpan *sp = &rdp->span[j];
@@ -261,6 +273,8 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
             r = (int32_t)((uint32_t)r + (uint32_t)drde); g = (int32_t)((uint32_t)g + (uint32_t)dgde);
             b = (int32_t)((uint32_t)b + (uint32_t)dbde); a = (int32_t)((uint32_t)a + (uint32_t)dade);
             z = (int32_t)((uint32_t)z + (uint32_t)dzde);
+            ts = (int32_t)((uint32_t)ts + (uint32_t)dsde); tt = (int32_t)((uint32_t)tt + (uint32_t)dtde);
+            tw = (int32_t)((uint32_t)tw + (uint32_t)dwde);
         }
         xleft = (int32_t)((uint32_t)xleft + (uint32_t)xleft_inc);
         xright = (int32_t)((uint32_t)xright + (uint32_t)xright_inc);
@@ -325,7 +339,11 @@ static int32_t cc_rgb(const Rdp *rdp, int slot, unsigned code, int ch) {
         case 12: return rdp->env.a;
         case 14: return (int32_t)rdp->prim_lod_frac;
         case 15: return rdp->k5;
-        default: return 0; /* 1, 2, 8, 9 texture; 13 LOD fraction; 16+ zero */
+        case 1: return chan(&rdp->texel0, ch);
+        case 2: return chan(&rdp->texel1, ch);
+        case 8: return rdp->texel0.a;
+        case 9: return rdp->texel1.a;
+        default: return 0; /* 13 LOD fraction (not yet); 16+ zero */
         }
     }
     unsigned c = slot == 3 ? (code & 7u) : (code & 0xFu);
@@ -336,6 +354,8 @@ static int32_t cc_rgb(const Rdp *rdp, int slot, unsigned code, int ch) {
     case 5: return chan(&rdp->env, ch);
     case 6: return slot == 1 ? rdp->key_center[ch] : 0x100; /* B: key center; A, D: 1 (= 256) */
     case 7: return slot == 0 ? rdp->noise : slot == 1 ? rdp->k4 : 0;
+    case 1: return chan(&rdp->texel0, ch);
+    case 2: return chan(&rdp->texel1, ch);
     default: return 0;
     }
 }
@@ -347,11 +367,15 @@ static int32_t cc_alpha(const Rdp *rdp, int slot, unsigned code) {
         case 4: return rdp->shade.a;
         case 5: return rdp->env.a;
         case 6: return (int32_t)rdp->prim_lod_frac;
-        default: return 0; /* 0 LOD fraction, 1/2 texture, 7 zero */
+        case 1: return rdp->texel0.a;
+        case 2: return rdp->texel1.a;
+        default: return 0; /* 0 LOD fraction (not yet), 7 zero */
         }
     }
     switch (code) {
     case 0: return rdp->combined.a;
+    case 1: return rdp->texel0.a;
+    case 2: return rdp->texel1.a;
     case 3: return rdp->prim.a;
     case 4: return rdp->shade.a;
     case 5: return rdp->env.a;
@@ -384,15 +408,21 @@ static CcFields cc_fields(uint64_t w, int cycle) {
 /* Does the combiner read a texture input or the LOD fraction? An input
    only counts if it can affect the result: C does not when A and B are the
    same input, A and B do not when C is the zero input. */
-static int cc_uses_texture(CcFields f) {
+/* An input counts only where it can affect the result (C = 0 hides A, B;
+   A = B hides C) */
+static int cc_uses_tex(CcFields f) {
     int rgb_c_zero = f.c >= 16, a_c_zero = f.ac == 7;
     int t = f.d == 1 || f.d == 2 || f.ad == 1 || f.ad == 2;
     if (!rgb_c_zero) t |= (f.a == 1 || f.a == 2 || f.b == 1 || f.b == 2);
-    if (f.a != f.b) t |= f.c == 1 || f.c == 2 || f.c == 8 || f.c == 9 || f.c == 13;
+    if (f.a != f.b) t |= f.c == 1 || f.c == 2 || f.c == 8 || f.c == 9;
     if (!a_c_zero) t |= (f.aa == 1 || f.aa == 2 || f.ab == 1 || f.ab == 2);
-    if (f.aa != f.ab) t |= f.ac == 0 || f.ac == 1 || f.ac == 2;
+    if (f.aa != f.ab) t |= f.ac == 1 || f.ac == 2;
     return t;
 }
+static int cc_uses_lod(CcFields f) {
+    return (f.a != f.b && f.c == 13) || (f.aa != f.ab && f.ac == 0);
+}
+static int cc_uses_texture(CcFields f) { return cc_uses_tex(f) || cc_uses_lod(f); }
 
 /* Chroma key (wiki "Set Key R/GB"): alpha from the distance to the key */
 static int32_t chroma_key_alpha(const Rdp *rdp, const int32_t col[3]) {
@@ -587,6 +617,145 @@ static void fb_write(Rdp *rdp, uint32_t px, int32_t r, int32_t g, int32_t b, int
     }
 }
 
+/* ---- texture sampling (step 3d-2a) -----------------------------------------
+ * Point sampling without TLUT (angrylion texture_pipeline_cycle's non-TLUT
+ * point path, tcshift_cycle, tcclamp_cycle_light, tcmask, fetch_texel).
+ * Wiki: shift 1-10 right, 11-15 left by 16 - shift; clamp to the tile's
+ * extent; mirror; mask keeps that many integer bits (0: all); the tile's
+ * upper-left (sl, tl) is texture coordinate 0. Wiki "Set Convert": the YUV
+ * conversion R = Y + K0 V, G = Y + K1 U + K2 V, B = Y + K3 U, A = Y.
+ */
+static uint8_t tm8(const Rdp *rdp, uint32_t a) { return rdp->tmem[a & 0xFFFu]; }
+static uint16_t tm16v(const Rdp *rdp, uint32_t h) { h &= 0x7FFu; return (uint16_t)(rdp->tmem[2 * h] << 8 | rdp->tmem[2 * h + 1]); }
+static int32_t rep5(uint32_t v) { v &= 0x1Fu; return (int32_t)(v << 3 | v >> 2); }
+
+static void fetch_texel(const Rdp *rdp, RdpColor *c, int32_t s, int32_t t, const RdpTile *tile) {
+    uint32_t tbase = tile->line * ((uint32_t)t & 0xFFu) + tile->tmem;
+    uint32_t us = (uint32_t)s, odd = (uint32_t)t & 1u;
+    uint32_t bx = odd ? 4u : 0u, wx = odd ? 2u : 0u; /* odd lines: 32-bit halves swapped */
+    unsigned fmt = tile->format < 5 ? tile->format : 4;
+    unsigned sw = fmt << 2 | tile->size;
+    switch (sw) {
+    case 0x0: case 0x10: case 0x8: { /* RGBA4, I4: nibble repeated; CI4: palette | index */
+        uint8_t b = tm8(rdp, (((tbase << 4) + us) >> 1) ^ bx);
+        uint32_t n = (us & 1u) ? (b & 0xFu) : (uint32_t)(b >> 4);
+        int32_t v = sw == 0x8 ? (int32_t)(((tile->palette << 4) | n) & 0xFFu) : (int32_t)(n | n << 4);
+        c->r = c->g = c->b = c->a = v;
+        break;
+    }
+    case 0x1: case 0x9: case 0x11: { /* RGBA8, CI8, I8 */
+        int32_t v = tm8(rdp, ((tbase << 3) + us) ^ bx);
+        c->r = c->g = c->b = c->a = v;
+        break;
+    }
+    case 0x2: { /* RGBA16 5551 */
+        uint16_t v = tm16v(rdp, ((tbase << 2) + us) ^ wx);
+        c->r = rep5((uint32_t)v >> 11); c->g = rep5((uint32_t)v >> 6); c->b = rep5((uint32_t)v >> 1);
+        c->a = (v & 1u) ? 0xFF : 0;
+        break;
+    }
+    case 0x3: { /* RGBA32: RG lower half, BA upper half */
+        uint32_t h = (((tbase << 2) + us) ^ wx) & 0x3FFu;
+        uint16_t lo = tm16v(rdp, h), hi = tm16v(rdp, h | 0x400u);
+        c->r = lo >> 8; c->g = lo & 0xFF; c->b = hi >> 8; c->a = hi & 0xFF;
+        break;
+    }
+    case 0x4: case 0x5: { /* YUV4, YUV8 */
+        int32_t v = tm8(rdp, (((tbase << 3) + us) ^ bx) & 0x7FFu);
+        if (sw == 0x4) { v &= 0xF0; v |= v >> 4; }
+        c->r = c->g = v - 0x80; c->b = c->a = v;
+        break;
+    }
+    case 0x6: { /* YUV16: UV lower half (one halfword per 2 texels), Y upper */
+        uint32_t ta = (tbase << 3) + us;
+        uint32_t lo = ((ta >> 1) ^ wx) & 0x3FFu;
+        uint16_t uv = tm16v(rdp, lo);
+        int32_t y = tm8(rdp, ((ta ^ bx) & 0x7FFu) | 0x800u);
+        c->r = (uv >> 8) - 0x80; c->g = (uv & 0xFF) - 0x80; c->b = c->a = y;
+        break;
+    }
+    case 0x7: { /* YUV32 */
+        uint32_t ta = (tbase << 3) + us;
+        uint32_t lo = ((ta >> 1) ^ wx) & 0x3FFu;
+        uint16_t uv = tm16v(rdp, lo);
+        c->r = (uv >> 8) - 0x80; c->g = (uv & 0xFF) - 0x80;
+        if (us & 1u) {
+            int32_t y = tm8(rdp, ((ta ^ bx) & 0x7FFu) | 0x800u);
+            c->b = c->a = y;
+        } else {
+            uint16_t y = tm16v(rdp, lo | 0x400u);
+            c->b = y >> 8; c->a = ((y >> 8) & 0xF) | (y & 0xF0);
+        }
+        break;
+    }
+    case 0xC: { /* IA4: 3-bit intensity, 1-bit alpha */
+        uint8_t b = tm8(rdp, (((tbase << 4) + us) >> 1) ^ bx);
+        uint32_t n = (us & 1u) ? (b & 0xFu) : (uint32_t)(b >> 4), i = n & 0xEu;
+        c->r = c->g = c->b = (int32_t)((i << 4 | i << 1 | i >> 2) & 0xFFu);
+        c->a = (n & 1u) ? 0xFF : 0;
+        break;
+    }
+    case 0xD: { /* IA8: 4-bit intensity, 4-bit alpha */
+        uint8_t b = tm8(rdp, ((tbase << 3) + us) ^ bx);
+        uint32_t i = b & 0xF0u, a = b & 0xFu;
+        c->r = c->g = c->b = (int32_t)(i | i >> 4);
+        c->a = (int32_t)(a << 4 | a);
+        break;
+    }
+    case 0xE: { /* IA16 */
+        uint16_t v = tm16v(rdp, ((tbase << 2) + us) ^ wx);
+        c->r = c->g = c->b = v >> 8; c->a = v & 0xFF;
+        break;
+    }
+    default: { /* CI16/32, IA32, I16/32 and other sizes: a halfword as two bytes */
+        uint16_t v = tm16v(rdp, ((tbase << 2) + us) ^ wx);
+        c->r = c->b = v >> 8; c->g = c->a = v & 0xFF;
+        break;
+    }
+    }
+}
+
+static int32_t tc_shift(int32_t coord, unsigned shifter) {
+    if (shifter < 11) return (int32_t)(int16_t)(uint16_t)((uint32_t)coord & 0xFFFFu) >> shifter;
+    return (int32_t)(int16_t)(uint16_t)(((uint32_t)coord << (16 - shifter)) & 0xFFFFu);
+}
+static int32_t tc_clamp_mask(int32_t c, int max, int clamp_en, uint32_t clampdiff, unsigned mask, unsigned mirror) {
+    if (clamp_en) c = max ? (int32_t)clampdiff : !(c & 0x10000) ? c >> 5 : 0;
+    else c >>= 5;
+    if (mask) {
+        if (mirror) {
+            int32_t wrap = (c >> (mask <= 10 ? mask : 10)) & 1;
+            c ^= -wrap;
+        }
+        c &= (int32_t)(mask >= 10 ? 0x3FFu : ((1u << mask) - 1u));
+    }
+    return c;
+}
+/* One texture sample: s, t the interpolated s10.5 coordinates (16 bits
+   used, no perspective) */
+static void tex_sample(Rdp *rdp, RdpColor *out, int32_t s, int32_t t, unsigned tn, int bilerp) {
+    const RdpTile *tile = &rdp->tile[tn & 7u];
+    /* tcdiv without perspective, then angrylion tclod_tcclamp: keeps 16 bits */
+    int32_t ss = (int32_t)(int16_t)(uint16_t)((uint32_t)s & 0xFFFFu), st = (int32_t)(int16_t)(uint16_t)((uint32_t)t & 0xFFFFu);
+    ss = tc_shift(ss, tile->shift_s); st = tc_shift(st, tile->shift_t);
+    int maxs = (ss >> 3) >= (int32_t)tile->sh, maxt = (st >> 3) >= (int32_t)tile->th;
+    ss -= (int32_t)(tile->sl << 3); st -= (int32_t)(tile->tl << 3);
+    uint32_t cds = ((tile->sh >> 2) - (tile->sl >> 2)) & 0x3FFu, cdt = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3FFu;
+    ss = tc_clamp_mask(ss, maxs, tile->cs || !tile->mask_s, cds, tile->mask_s, tile->ms);
+    st = tc_clamp_mask(st, maxt, tile->ct || !tile->mask_t, cdt, tile->mask_t, tile->mt);
+    RdpColor t0;
+    fetch_texel(rdp, &t0, ss, st, tile);
+    if (bilerp) { /* no conversion: the texel */
+        out->r = t0.r & 0x1FF; out->g = t0.g & 0x1FF; out->b = t0.b; out->a = t0.a;
+    } else {      /* YUV conversion (K values scaled 2K + 1, / 256) */
+        int32_t k0 = rdp->k0 * 2 + 1, k1 = rdp->k1 * 2 + 1, k2 = rdp->k2 * 2 + 1, k3 = rdp->k3 * 2 + 1;
+        out->r = (t0.b + ((k0 * t0.g + 0x80) >> 8)) & 0x1FF;
+        out->g = (t0.b + ((k1 * t0.r + k2 * t0.g + 0x80) >> 8)) & 0x1FF;
+        out->b = (t0.b + ((k3 * t0.r + 0x80) >> 8)) & 0x1FF;
+        out->a = t0.b & 0x1FF;
+    }
+}
+
 /* Other-mode flags the pixel pipeline uses (wiki "Set Other Modes") */
 typedef struct Px {
     unsigned m1a[2], m1b[2], m2a[2], m2b[2]; /* blender P, A, M, B per cycle */
@@ -758,29 +927,52 @@ static int alpha_compare(Rdp *rdp, const Px *p, int32_t alpha) {
 static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     if (!bldiv_ready) bldiv_init();
     CcFields f = cc_fields(rdp->combine, 1);
+    int tex = cc_uses_tex(f);
     Px p = px_modes(rdp, dv);
     int noise_needed = f.a == 7 || p.alpha_dither == 2;
     int dither_needed = noise_needed || ((p.rgb_dither << 2) | p.alpha_dither) != 0xF;
     int32_t xinc = flip ? 1 : -1;
     int32_t inc[4] = { flip ? dv->dr : -dv->dr, flip ? dv->dg : -dv->dg, flip ? dv->db : -dv->db, flip ? dv->da : -dv->da };
     int32_t cdith = 7, adith = 0;
+    int bilerp0 = (int)((rdp->other_modes >> 43) & 1u);
+    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt;
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
         const RdpSpan *sp = &rdp->span[i];
         int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
+        int32_t ts = sp->s, tt = sp->t;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
         int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
         compute_cvg(rdp, i, flip);
         if (scdiff) {
             scdiff &= 0xFFF;
             for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
+            ts = (int32_t)((uint32_t)ts + (uint32_t)(dsinc * scdiff));
+            tt = (int32_t)((uint32_t)tt + (uint32_t)(dtinc * scdiff));
         }
+        int longspan = length + scdiff > 7;
         /* shade steps every pixel, drawn or rejected */
         for (int32_t j = 0; j <= length; j++, x += xinc) {
             uint32_t cvg, cvbit, memcvg;
             int32_t offx, offy, out[3];
             cvmask_info(rdp->cvgbuf[x & 1023], &cvg, &cvbit, &offx, &offy);
+            if (tex) {
+                /* TEX0: this pixel's sample (the previous pixel's TEX1 after
+                   the first); TEX1: the next pixel's (wiki RH#001), from the
+                   next line's start at the end of a long span when that
+                   line is drawn (angrylion get_texel1_1cycle) */
+                if (j) rdp->texel0 = rdp->texel1;
+                else tex_sample(rdp, &rdp->texel0, ts >> 16, tt >> 16, rdp->prim_tile, bilerp0);
+                int32_t ns, nt;
+                if (j != length || !longspan || i + 1 >= RDP_SPANS || !rdp->span[i + 1].valid) {
+                    ns = (int32_t)((uint32_t)ts + (uint32_t)dsinc) >> 16; nt = (int32_t)((uint32_t)tt + (uint32_t)dtinc) >> 16;
+                } else {
+                    ns = rdp->span[i + 1].s >> 16; nt = rdp->span[i + 1].t >> 16;
+                }
+                ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc); tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc);
+                tex_sample(rdp, &rdp->texel1, ns, nt, rdp->prim_tile, bilerp0);
+            }
             shade_pixel(rdp, dv, rgba, cvg, offx, offy);
             for (int c = 0; c < 4; c++) rgba[c] += inc[c];
             if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
@@ -891,8 +1083,15 @@ static int pipeline_supported(const Rdp *rdp, int two_cycle) {
     uint64_t om = rdp->other_modes;
     if (rdp->ci_size != 2 && rdp->ci_size != 3) return 0;          /* 4/8-bit images */
     if ((om >> 4) & 3u) return 0;                                   /* Z compare/update */
-    if (cc_uses_texture(cc_fields(rdp->combine, 1))) return 0;      /* textures, LOD */
-    if (two_cycle && cc_uses_texture(cc_fields(rdp->combine, 0))) return 0;
+    if (two_cycle) { /* textures in 2-cycle: later steps */
+        if (cc_uses_texture(cc_fields(rdp->combine, 1)) || cc_uses_texture(cc_fields(rdp->combine, 0))) return 0;
+        return 1;
+    }
+    CcFields f = cc_fields(rdp->combine, 1);
+    if (cc_uses_lod(f)) return 0;                                   /* LOD fraction */
+    if (cc_uses_tex(f) && ((om >> 45) & 1u)) return 0;              /* bilinear filtering */
+    if (cc_uses_tex(f) && ((om >> 47) & 1u)) return 0;              /* TLUT */
+    if (cc_uses_tex(f) && ((om >> 48) & 0xFu)) return 0;            /* LOD, sharpen, detail, perspective */
     return 1;
 }
 
@@ -901,6 +1100,7 @@ static void draw_primitive(Rdp *rdp, const int32_t *e) {
     walk_triangle(rdp, e, &dv);
     unsigned cycle = (unsigned)(rdp->other_modes >> 52) & 3u;
     int flip = (int)(((uint32_t)e[0] >> 23) & 1u);
+    rdp->prim_tile = ((uint32_t)e[0] >> 16) & 7u;
     if (cycle == 3 && rdp->ci_size != 0)
         render_fill(rdp, flip);
     else if (cycle == 0 && pipeline_supported(rdp, 0))
@@ -929,6 +1129,39 @@ static void triangle(Rdp *rdp) {
 /* FILL_RECTANGLE outside FILL mode: the equivalent left-major triangle
    (wiki), coordinates exclusive on the right and bottom (wiki; angrylion
    rdp_fill_rect). Shade is invalid for rectangles (wiki RH#004): zero. */
+/* TEXTURE_RECTANGLE (flip): wiki "equivalent to a left-major triangle"
+   with s, t at (ulx, uly) and d/dx, d/dy from dsdx, dtdy (flip exchanges
+   s and t's directions); attribute layout as angrylion rdp_tex_rect. FILL
+   mode: as FILL_RECTANGLE (wiki); COPY mode: later step. */
+static void tex_rect(Rdp *rdp, uint64_t w0, uint64_t w1, int flip) {
+    unsigned cycle = (unsigned)(rdp->other_modes >> 52) & 3u;
+    if (cycle == 3) { fill_rectangle(rdp, w0 & ~(0x3Full << 56)); return; }
+    if (cycle == 2) { rdp->not_drawn++; return; }
+    uint32_t xl = (uint32_t)(w0 >> 44) & 0xFFFu, yl = (uint32_t)(w0 >> 32) & 0xFFFu;
+    uint32_t xh = (uint32_t)(w0 >> 12) & 0xFFFu, yh = (uint32_t)w0 & 0xFFFu;
+    unsigned tn = (unsigned)(w0 >> 24) & 7u;
+    uint32_t s = (uint32_t)(w1 >> 48) & 0xFFFFu, t = (uint32_t)(w1 >> 32) & 0xFFFFu;
+    int32_t dsdx = (int16_t)(uint16_t)(w1 >> 16), dtdy = (int16_t)(uint16_t)w1;
+    int32_t e[44] = { 0 };
+    e[0] = (int32_t)((0x24u << 24) | ((0x80u | tn) << 16) | yl);
+    e[1] = (int32_t)((yl << 16) | yh);
+    e[2] = (int32_t)((((xl >> 2) & 0x3FFu) << 16) | ((xl & 3u) << 14));
+    e[4] = (int32_t)((((xh >> 2) & 0x3FFu) << 16) | ((xh & 3u) << 14));
+    e[6] = e[2];
+    e[24] = (int32_t)(s << 16 | t);
+    int32_t dx = flip ? dtdy : dsdx, dy = flip ? dsdx : dtdy;
+    /* d/dx in the s (flip: t) slot, d/de = d/dy in the t (flip: s) slot */
+    uint32_t dxi = (uint32_t)(dx >> 5) & 0xFFFFu, dxf = (uint32_t)(dx & 0x1F) << 11;
+    uint32_t dyi = (uint32_t)(dy >> 5) & 0xFFFFu, dyf = (uint32_t)(dy & 0x1F) << 11;
+    if (!flip) {
+        e[26] = (int32_t)(dxi << 16); e[30] = (int32_t)(dxf << 16);
+        e[32] = e[34] = (int32_t)dyi; e[36] = e[38] = (int32_t)dyf;
+    } else {
+        e[26] = (int32_t)dxi; e[30] = (int32_t)dxf;
+        e[32] = e[34] = (int32_t)(dyi << 16); e[36] = e[38] = (int32_t)(dyf << 16);
+    }
+    draw_primitive(rdp, e);
+}
 static void rect_primitive(Rdp *rdp, uint64_t w) {
     uint32_t xl = (uint32_t)(w >> 44) & 0xFFFu, yl = (uint32_t)(w >> 32) & 0xFFFu;
     uint32_t xh = (uint32_t)(w >> 12) & 0xFFFu, yh = (uint32_t)w & 0xFFFu;
@@ -1126,6 +1359,8 @@ static void execute(Rdp *rdp) {
         break;
     case 0x2C: /* SET_CONVERT (wiki): K4 17:9, K5 8:0 used by the combiner */
         rdp->k4 = (int32_t)((w >> 9) & 0x1FFu); rdp->k5 = (int32_t)(w & 0x1FFu);
+        rdp->k0 = sext((uint32_t)(w >> 45), 9); rdp->k1 = sext((uint32_t)(w >> 36), 9);
+        rdp->k2 = sext((uint32_t)(w >> 27), 9); rdp->k3 = sext((uint32_t)(w >> 18), 9);
         break;
     case 0x2E: /* SET_PRIM_DEPTH (wiki): z 31:16, delta z 15:0 */
         rdp->prim_z = (uint32_t)w & (0x7FFFu << 16); rdp->prim_dz = (uint32_t)w & 0xFFFFu;
@@ -1175,9 +1410,7 @@ static void execute(Rdp *rdp) {
     case 0x33: load_block(rdp, w); break;
     case 0x34: load_tile_tlut(rdp, w, 0); break;
     case 0x30: load_tile_tlut(rdp, w, 1); break;
-    case 0x24: case 0x25:
-        rdp->not_drawn++; /* triangles, texture rectangles: later steps */
-        break;
+    case 0x24: case 0x25: tex_rect(rdp, w, rdp->cmd[1], id == 0x25); break;
     default:
         break; /* no-ops; state commands for later steps (parsed, ignored) */
     }
