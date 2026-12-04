@@ -4,6 +4,11 @@
  *   n64run rom.z64                       window; Esc or closing it quits
  *   n64run rom.z64 --frames N --dump f.bmp [--headless]
  *   --save none|eeprom4k|eeprom16k|sram|flash   override the save type
+ *   --rdp-threads N    draw on N threads (default: the CPU count, at most
+ *                      8; 1: one thread); the picture is the same
+ *   --rdp-min-pixels N smaller primitives are drawn on one thread (tuning)
+ *   --frame-hashes     print a hash of each field's picture (FNV-1a) to
+ *                      stdout, to compare runs
  *
  * Audio: the AI's samples play through the default SDL audio device.
  *
@@ -22,6 +27,7 @@
  *   Start: Enter   L: A   R: S   C buttons: I J K L   D-pad: T F G H
  */
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -195,17 +201,26 @@ int main(int argc, char **argv) {
     long frames = -1;
     int headless = 0;
     const char *save_arg = NULL;
+    long rdp_threads = sysconf(_SC_NPROCESSORS_ONLN);
+    int frame_hashes = 0;
+    long rdp_min_pixels = 1024;
+    if (rdp_threads > 8) rdp_threads = 8;
+    if (rdp_threads < 1) rdp_threads = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = strtol(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--headless")) headless = 1;
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save_arg = argv[++i];
+        else if (!strcmp(argv[i], "--rdp-threads") && i + 1 < argc) rdp_threads = strtol(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "--frame-hashes")) frame_hashes = 1;
+        else if (!strcmp(argv[i], "--rdp-min-pixels") && i + 1 < argc) rdp_min_pixels = strtol(argv[++i], NULL, 0);
         else rom_path = argv[i];
     }
     if (!rom_path) {
-        fprintf(stderr, "usage: %s rom.z64 [--frames N] [--dump out.bmp] [--headless] [--save TYPE]\n", argv[0]);
+        fprintf(stderr, "usage: %s rom.z64 [--frames N] [--dump out.bmp] [--headless] [--save TYPE] [--rdp-threads N] [--frame-hashes]\n", argv[0]);
         return 2;
     }
+    rdp_set_threads(rdp_threads < 1 ? 1u : (unsigned)rdp_threads, rdp_min_pixels < 0 ? 0u : (uint32_t)rdp_min_pixels);
     size_t rom_size;
     uint8_t *rom = load(rom_path, &rom_size);
     if (!rom || rom_size < 0x1000 || to_z64(rom, rom_size) != 0) {
@@ -275,6 +290,11 @@ int main(int argc, char **argv) {
         if (field % 60 == 0) save_write(&sys.save, save_path);
         fields_since++;
         vi_scanout(sys.vi, sys.rdram, N64_RDRAM_SIZE, &fr);
+        if (frame_hashes) {
+            uint64_t h = 1469598103934665603ull;
+            for (long k = 0; k < (long)fr.w * fr.h; k++) { h ^= pixels[k]; h *= 1099511628211ull; }
+            printf("%ld %016llx\n", field, (unsigned long long)h);
+        }
         if (headless) continue;
         SDL_Event e;
         while (SDL_PollEvent(&e))

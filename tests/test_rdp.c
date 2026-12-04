@@ -5076,6 +5076,202 @@ static void test_rdp_1cycle_combiner_shade_inputs(void) {
     CHECK_EQ(shade_c, 60);
 }
 
+/* State carried from one primitive to the next (added with multi-threaded
+   scanlines, rdp_set_threads: the state after a primitive is the one its
+   last line left, whichever thread drew it). A: a flat-shaded triangle,
+   lines 1..60, shade changing per line; B: a one-pixel rectangle whose
+   combiner outputs COMBINED, the previous pixel's result in 1-cycle mode
+   (wiki RH#003): A's last line's shade. */
+static void test_rdp_state_after_primitive(void) {
+    unsigned bad = 0;
+    for (unsigned t = 0; t < 40; t++) {
+        int32_t v[4], z4[4] = { 0, 0, 0, 0 }, de[4];
+        for (int c = 0; c < 4; c++) { v[c] = (int32_t)(rnd(20) + 1) << 16; de[c] = (int32_t)(rnd(4)) << 16; }
+        uint64_t w[12];
+        tri_words(w, 0x0C, 1, 61 << 2, 61 << 2, 1 << 2, PX(10), 0, PX(2), 0, PX(10), 0);
+        shade_words(w + 4, v, z4, de, de);
+        reset();
+        uint32_t a = 0x100;
+        uint64_t pre[4] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2), PASS_OM,
+                            c_combine(15, 15, 31, 4, 7, 7, 7, 4) };
+        for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 12; i++, a += 8) put64(ram, a, w[i]);
+        uint64_t post[3] = { SYNC_PIPE, c_combine(15, 15, 31, 0, 7, 7, 7, 4), c_fillrect(100 << 2, 100 << 2, 101 << 2, 101 << 2) };
+        for (unsigned i = 0; i < 3; i++, a += 8) put64(ram, a, post[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        uint32_t ch[3];
+        for (int c = 0; c < 3; c++) ch[c] = (uint32_t)((v[c] + de[c] * 59) >> 16);
+        uint32_t want = ch[0] << 24 | ch[1] << 16 | ch[2] << 8 | 0xE0u;
+        if (px32(100, 100) != want && bad < 3) printf("    after-primitive %u: %08x want %08x\n", t, px32(100, 100), want);
+        bad += px32(100, 100) != want;
+        bad += px32(9, 60) != want; /* A's last line itself */
+    }
+    CHECK_EQ(bad, 0);
+}
+
+/* Lines wider than the color image overlap the next line's pixels
+   (pixel index y * width + x, as the hardware addresses them): later lines
+   overwrite earlier ones in drawing order. Width 4, x 0..11, lines 1..30,
+   one shade per line. */
+static void test_rdp_lines_wider_than_image(void) {
+    unsigned bad = 0;
+    for (unsigned t = 0; t < 30; t++) {
+        int32_t v[4], z4[4] = { 0, 0, 0, 0 }, de[4];
+        for (int c = 0; c < 4; c++) { v[c] = (int32_t)(rnd(20) + 1) << 16; de[c] = (int32_t)(rnd(7) + 1) << 16; }
+        uint64_t w[12];
+        tri_words(w, 0x0C, 1, 31 << 2, 31 << 2, 1 << 2, PX(12), 0, PX(0), 0, PX(12), 0);
+        shade_words(w + 4, v, z4, de, de);
+        reset();
+        uint32_t a = 0x100;
+        uint64_t pre[4] = { c_image(0, 3, 4, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2), PASS_OM,
+                            c_combine(15, 15, 31, 4, 7, 7, 7, 4) };
+        for (unsigned i = 0; i < 4; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 12; i++, a += 8) put64(ram, a, w[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        static uint32_t model[200];
+        memset(model, 0, sizeof model);
+        for (uint32_t y = 1; y <= 30; y++) {
+            uint32_t col = 0xE0u;
+            for (int c = 0; c < 3; c++) col |= (uint32_t)((v[c] + de[c] * (int32_t)(y - 1)) >> 16) << (24 - 8 * c);
+            for (uint32_t x = 0; x < 12; x++) model[y * 4 + x] = col;
+        }
+        for (uint32_t k = 0; k < 140; k++) {
+            uint32_t got = ram32(TIMG + 4 * k);
+            if (got != model[k] && bad < 3) printf("    wide lines %u: pixel %u %08x want %08x\n", t, k, got, model[k]);
+            bad += got != model[k];
+        }
+    }
+    CHECK_EQ(bad, 0);
+}
+
+/* Multi-threaded scanlines (rdp_set_threads) give the same memory as one
+   thread: random scenes (1/2-cycle, random other modes and combiners
+   including noise, random dither and alpha compare, COMBINED and memory
+   inputs; random TMEM, tiles, colors; random shade/texture/depth words;
+   image widths below the lines' x; Z buffers overlapping the image) drawn
+   once on one thread and once on four with no size threshold, compared
+   with the hidden bits. Speed only, so the reference is the one-thread
+   result. */
+static uint64_t r64(void) { return (uint64_t)rnd(0x10000) << 48 | (uint64_t)rnd(0x10000) << 32 | rnd(0x10000) << 16 | rnd(0x10000); }
+static void test_rdp_threads_same(void) {
+    static uint8_t ram_a[sizeof ram], hid_a[sizeof hid], tmem_init[0x1000];
+    static uint64_t cmds[600];
+    unsigned bad = 0;
+    uint64_t par0 = rdp_parallel_primitives();
+    for (unsigned t = 0; t < 400; t++) {
+        unsigned n = 0;
+        static const unsigned widths[6] = { 4, 16, 40, 64, 80, 80 };
+        unsigned width = widths[rnd(6)], size = 2 + rnd(2) - (rnd(6) == 0);
+        cmds[n++] = c_image(rnd(2) ? 0 : 3, size, width, 0x4000);
+        cmds[n++] = 0x3Eull << 56 | (rnd(2) ? 0x8000u : 0x4000u + 0x100u * rnd(8)); /* SET_DEPTH_IMAGE */
+        /* right edge: inside the image, exactly at its width (the pixel there
+           is uncovered), or a fraction past it (covered: one thread) */
+        uint32_t sc_r = rnd(3) ? 64u << 2 : (width << 2) + (rnd(2) ? 0u : 1u + rnd(3));
+        cmds[n++] = c_scissor(0, 0, sc_r, 48 << 2);
+        cmds[n++] = 0x3Aull << 56 | (r64() & 0x1F00FFFFFFFFull);
+        for (unsigned id = 0x38; id <= 0x3B; id++) if (id != 0x3A) cmds[n++] = (uint64_t)id << 56 | (uint32_t)r64();
+        cmds[n++] = 0x2Eull << 56 | (uint32_t)r64(); /* SET_PRIM_DEPTH */
+        for (unsigned k = 0; k < 8; k++) {
+            cmds[n++] = 0x35ull << 56 | (r64() & 0x00FFFFFFFFFFFFFFull & ~(7ull << 24)) | (uint64_t)k << 24; /* SET_TILE */
+            cmds[n++] = 0x32ull << 56 | (r64() & 0x00FFFFFFF8FFFFFFull) | (uint64_t)k << 24;                  /* SET_TILE_SIZE */
+        }
+        for (unsigned prim = 0; prim < 6; prim++) {
+            cmds[n++] = SYNC_PIPE;
+            uint64_t om = (uint64_t)rnd(2) << 52 | (r64() & 0x000FFFFFFFFFFFFFull);
+            uint64_t cc = r64() & 0x00FFFFFFFFFFFFFFull;
+            if (rnd(3)) { /* modes whose lines are independent (most of a game's) */
+                static const unsigned bl[3] = { 0, 2, 3 };
+                om &= ~2ull; /* random alpha compare threshold: one thread */
+                if (rnd(2)) om &= ~1ull;
+                om &= ~(3ull << 30 | 3ull << 22 | 3ull << 18);
+                om |= (uint64_t)bl[rnd(3)] << 30 | (uint64_t)bl[rnd(3)] << 22 | (uint64_t)bl[rnd(3)] << 18;
+                if (rnd(4) == 0) om |= 1ull << 52 | 1ull << 22 | 1ull << 6; /* 2-cycle, first blender cycle reads memory: one thread */
+                /* SET_COMBINE fields (wiki): no COMBINED (0, C 7); NOISE (A 7) allowed */
+                static const struct { unsigned sh, bits, lo, hi, skip; } fl[] = {
+                    { 52, 4, 1, 15, 99 }, { 47, 5, 1, 31, 7 }, { 44, 3, 1, 7, 99 }, { 37, 4, 1, 15, 99 }, { 32, 5, 1, 31, 7 },
+                    { 28, 4, 1, 15, 99 }, { 24, 4, 1, 15, 99 }, { 21, 3, 1, 7, 99 }, { 15, 3, 1, 7, 99 }, { 12, 3, 1, 7, 99 },
+                    { 9, 3, 1, 7, 99 }, { 6, 3, 1, 7, 99 }, { 3, 3, 1, 7, 99 }, { 0, 3, 1, 7, 99 } };
+                for (unsigned k = 0; k < sizeof fl / sizeof fl[0]; k++) {
+                    unsigned v;
+                    do v = fl[k].lo + rnd(fl[k].hi - fl[k].lo + 1); while (v == fl[k].skip);
+                    cc = (cc & ~(((1ull << fl[k].bits) - 1) << fl[k].sh)) | (uint64_t)v << fl[k].sh;
+                }
+            }
+            cmds[n++] = 0x2Full << 56 | om;
+            cmds[n++] = 0x3Cull << 56 | cc;
+            unsigned id = 0x08 | rnd(8);
+            int32_t yh = (int32_t)rnd(10), yl = yh + 2 + (int32_t)rnd(36);
+            int32_t xh = (int32_t)rnd(40), xm = xh + 1 + (int32_t)rnd(rnd(2) ? 30 : 90);
+            uint64_t w[22];
+            tri_words(w, id, (int)rnd(2), yl << 2, (yh + (int32_t)rnd((unsigned)(yl - yh))) << 2, yh << 2, PX(xm) + (int32_t)rnd(0x10000),
+                      (int32_t)rnd(0x8000) - 0x4000, PX(xh) + (int32_t)rnd(0x10000), (int32_t)rnd(0x8000) - 0x4000,
+                      PX(xm), (int32_t)rnd(0x8000) - 0x4000);
+            unsigned nw = 4 + ((id & 4) ? 8u : 0u) + ((id & 2) ? 8u : 0u) + ((id & 1) ? 2u : 0u);
+            for (unsigned k = 4; k < nw; k++) w[k] = r64();
+            for (unsigned k = 0; k < nw; k++) cmds[n++] = w[k];
+        }
+        cmds[n++] = SYNC_FULL;
+        for (unsigned k = 0; k < sizeof tmem_init; k++) tmem_init[k] = (uint8_t)rnd(256);
+        for (int run = 0; run < 2; run++) {
+            rdp_set_threads(run ? 4u : 1u, 0);
+            reset();
+            memcpy(rdp.tmem, tmem_init, sizeof tmem_init);
+            for (uint32_t a = 0x4000; a < 0xA000; a += 4) put32(ram, a, (uint32_t)(a * 2654435761u)); /* old image and Z contents */
+            for (unsigned k = 0; k < n; k++) put64(ram, 0x100 + 8 * k, cmds[k]);
+            run_list(0x100, 0x100 + 8 * n);
+            if (!run) { memcpy(ram_a, ram, sizeof ram); memcpy(hid_a, hid, sizeof hid); }
+        }
+        int same = memcmp(ram_a, ram, sizeof ram) == 0 && memcmp(hid_a, hid, sizeof hid) == 0;
+        if (!same && bad < 3) printf("    threads differ: scene %u (width %u size %u)\n", t, width, size);
+        bad += !same;
+    }
+#ifdef RDP_TEST_THREADS
+    rdp_set_threads(RDP_TEST_THREADS, 0);
+#else
+    rdp_set_threads(1, 4096);
+#endif
+    uint64_t par = rdp_parallel_primitives() - par0;
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(par > 150, 1); /* the threaded path ran */
+    if (par <= 150) printf("    only %llu primitives on several threads\n", (unsigned long long)par);
+}
+
+/* The uncovered pixel under a rectangle's exclusive right edge at x =
+   image width addresses the next line's first pixel; on the last line its
+   memory read is the state the next primitive starts from (added with
+   multi-threaded scanlines, which skip that read on other lines). A:
+   1-cycle rectangle, lines 0..4, x 0..7 of an 8-wide image, image read on;
+   B: a 2-cycle pixel whose first blender cycle outputs the previous
+   pixel's memory (wiki: "memory color is read from the previous pixel"):
+   the memory at line 5, x 0. On one and on four threads. */
+static void test_rdp_edge_pixel_memory_carry(void) {
+    static const unsigned b0[4] = { 0, 3, 1, 2 };
+    unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+    for (int threads = 1; threads <= 4; threads += 3) {
+        rdp_set_threads((unsigned)threads, 0);
+        reset();
+        for (uint32_t k = 0; k < 8 * 20; k++) put32(ram, TIMG + 4 * k, (0x30u + k) << 24 | (0x90u - k) << 16 | (k * 3u) << 8);
+        uint64_t c[11] = { c_image(0, 3, 8, TIMG), c_scissor(0, 0, 8 << 2, 20 << 2), c_om1(0, 0, 0, 0, 3, 3, 2, OM_IMAGE_READ),
+                           c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x11223344u, 0), c_fillrect(0, 0, 8 << 2, 5 << 2),
+                           SYNC_PIPE, c_om2(b0, BL1_PASS, 3, 3, 2, OM_IMAGE_READ), c_combine2(f, f),
+                           c_fillrect(2 << 2, 10 << 2, 3 << 2, 11 << 2), SYNC_FULL };
+        for (unsigned i = 0; i < 11; i++) put64(ram, 0x100 + 8 * i, c[i]);
+        run_list(0x100, 0x100 + 8 * 11);
+        uint32_t k = 5 * 8, want = ((0x30u + k) << 24 | (0x90u - k) << 16 | (k * 3u) << 8) | 0xE0u;
+        uint32_t got = ram32(TIMG + 4 * (10 * 8 + 2)); /* 8-wide image */
+        CHECK_EQ(got == want, 1);
+        if (got != want) printf("    threads %d: %08x want %08x\n", threads, got, want);
+        CHECK_EQ(ram32(TIMG + 4 * 0) >> 8, 0x112233u); /* A drew */
+    }
+#ifdef RDP_TEST_THREADS
+    rdp_set_threads(RDP_TEST_THREADS, 0);
+#else
+    rdp_set_threads(1, 4096);
+#endif
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -5104,6 +5300,10 @@ void run_rdp_tests(void) {
     RUN(test_rdp_1cycle_combiner_wiki_values);
     RUN(test_rdp_1cycle_combined_previous_pixel);
     RUN(test_rdp_1cycle_combiner_shade_inputs);
+    RUN(test_rdp_state_after_primitive);
+    RUN(test_rdp_lines_wider_than_image);
+    RUN(test_rdp_threads_same);
+    RUN(test_rdp_edge_pixel_memory_carry);
     RUN(test_rdp_1cycle_blender_force);
     RUN(test_rdp_1cycle_blend_divider);
     RUN(test_rdp_1cycle_shade);

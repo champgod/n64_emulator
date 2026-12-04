@@ -7,9 +7,21 @@ LDFLAGS := -fsanitize=address,undefined
 SRC   := src/vr4300.c src/n64sys.c src/rsp.c src/rdp.c src/vi.c src/pif.c src/save.c
 TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c tests/test_ldst.c tests/test_system.c tests/test_cop0.c tests/test_fpu.c tests/test_n64sys.c tests/test_rsp.c tests/test_rdp.c tests/test_vi.c
 
-.PHONY: test clean romtest systemtest
+.PHONY: test clean romtest systemtest test-threads test-tsan
 test: build/tests
 	./build/tests
+
+# The same tests with RDP primitives drawn on 4 threads (rdp_set_threads),
+# and under ThreadSanitizer
+test-threads: build/tests-threads
+	./build/tests-threads
+build/tests-threads: build/tests
+	$(CC) $(CFLAGS) -DRDP_TEST_THREADS=4 $(SRC) $(TESTS) $(LDFLAGS) -o $@
+test-tsan: build/tests-tsan
+	./build/tests-tsan
+build/tests-tsan: build/tests
+	$(CC) $(subst address$(comma)undefined,thread,$(CFLAGS)) -DRDP_TEST_THREADS=4 $(SRC) $(TESTS) -fsanitize=thread -o $@
+comma := ,
 
 build/tests: $(SRC) $(TESTS) src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/vi.h src/pif.h src/save.h tests/test.h tests/testmem.h tests/rsp_vu_hw_tables.h
 	@mkdir -p build

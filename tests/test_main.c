@@ -1,8 +1,15 @@
+#include "../src/rdp.h"
 #include "test.h"
 
 int g_checks, g_failures, g_suite_failures;
 
 int main(void) {
+#ifdef RDP_TEST_THREADS
+    /* every suitable RDP primitive drawn on RDP_TEST_THREADS threads,
+       whatever its size: the RDP tests must give the same results */
+    rdp_set_threads(RDP_TEST_THREADS, 0);
+    printf("RDP scanlines on %d threads\n", RDP_TEST_THREADS);
+#endif
     printf("Group 1: computational instructions\n");
     run_alu_tests();
     printf("Group 2: jumps and branches\n");
@@ -26,5 +33,8 @@ int main(void) {
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
+    #ifdef RDP_TEST_THREADS
+    printf("RDP primitives drawn on several threads: %llu\n", (unsigned long long)rdp_parallel_primitives());
+#endif
     return g_failures ? 1 : 0;
 }

@@ -1828,3 +1828,40 @@ Fix:
 - After the device drains, it stays paused until 50 ms is queued again.
 
 This doesn't change emulation: the headless MM 600-field frame is byte-identical, and headless runs never call it. It is not testable here (no audio output in the harness); the user judges it by ear. Below full speed, some gaps remain unavoidable; the real fix is more speed.
+
+## RDP speed, step 2: scanlines on several threads (2026-12-04)
+
+**Measured first.** The MM intro runs at 20–50 VI/s, 19 at worst; my earlier "80%" covered only the first 10 s. The audio rate is right: DACRATE 1520 gives 32,006 Hz, and about 32,100 samples arrive per game second. The audio sounds slow because emulation runs below real time. The profile splits roughly RDP 37%, CPU plus per-step overhead 36%, RSP 19%.
+
+**What changed.** `rdp_set_threads(n, min_pixels)` draws a 1/2-cycle primitive's scanlines on n threads (angrylion-plus's idea). Scanlines are taken in increasing chunks from an atomic counter. Each worker draws from a copy of the state at the primitive's start (Rdp is reordered so the span array comes last and copies skip it; `spans` points at the owner's). Afterwards, the state is taken from the copy that drew the last valid line.
+
+**Exactness argument** (the full text is in rdp.c above par_suitable):
+- Lines touch disjoint pixels when all x lie within the image width and Z doesn't overlap the color image.
+- The pixel at x = width (under the exclusive right edge) aliases the next line's first pixel. It's allowed only if it is uncovered on every line, checked with compute_cvg itself. On lines other than the last, its memory/Z reads are dead and are skipped, so there's no race.
+- Carried state that crosses lines:
+  - **Noise generator:** a fixed number of draws per pixel (1-cycle: length+1; 2-cycle: length+2), so each line's start state is computed ahead with an LCG jump (`rand_skip`).
+  - **Random alpha-compare threshold:** draws only for pixels that reach it, which depends on the data, so these primitives stay on one thread.
+  - **COMBINED in the first combiner cycle:** one thread.
+  - **2-cycle first blender cycle reading memory:** one thread (pastblshift matters only with memory alpha).
+- Everything else is set before it's read on each line, or stays constant over the primitive.
+
+**Tests:**
+- `make test-threads` builds the whole suite with every eligible primitive threaded (4 threads, no size threshold; about 13,000 primitives). `make test-tsan` builds the same under ThreadSanitizer: 0 warnings.
+- New `test_rdp_threads_same`: 400 random scenes drawn on 1 and on 4 threads must give identical RAM and hidden bits. Two-thirds use thread-eligible modes; the scenes include noise, random dither, scissor at exactly the width and fractionally past it, narrow images and overlapping Z.
+- New `test_rdp_state_after_primitive`, `test_rdp_lines_wider_than_image` and `test_rdp_edge_pixel_memory_carry` cover what the random scenes reach rarely.
+- Mutation check: removing or weakening each rule is caught. That covers the combined, noise, rgb-dither, alpha-dither, random-acmp, memory, width, hi > w, edge coverage and Z-overlap rules, plus state copy-back, the seeds, the 2-cycle extra draw, the noise draw count, rand_skip, and last-row reads in both cycle modes. Each one is caught by at least one test (tests were added until this held).
+- The random scenes found two pre-existing UB overflows in span setup (shade/texture stepping with extreme slopes). Fixed with wrapping arithmetic.
+
+**Pool.** A worker joins a job (active + 1, seq_cst), then checks the job is still open and is the one it woke for. The caller closes the job after taking its last line and waits only for workers that joined, so late wakers cost nothing. Workers spin with sched_yield for a while, then sleep on a condvar; the caller broadcasts only if some worker sleeps.
+
+**MM, first 1,800 fields:**
+- Frame hashes (`n64run --frame-hashes`, 620 distinct pictures) are byte-identical for 1 thread, 4 threads, 8 threads, the default (8, min 1024) and min 0.
+- Time: 1 thread about 49–51 s; best 8 threads with min 1024 about 34 s. This machine is loaded (load average about 6: Firefox, an accessibility agent), so single runs vary by up to 30%.
+- With threads, about 229,000 small primitives (average about 430 pixels) remain on one thread below the threshold. The CPU plus RSP (about 27 s of the 1-thread run) is now the floor.
+
+**n64run:** `--rdp-threads N` (default: the CPU count, at most 8), `--rdp-min-pixels N` (default 1024), `--frame-hashes`.
+
+**Results:**
+- Unit tests: 4,480,848 checks, 0 failures; also in the threaded and TSan builds.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.

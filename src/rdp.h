@@ -146,12 +146,26 @@ typedef struct Rdp {
     int32_t noise, blender_shade_alpha;
     uint32_t rseed;                   /* noise generator (NOT FROM HARDWARE) */
     uint8_t cvgbuf[1024];             /* coverage masks of the current line */
-    RdpSpan span[RDP_SPANS]; /* spans of the last triangle */
+    const RdpSpan *spans;             /* the spans the renderer reads (span, or the owner's for a worker copy) */
     int32_t span_y0, span_y1; /* scanlines handed to the span renderer */
     uint64_t commands;    /* commands executed */
+    /* last: worker copies (speed, rdp_set_threads) take everything above */
+    RdpSpan span[RDP_SPANS]; /* spans of the last triangle */
 } Rdp;
 
 void rdp_init(Rdp *rdp, const RdpBus *bus);
+
+/* Speed only: draw a 1/2-cycle primitive's scanlines on up to n threads
+   (default 1: all on the caller's thread). The result is the same as with
+   one thread: primitives whose lines depend on each other (random alpha
+   compare, a first combiner cycle reading COMBINED, a 2-cycle first
+   blender cycle reading memory, lines that could share pixels) are drawn
+   on one thread; noise and random dither start each line where one thread
+   would have. min_pixels: smaller primitives stay on one thread
+   (0: any size, for tests). Process-wide; call while no RDP is drawing. */
+void rdp_set_threads(unsigned n, uint32_t min_pixels);
+/* Primitives drawn on several threads so far (statistics) */
+uint64_t rdp_parallel_primitives(void);
 uint32_t rdp_read(Rdp *rdp, unsigned reg);              /* reg 0..7 */
 void rdp_write(Rdp *rdp, unsigned reg, uint32_t value); /* reg 0..7 */
 

@@ -1,10 +1,16 @@
 #include "rdp.h"
 
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 void rdp_init(Rdp *rdp, const RdpBus *bus) {
     memset(rdp, 0, sizeof *rdp);
     rdp->bus = bus;
+    rdp->spans = rdp->span;
 }
 
 /* ---- commands ------------------------------------------------------------- */
@@ -503,7 +509,7 @@ static uint32_t cvg_hex(uint32_t x, uint32_t fmask, int right) {
     return (right ? (0xF0u >> covered) : (0xFu >> covered)) & fmask;
 }
 static void compute_cvg(Rdp *rdp, int32_t line, int flip) {
-    const RdpSpan *sp = &rdp->span[line];
+    const RdpSpan *sp = &rdp->spans[line];
     int32_t ps = flip ? sp->rx : sp->lx, pe = flip ? sp->lx : sp->rx;
     if (pe < ps) return;
     for (int32_t k = ps; k <= pe; k++) rdp->cvgbuf[k & 1023] = 0xFF;
@@ -1458,7 +1464,33 @@ static int alpha_compare(Rdp *rdp, const Px *p, int32_t alpha) {
 
 /* a texture coordinate's upper half k pixels on */
 static int32_t tc_at(int32_t base, int32_t inc, int32_t k) { return (int32_t)((uint32_t)base + (uint32_t)inc * (uint32_t)k) >> 16; }
-static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
+/* The scanlines a renderer draws: y0..y1 in order on one thread, or
+   chunks taken from a shared counter in increasing order (rdp_set_threads) */
+typedef struct RowSrc {
+    int32_t cur, end, y1, chunk;
+    _Atomic int32_t *next;
+    int32_t last_valid;     /* the last valid line drawn (INT32_MIN: none) */
+    const uint32_t *seeds;  /* threads: the noise generator at each line's start (NULL: carried) */
+    int32_t wskip, lastrow; /* threads: a pixel at x >= wskip on a line other than lastrow is
+                               uncovered and its memory/Z reads are dead: skipped */
+} RowSrc;
+static RowSrc rows_all(const Rdp *rdp) {
+    RowSrc r = { rdp->span_y0, rdp->span_y1, rdp->span_y1, 0, NULL, INT32_MIN, NULL, INT32_MAX, 0 };
+    return r;
+}
+static int row_take(RowSrc *r, int32_t *i) {
+    if (r->cur > r->end) {
+        if (!r->next) return 0;
+        int32_t st = atomic_fetch_add_explicit(r->next, r->chunk, memory_order_relaxed);
+        if (st > r->y1) return 0;
+        r->cur = st;
+        r->end = st > r->y1 - r->chunk + 1 ? r->y1 : st + r->chunk - 1;
+    }
+    *i = r->cur++;
+    return 1;
+}
+
+static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip, RowSrc *rows) {
     if (!bldiv_ready) bldiv_init();
     CcFields f = cc_fields(rdp->combine, 1);
     const CcPtrs fq = cc_ptrs(rdp, f);
@@ -1467,21 +1499,24 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     int noise_needed = f.a == 7 || p.alpha_dither == 2;
     int dither_needed = noise_needed || ((p.rgb_dither << 2) | p.alpha_dither) != 0xF;
     int32_t xinc = flip ? 1 : -1;
-    int32_t inc[4] = { flip ? dv->dr : -dv->dr, flip ? dv->dg : -dv->dg, flip ? dv->db : -dv->db, flip ? dv->da : -dv->da };
+    int32_t inc[4] = { flip ? dv->dr : (int32_t)(0u - (uint32_t)dv->dr), flip ? dv->dg : (int32_t)(0u - (uint32_t)dv->dg),
+                       flip ? dv->db : (int32_t)(0u - (uint32_t)dv->db), flip ? dv->da : (int32_t)(0u - (uint32_t)dv->da) };
     int32_t cdith = 7, adith = 0;
     int bilerp0 = (int)((rdp->other_modes >> 43) & 1u);
-    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
+    int32_t dsinc = flip ? dv->ds : (int32_t)(0u - (uint32_t)dv->ds), dtinc = flip ? dv->dt : (int32_t)(0u - (uint32_t)dv->dt), dwinc = flip ? dv->dw : (int32_t)(0u - (uint32_t)dv->dw);
     int dolod = ((rdp->other_modes >> 48) & 1u) || cc_uses_lod(f);
     unsigned tile1 = rdp->prim_tile, newtile = rdp->prim_tile; /* per primitive (angrylion) */
     int32_t prelodfrac = 0;
     int zprim = (int)((rdp->other_modes >> 2) & 1u); /* z_source_sel: primitive depth, no slope */
     uint32_t dzpix = zprim ? rdp->prim_dz : (uint32_t)dv->dzpix;
-    int32_t dzpixenc = dz_compress((int32_t)dzpix), dzinc = zprim ? 0 : flip ? dv->dz : -dv->dz;
+    int32_t dzpixenc = dz_compress((int32_t)dzpix), dzinc = zprim ? 0 : flip ? dv->dz : (int32_t)(0u - (uint32_t)dv->dz);
     Zst zs;
 
-    for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
-        if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
-        const RdpSpan *sp = &rdp->span[i];
+    for (int32_t i; row_take(rows, &i);) {
+        if (i < 0 || i >= RDP_SPANS || !rdp->spans[i].valid) continue;
+        rows->last_valid = i;
+        if (rows->seeds) rdp->rseed = rows->seeds[i];
+        const RdpSpan *sp = &rdp->spans[i];
         int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
         int32_t ts = sp->s, tt = sp->t, tw = sp->w, z = zprim ? (int32_t)rdp->prim_z : sp->z;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
@@ -1489,14 +1524,14 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
         compute_cvg(rdp, i, flip);
         if (scdiff) {
             scdiff &= 0xFFF;
-            for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
+            for (int c = 0; c < 4; c++) rgba[c] = (int32_t)((uint32_t)rgba[c] + (uint32_t)inc[c] * (uint32_t)scdiff); /* wraps */
             z = (int32_t)((uint32_t)z + (uint32_t)dzinc * (uint32_t)scdiff);
-            ts = (int32_t)((uint32_t)ts + (uint32_t)(dsinc * scdiff));
-            tt = (int32_t)((uint32_t)tt + (uint32_t)(dtinc * scdiff));
-            tw = (int32_t)((uint32_t)tw + (uint32_t)(dwinc * scdiff));
+            ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc * (uint32_t)scdiff);
+            tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc * (uint32_t)scdiff);
+            tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc * (uint32_t)scdiff);
         }
         int longspan = length + scdiff > 7, midspan = length + scdiff == 7, onelessthanmid = length + scdiff == 6;
-        const RdpSpan *nl = (i + 1 < RDP_SPANS && rdp->span[i + 1].valid) ? &rdp->span[i + 1] : NULL;
+        const RdpSpan *nl = (i + 1 < RDP_SPANS && rdp->spans[i + 1].valid) ? &rdp->spans[i + 1] : NULL;
         /* shade steps every pixel, drawn or rejected */
         for (int32_t j = 0; j <= length; j++, x += xinc) {
             uint32_t cvg, cvbit, memcvg;
@@ -1553,11 +1588,12 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
                 tex_sample(rdp, &rdp->texel1, tc_sat(rns), tc_sat(rnt), newtile, bilerp0, NULL);
             }
             shade_pixel(rdp, dv, rgba, cvg, offx, offy);
-            for (int c = 0; c < 4; c++) rgba[c] += inc[c];
+            for (int c = 0; c < 4; c++) rgba[c] = (int32_t)((uint32_t)rgba[c] + (uint32_t)inc[c]); /* wraps */
             uint32_t sz = z_correct(dv, z, cvg, offx, offy, zprim);
             z = (int32_t)((uint32_t)z + (uint32_t)dzinc);
             if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
             cc_final(rdp, &fq, &p, adith, &cvg);
+            if (x >= rows->wskip && i != rows->lastrow) continue; /* threads: see par_suitable */
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
             fb_read(rdp, px, &rdp->memory, &memcvg);
             /* Z (angrylion z_compare; with Z off: blend on edge pixels when
@@ -1584,7 +1620,7 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
  *    blender cycle, so that cycle sees the next pixel's shade alpha, and
  *    alpha compare the next pixel's first-cycle alpha.
  */
-static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
+static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip, RowSrc *rows) {
     if (!bldiv_ready) bldiv_init();
     CcFields f0 = cc_fields(rdp->combine, 0), f1 = cc_fields(rdp->combine, 1);
     const CcPtrs f0q = cc_ptrs(rdp, f0), f1q = cc_ptrs(rdp, f1);
@@ -1592,7 +1628,8 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
     int noise_needed = f0.a == 7 || f1.a == 7 || p.alpha_dither == 2;
     int dither_needed = noise_needed || ((p.rgb_dither << 2) | p.alpha_dither) != 0xF;
     int32_t xinc = flip ? 1 : -1;
-    int32_t inc[4] = { flip ? dv->dr : -dv->dr, flip ? dv->dg : -dv->dg, flip ? dv->db : -dv->db, flip ? dv->da : -dv->da };
+    int32_t inc[4] = { flip ? dv->dr : (int32_t)(0u - (uint32_t)dv->dr), flip ? dv->dg : (int32_t)(0u - (uint32_t)dv->dg),
+                       flip ? dv->db : (int32_t)(0u - (uint32_t)dv->db), flip ? dv->da : (int32_t)(0u - (uint32_t)dv->da) };
     int32_t cdith = 7, adith = 0, acalpha = 0;
     uint32_t cvg = 0, cvbit = 0, memcvg = 0;
     int32_t offx = 0, offy = 0;
@@ -1612,18 +1649,20 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
     int bl0 = (int)((rdp->other_modes >> 43) & 1u), bl1 = (int)((rdp->other_modes >> 42) & 1u);
     int conv = (int)((rdp->other_modes >> 41) & 1u);
     unsigned tile1 = rdp->prim_tile, tile2 = (rdp->prim_tile + 1u) & 7u, tile3 = rdp->prim_tile;
-    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
+    int32_t dsinc = flip ? dv->ds : (int32_t)(0u - (uint32_t)dv->ds), dtinc = flip ? dv->dt : (int32_t)(0u - (uint32_t)dv->dt), dwinc = flip ? dv->dw : (int32_t)(0u - (uint32_t)dv->dw);
     RdpColor next0 = { 0, 0, 0, 0 }, next1 = { 0, 0, 0, 0 };
     int dolod = ((rdp->other_modes >> 48) & 1u) || cc_uses_lod(f0) || cc_uses_lod(f1);
     int32_t prelodfrac = 0;
     int zprim = (int)((rdp->other_modes >> 2) & 1u);
     uint32_t dzpix = zprim ? rdp->prim_dz : (uint32_t)dv->dzpix;
-    int32_t dzpixenc = dz_compress((int32_t)dzpix), dzinc = zprim ? 0 : flip ? dv->dz : -dv->dz;
+    int32_t dzpixenc = dz_compress((int32_t)dzpix), dzinc = zprim ? 0 : flip ? dv->dz : (int32_t)(0u - (uint32_t)dv->dz);
     Zst zs;
 
-    for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
-        if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
-        const RdpSpan *sp = &rdp->span[i];
+    for (int32_t i; row_take(rows, &i);) {
+        if (i < 0 || i >= RDP_SPANS || !rdp->spans[i].valid) continue;
+        rows->last_valid = i;
+        if (rows->seeds) rdp->rseed = rows->seeds[i];
+        const RdpSpan *sp = &rdp->spans[i];
         int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
         int32_t ts = sp->s, tt = sp->t, tw = sp->w, z = zprim ? (int32_t)rdp->prim_z : sp->z;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
@@ -1631,14 +1670,14 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
         compute_cvg(rdp, i, flip);
         if (scdiff) {
             scdiff &= 0xFFF;
-            for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
+            for (int c = 0; c < 4; c++) rgba[c] = (int32_t)((uint32_t)rgba[c] + (uint32_t)inc[c] * (uint32_t)scdiff); /* wraps */
             z = (int32_t)((uint32_t)z + (uint32_t)dzinc * (uint32_t)scdiff);
             ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc * (uint32_t)scdiff);
             tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc * (uint32_t)scdiff);
             tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc * (uint32_t)scdiff);
         }
         int32_t lodlength = length + scdiff;
-        const RdpSpan *nl = (i + 1 < RDP_SPANS && rdp->span[i + 1].valid) ? &rdp->span[i + 1] : NULL;
+        const RdpSpan *nl = (i + 1 < RDP_SPANS && rdp->spans[i + 1].valid) ? &rdp->spans[i + 1] : NULL;
         for (int32_t j = 0; j <= length; j++) {
             if (j == 0) { /* the first pixel's first cycle */
                 if (tex || dolod) {
@@ -1677,10 +1716,12 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
             cc_final(rdp, &f1q, &p, adith, &cvg);
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
             RdpColor pre = rdp->memory;
-            fb_read(rdp, px, &pre, &memcvg);
-            int overflow, blend_en;
-            int wen = z_compare(rdp, px, sz, dzpix, dzpixenc, p.force_blend, p.aa_en, &cvg, memcvg, &blend_en, &overflow, &zs);
-            p.blshifta = zs.blshifta; p.blshiftb = zs.blshiftb;
+            int overflow = 0, blend_en = 0, wen = 0;
+            if (x < rows->wskip || i == rows->lastrow) { /* threads: see par_suitable */
+                fb_read(rdp, px, &pre, &memcvg);
+                wen = z_compare(rdp, px, sz, dzpix, dzpixenc, p.force_blend, p.aa_en, &cvg, memcvg, &blend_en, &overflow, &zs);
+                p.blshifta = zs.blshifta; p.blshiftb = zs.blshiftb;
+            }
             /* first blender cycle: memory is still the previous pixel's, and
                so is the memory dz behind its shifts; never divides
                (angrylion blender_equation_cycle0_2) */
@@ -1694,7 +1735,7 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
             rdp->memory = pre;
             /* the next pixel's first cycle */
             x += xinc;
-            for (int c = 0; c < 4; c++) rgba[c] += inc[c];
+            for (int c = 0; c < 4; c++) rgba[c] = (int32_t)((uint32_t)rgba[c] + (uint32_t)inc[c]); /* wraps */
             uint32_t ncvg;
             cvmask_info(j < length ? rdp->cvgbuf[x & 1023] : 0, &ncvg, &cvbit, &offx, &offy);
             shade_pixel(rdp, dv, rgba, ncvg, offx, offy);
@@ -1857,7 +1898,7 @@ static unsigned copy_tile(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32
 static void render_copy(Rdp *rdp, const Derivs *dv, int flip) {
     unsigned size = rdp->ci_size;
     uint64_t om = rdp->other_modes;
-    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
+    int32_t dsinc = flip ? dv->ds : (int32_t)(0u - (uint32_t)dv->ds), dtinc = flip ? dv->dt : (int32_t)(0u - (uint32_t)dv->dt), dwinc = flip ? dv->dw : (int32_t)(0u - (uint32_t)dv->dw);
     int32_t xinc = flip ? 1 : -1;
     uint32_t adv = size == 0 ? 8u : 16u >> size, bpp = size == 2 ? 2u : 1u;
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
@@ -1900,6 +1941,218 @@ static void render_copy(Rdp *rdp, const Derivs *dv, int flip) {
     }
 }
 
+/* ---- speed: scanlines on several threads (rdp_set_threads) ------------------
+ *
+ * A primitive's scanlines touch disjoint pixels when every drawn x is
+ * inside the color image's width and the Z buffer does not overlap the
+ * color image. The pixel at x = width (under a rectangle's exclusive right
+ * edge) addresses the next line's first pixel: allowed when uncovered on
+ * every line (never written; its memory/Z reads are dead except on the
+ * last line, so other lines skip them). Pixel-to-pixel state then carries
+ * from one line to the next only through: the noise generator (noise,
+ * random RGB/alpha dither: a fixed number of draws per pixel, so each
+ * line's starting state is computed ahead, rand_skip; the random alpha
+ * compare threshold draws only for pixels that reach it: one thread);
+ * COMBINED read by the first combiner cycle (the previous pixel's result);
+ * and, in 2-cycle mode, the first blender cycle's memory color/alpha (the
+ * previous pixel's read, with the dz shifts that only apply to memory
+ * alpha). Every other carried value is
+ * set before it is read on each line (texels, LOD fraction and tiles,
+ * shade, coverage, dither, the alpha compare value, the blender's dz
+ * shifts, memory color in 1-cycle mode) or stays constant over the
+ * primitive. Without those, each line is drawn the same on any thread from
+ * a copy of the state at the primitive's start; the state after the
+ * primitive is the copy that drew the last valid line (its later values do
+ * not depend on the earlier lines).
+ */
+
+#define PAR_MAX 16
+static uint32_t par_seeds[RDP_SPANS];
+static int par_seeded;
+static int32_t par_wskip, par_lastrow;
+static unsigned par_n = 1;
+static uint32_t par_min_pixels = 4096;
+typedef struct ParWorker {
+    Rdp r;           /* everything above span */
+    RowSrc rows;
+} ParWorker;
+/* A job is open while its scanlines are being handed out. A worker joins
+   (active + 1) and then checks the job is still open and the one it woke
+   for; the caller closes it after taking its last scanline and waits for
+   the workers that joined. Joining and closing are sequentially consistent,
+   so a worker either is waited for or sees the job closed and touches
+   nothing. Workers copy the primitive's starting state from snap. */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    unsigned started;           /* worker threads running */
+    _Atomic unsigned gen;       /* job generation */
+    _Atomic int open;           /* the current job hands out scanlines */
+    _Atomic unsigned active;    /* workers inside the current job */
+    _Atomic unsigned sleeping;  /* workers waiting on cv */
+    _Atomic int32_t next;       /* next scanline chunk */
+    const Derivs *dv;
+    int flip;
+    unsigned cycle;
+    int32_t y1, chunk;
+    Rdp *snap;                  /* the state at the primitive's start (above span) */
+    ParWorker *w[PAR_MAX];
+    ParWorker *joined[PAR_MAX]; /* workers that drew in the current job */
+    _Atomic unsigned njoined;
+} par = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, 0, NULL, 0, 0, 0, 0, NULL, { NULL }, { NULL }, 0 };
+
+void rdp_set_threads(unsigned n, uint32_t min_pixels) {
+    par_n = n < 1 ? 1 : n > PAR_MAX ? PAR_MAX : n;
+    par_min_pixels = min_pixels;
+}
+
+static void *par_main(void *arg) {
+    ParWorker *w = arg;
+    unsigned seen = atomic_load(&par.gen);
+    for (;;) {
+        unsigned g;
+        int spins = 0;
+        while ((g = atomic_load(&par.gen)) == seen) {
+            if (++spins < 4000) { sched_yield(); continue; } /* stays responsive for a while */
+            pthread_mutex_lock(&par.mu);
+            atomic_fetch_add(&par.sleeping, 1);
+            while (atomic_load(&par.gen) == seen) pthread_cond_wait(&par.cv, &par.mu);
+            atomic_fetch_sub(&par.sleeping, 1);
+            pthread_mutex_unlock(&par.mu);
+            spins = 0;
+        }
+        seen = g;
+        atomic_fetch_add(&par.active, 1);
+        if (atomic_load(&par.open) && atomic_load(&par.gen) == g) {
+            memcpy(&w->r, par.snap, offsetof(Rdp, span));
+            RowSrc r = { 1, 0, par.y1, par.chunk, &par.next, INT32_MIN, par_seeded ? par_seeds : NULL, par_wskip, par_lastrow };
+            w->rows = r;
+            if (par.cycle == 0) render_1cycle(&w->r, par.dv, par.flip, &w->rows);
+            else render_2cycle(&w->r, par.dv, par.flip, &w->rows);
+            par.joined[atomic_fetch_add(&par.njoined, 1)] = w;
+        }
+        atomic_fetch_sub(&par.active, 1);
+    }
+    return NULL;
+}
+
+static int cc_reads_combined(CcFields f) {
+    return (f.a & 0xFu) == 0 || (f.b & 0xFu) == 0 || (f.c & 0x1Fu) == 0 || (f.c & 0x1Fu) == 7 || (f.d & 7u) == 0 ||
+           (f.aa & 7u) == 0 || (f.ab & 7u) == 0 || (f.ad & 7u) == 0;
+}
+
+/* Whether lines of this primitive are independent (see above) and it is
+   large enough; the color image's and Z buffer's byte ranges must not overlap */
+/* The generator after n draws (irand's LCG jumped ahead) */
+static uint32_t rand_skip(uint32_t st, uint64_t n) {
+    uint32_t mul = 0x343FDu, add = 0x269EC3u; /* one draw: st * mul + add */
+    while (n) {
+        if (n & 1u) st = st * mul + add;
+        add = add * mul + add; mul *= mul;    /* two steps of the current size */
+        n >>= 1;
+    }
+    return st;
+}
+
+static int par_suitable(Rdp *rdp, unsigned cycle, int flip) {
+    uint64_t om = rdp->other_modes;
+    unsigned rgb_dither = (unsigned)(om >> 38) & 3u, alpha_dither = (unsigned)(om >> 36) & 3u;
+    if ((om & 1u) && ((om >> 1) & 1u)) return 0; /* random alpha compare: as many draws as pixels reaching it */
+    CcFields f1 = cc_fields(rdp->combine, 1), f0 = cc_fields(rdp->combine, 0);
+    int noise_needed = f1.a == 7 || (cycle == 1 && f0.a == 7) || alpha_dither == 2;
+    uint32_t draws = (noise_needed ? 1u : 0u) + (rgb_dither == 2 ? 1u : 0u); /* per dither_values call */
+    if (cc_reads_combined(cycle == 0 ? f1 : f0)) return 0;
+    if (cycle == 1) {
+        unsigned m1a0 = (unsigned)(om >> 30) & 3u, m2a0 = (unsigned)(om >> 22) & 3u, m2b0 = (unsigned)(om >> 18) & 3u;
+        if (m1a0 == 1 || m2a0 == 1 || m2b0 == 1) return 0;
+    }
+    if (rdp->ci_width == 0 || rdp->ci_width >= 1024) return 0;
+    uint64_t pixels = 0;
+    int32_t ylo = INT32_MAX, yhi = INT32_MIN, w = (int32_t)rdp->ci_width;
+    uint32_t seed = rdp->rseed;
+    for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
+        if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
+        const RdpSpan *sp = &rdp->span[i];
+        int32_t lo = sp->lx < sp->rx ? sp->lx : sp->rx, hi = sp->lx < sp->rx ? sp->rx : sp->lx;
+        if (lo < 0 || hi > w) return 0;
+        /* x = width addresses the next line's first pixel: allowed only
+           uncovered (never written; its reads are dead except on the last
+           line, which keeps them) */
+        if (hi == w) {
+            compute_cvg(rdp, i, flip);
+            if (rdp->cvgbuf[w & 1023]) return 0;
+        }
+        pixels += (uint64_t)(hi - lo + 1);
+        if (draws) { /* dither_values per pixel: 1-cycle once per pixel, 2-cycle once more */
+            par_seeds[i] = seed;
+            int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
+            if (length >= 0) seed = rand_skip(seed, (uint64_t)draws * (uint64_t)(length + 1 + (cycle == 1)));
+        }
+        if (i < ylo) ylo = i;
+        yhi = i;
+    }
+    if (yhi < ylo || pixels < par_min_pixels || yhi == ylo) return 0;
+    par_seeded = draws != 0;
+    par_wskip = w;
+    par_lastrow = yhi;
+    uint64_t bpp = rdp->ci_size == 3 ? 4u : rdp->ci_size == 2 ? 2u : 1u;
+    uint64_t c0 = (uint64_t)rdp->ci_addr + (uint64_t)ylo * rdp->ci_width * bpp;
+    uint64_t c1 = (uint64_t)rdp->ci_addr + ((uint64_t)yhi + 1u) * rdp->ci_width * bpp;
+    if (c1 > 0x1000000u) return 0; /* would wrap */
+    if (((om >> 4) & 1u) || ((om >> 5) & 1u)) {
+        uint64_t z0 = (uint64_t)(rdp->z_addr & ~1u) + (uint64_t)ylo * rdp->ci_width * 2u;
+        uint64_t z1 = (uint64_t)(rdp->z_addr & ~1u) + ((uint64_t)yhi + 1u) * rdp->ci_width * 2u;
+        if (z1 > 0x1000000u || (z0 < c1 && c0 < z1)) return 0;
+    }
+    return 1;
+}
+
+static uint64_t par_count;
+uint64_t rdp_parallel_primitives(void) { return par_count; }
+static int par_render(Rdp *rdp, const Derivs *dv, int flip, unsigned cycle) {
+    if (par_n < 2 || !par_suitable(rdp, cycle, flip)) return 0;
+    par_count++;
+    if (!bldiv_ready) bldiv_init();
+    if (!par.snap && !(par.snap = malloc(sizeof(Rdp)))) return 0;
+    while (par.started < par_n - 1) {
+        unsigned k = par.started;
+        if (!par.w[k] && !(par.w[k] = malloc(sizeof(ParWorker)))) return 0;
+        pthread_t t;
+        if (pthread_create(&t, NULL, par_main, par.w[k]) != 0) return 0;
+        pthread_detach(t);
+        par.started++;
+    }
+    int32_t rowsn = rdp->span_y1 - rdp->span_y0 + 1;
+    int32_t chunk = rowsn / (int32_t)(4 * par_n);
+    if (chunk < 1) chunk = 1;
+    if (chunk > 8) chunk = 8;
+    memcpy(par.snap, rdp, offsetof(Rdp, span));
+    par.dv = dv; par.flip = flip; par.cycle = cycle; par.y1 = rdp->span_y1; par.chunk = chunk;
+    atomic_store(&par.next, rdp->span_y0);
+    atomic_store(&par.njoined, 0);
+    atomic_store(&par.open, 1);
+    atomic_fetch_add(&par.gen, 1);
+    if (atomic_load(&par.sleeping)) {
+        pthread_mutex_lock(&par.mu);
+        pthread_cond_broadcast(&par.cv);
+        pthread_mutex_unlock(&par.mu);
+    }
+    RowSrc mine = { 1, 0, rdp->span_y1, chunk, &par.next, INT32_MIN, par_seeded ? par_seeds : NULL, par_wskip, par_lastrow };
+    if (cycle == 0) render_1cycle(rdp, dv, flip, &mine);
+    else render_2cycle(rdp, dv, flip, &mine);
+    atomic_store(&par.open, 0); /* every scanline is taken */
+    while (atomic_load(&par.active)) { }
+    /* the state after the primitive: the copy that drew the last valid line */
+    int32_t best = mine.last_valid;
+    ParWorker *from = NULL;
+    unsigned nj = atomic_load(&par.njoined);
+    for (unsigned k = 0; k < nj; k++)
+        if (par.joined[k]->rows.last_valid > best) { best = par.joined[k]->rows.last_valid; from = par.joined[k]; }
+    if (from) memcpy(rdp, &from->r, offsetof(Rdp, span));
+    rdp->spans = rdp->span;
+    return 1;
+}
+
 static void draw_primitive(Rdp *rdp, const int32_t *e) {
     Derivs dv;
     walk_triangle(rdp, e, &dv);
@@ -1907,12 +2160,16 @@ static void draw_primitive(Rdp *rdp, const int32_t *e) {
     int flip = (int)(((uint32_t)e[0] >> 23) & 1u);
     rdp->prim_tile = ((uint32_t)e[0] >> 16) & 7u;
     rdp->max_level = ((uint32_t)e[0] >> 19) & 7u;
+    rdp->spans = rdp->span;
     if (cycle == 3 && rdp->ci_size != 0)
         render_fill(rdp, flip);
-    else if (cycle == 0)
-        render_1cycle(rdp, &dv, flip);
-    else if (cycle == 1)
-        render_2cycle(rdp, &dv, flip);
+    else if (cycle <= 1) {
+        if (!par_render(rdp, &dv, flip, cycle)) {
+            RowSrc rows = rows_all(rdp);
+            if (cycle == 0) render_1cycle(rdp, &dv, flip, &rows);
+            else render_2cycle(rdp, &dv, flip, &rows);
+        }
+    }
     else if (cycle == 2 && rdp->ci_size != 3)
         render_copy(rdp, &dv, flip);
     else
