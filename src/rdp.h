@@ -16,6 +16,8 @@
  * cycles, no clamping between combiner cycles), with the pipeline overlap
  * behind the wiki's 2-cycle bugs (memory color from the previous pixel;
  * shade alpha and the alpha compare value from the next pixel).
+ * Step 3d-1: texture loading into TMEM (SET_TEXTURE_IMAGE, SET_TILE,
+ * SET_TILE_SIZE, LOAD_BLOCK, LOAD_TILE, LOAD_TLUT); sampling comes later.
  * Every other drawing command, cycle type and feature (textures, Z, COPY,
  * 4/8-bit color images in 1/2-cycle) is parsed and counted in
  * not_drawn, not drawn yet (later steps); for triangles the edge walker still
@@ -66,10 +68,18 @@ typedef struct RdpSpan {
     int32_t lx, rx;
     int32_t unscrx;           /* major edge x before scissoring (integer) */
     int32_t r, g, b, a, z;    /* shade/depth at the span's start (s15.16 etc.) */
+    int32_t s, t;             /* texture coordinates at the span's start */
     int valid;
     int32_t majorx[4], minorx[4];
     int invalid[4];
 } RdpSpan;
+
+/* Tile descriptor (wiki "Set Tile", "Set Tile Size") */
+typedef struct RdpTile {
+    unsigned format, size, line, tmem, palette; /* line, tmem in 64-bit TMEM words */
+    unsigned ct, mt, mask_t, shift_t, cs, ms, mask_s, shift_s;
+    uint32_t sl, tl, sh, th; /* u10.2 (Load Block: sl, tl, sh, dxt) */
+} RdpTile;
 
 typedef struct RdpColor {
     int32_t r, g, b, a;
@@ -100,6 +110,11 @@ typedef struct Rdp {
     uint32_t prim_lod_frac, prim_min_level;
     uint32_t prim_z, prim_dz;         /* SET_PRIM_DEPTH */
     uint64_t combine;                 /* SET_COMBINE_MODE word */
+    unsigned ti_format, ti_size;      /* SET_TEXTURE_IMAGE */
+    uint32_t ti_width, ti_addr;
+    RdpTile tile[8];
+    uint8_t tmem[0x1000];             /* TMEM, big-endian bytes; 0x800+ is the upper half */
+    uint64_t load_crash;              /* loads the hardware can't do (pipeline crash, NOT FROM THE WIKI) */
     int32_t key_width[3], key_center[3], key_scale[3]; /* SET_KEY_R/GB: r, g, b */
     int32_t k4, k5;                   /* SET_CONVERT (9 bits each) */
     /* Pipeline state that carries from pixel to pixel (hardware: COMBINED

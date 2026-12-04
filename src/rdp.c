@@ -941,6 +941,161 @@ static void rect_primitive(Rdp *rdp, uint64_t w) {
     draw_primitive(rdp, e);
 }
 
+/* ---- texture loading (step 3d-1) ------------------------------------------
+ * Wiki: the commands' fields; Load Block loads lower_right.s - upper_left.s
+ * (+1) texels, at most 2048 ("loads configured to read more than 2048
+ * texels will fail resulting in nothing being written"); one 64-bit TMEM
+ * word per step, a u1.11 counter adding dxt per word deciding odd lines,
+ * whose 32-bit halves are swapped; Load Tile maps the upper-left texel to
+ * the tile's TMEM address, rows `line` words apart, padded; Load TLUT
+ * quadruples each 16-bit entry; loads wrap at the end of TMEM; upper_left
+ * offsets the RDRAM address. The exact walk (which texels per word, 32-bit
+ * RGBA split into the two TMEM halves, YUV split, the crash cases) follows
+ * angrylion (rdp/tex.c loading_pipeline, edgewalker_for_loads; rdp/tmem.c
+ * get_tmem_idx).
+ */
+static uint32_t rdram_word(const Rdp *rdp, uint32_t idx) { /* 32-bit index */
+    idx &= 0xFFFFFFu >> 2;
+    uint32_t a = idx * 4;
+    if (a + 4 > rdp->bus->rdram_size) return 0;
+    const uint8_t *m = rdp->bus->rdram + a;
+    return (uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
+}
+static void tmem16_wr(Rdp *rdp, uint32_t h, uint16_t v) {
+    h &= 0x7FF;
+    rdp->tmem[2 * h] = (uint8_t)(v >> 8);
+    rdp->tmem[2 * h + 1] = (uint8_t)v;
+}
+static uint32_t sort_idx(const uint32_t ix[4], uint32_t bank) {
+    for (int i = 0; i < 4; i++)
+        if ((ix[i] & 3u) == bank) return ix[i] & 0x3FFu;
+    return 0;
+}
+
+static void load_pipeline(Rdp *rdp, int32_t start, int32_t end, unsigned tn, int coord_quad, int ltlut, int32_t dsinc, int32_t dtinc) {
+    const RdpTile *tile = &rdp->tile[tn];
+    if (end > start && ltlut) { rdp->load_crash++; return; }
+    int fmt = tile->format == 1 ? 0 : (tile->format == 0 && tile->size == 3) ? 1 : 2; /* YUV, RGBA32, other */
+    int32_t tiadvance, spanadvance;
+    switch (rdp->ti_size) {
+    case 0: rdp->load_crash++; return; /* 4-bit texture image */
+    case 1: tiadvance = 8; spanadvance = 8; break;
+    case 2: tiadvance = ltlut ? 2 : 8; spanadvance = ltlut ? 1 : 4; break;
+    default: tiadvance = 8; spanadvance = 2; break;
+    }
+    for (int32_t i = start; i <= end; i++) {
+        if (i < 0 || i >= RDP_SPANS) continue;
+        const RdpSpan *sp = &rdp->span[i];
+        int32_t s = sp->s, t = sp->t;
+        uint32_t tiptr = rdp->ti_addr + (((rdp->ti_width * (uint32_t)i + (uint32_t)sp->unscrx) << rdp->ti_size) >> 1);
+        int32_t length = (sp->lx - sp->unscrx + 1) & 0xFFF;
+        for (int32_t j = 0; j < length; j += spanadvance) {
+            /* tile-relative coordinates (angrylion tc_pipeline_load) */
+            int32_t ss = (int16_t)(uint16_t)((s >> 16) & 0xFFFF), st = (int16_t)(uint16_t)((t >> 16) & 0xFFFF);
+            ss -= (int32_t)(tile->sl << 3); st -= (int32_t)(tile->tl << 3);
+            ss >>= coord_quad ? 3 : 5; st >>= coord_quad ? 3 : 5;
+            int dswap = st & 1;
+            /* TMEM indices (angrylion get_tmem_idx) */
+            uint32_t tbase = ((tile->line * (uint32_t)st) & 0x1FFu) + tile->tmem;
+            int32_t ssh = (tile->size == 1 || tile->format == 1) ? ss >> 1 : tile->size >= 2 ? ss : ss >> 2;
+            uint32_t sshorts = (uint32_t)ssh & 0x7FFu;
+            int bit3fl = ((sshorts & 2u) != 0) ^ (st & 1);
+            uint32_t ta = ((tbase << 2) + sshorts) & 0x7FDu;
+            uint32_t ix[4] = { ta, (ta + 1) & 0x7FFu, (ta + 2) & 0x7FFu, (ta + 3) & 0x7FFu };
+            int hibit = (ta & 0x400u) != 0;
+            if (st & 1)
+                for (int k = 0; k < 4; k++) ix[k] ^= 2;
+            uint32_t idx[4] = { sort_idx(ix, 0), sort_idx(ix, 1), sort_idx(ix, 2), sort_idx(ix, 3) };
+            /* 8 bytes from RDRAM at tiptr (any alignment); TLUT: one 16-bit entry, four times */
+            uint32_t r32 = (tiptr >> 2) & ~1u;
+            uint32_t rv[4] = { rdram_word(rdp, r32), rdram_word(rdp, r32 + 1), rdram_word(rdp, r32 + 2), rdram_word(rdp, r32 + 3) };
+            uint64_t q;
+            unsigned off = tiptr & 7u, w0 = off >> 2;
+            if (ltlut && !(off & 1u)) {
+                uint64_t e = (off & 2u) ? (rv[w0] & 0xFFFFu) : (rv[w0] >> 16);
+                q = e << 48 | e << 32 | e << 16 | e;
+            } else {
+                unsigned b = off & 3u;
+                uint64_t hi = (uint64_t)rv[w0] << 32 | rv[w0 + 1];
+                q = b ? (hi << (8 * b)) | (rv[w0 + 2] >> (32 - 8 * b)) : hi;
+            }
+            if (fmt == 0 || fmt == 1) {
+                uint32_t a0, a1;
+                if (fmt == 0) { /* YUV: even bytes to the lower half, odd bytes to the upper */
+                    a0 = (uint32_t)(((q >> 56) & 0xFF) << 24 | ((q >> 40) & 0xFF) << 16 | ((q >> 24) & 0xFF) << 8 | ((q >> 8) & 0xFF));
+                    a1 = (uint32_t)(((q >> 48) & 0xFF) << 24 | ((q >> 32) & 0xFF) << 16 | ((q >> 16) & 0xFF) << 8 | (q & 0xFF));
+                } else {        /* RGBA32: RG halves to the lower half, BA to the upper */
+                    a0 = (uint32_t)((q >> 48) << 16 | ((q >> 16) & 0xFFFF));
+                    a1 = (uint32_t)(((q >> 32) & 0xFFFF) << 16 | (q & 0xFFFF));
+                }
+                uint32_t x0 = bit3fl ? idx[2] : idx[0], x1 = bit3fl ? idx[3] : idx[1];
+                tmem16_wr(rdp, x0, (uint16_t)(a0 >> 16)); tmem16_wr(rdp, x1, (uint16_t)a0);
+                tmem16_wr(rdp, x0 | 0x400u, (uint16_t)(a1 >> 16)); tmem16_wr(rdp, x1 | 0x400u, (uint16_t)a1);
+            } else {
+                uint32_t hb = hibit ? 0x400u : 0;
+                uint16_t h[4] = { (uint16_t)(q >> 48), (uint16_t)(q >> 32), (uint16_t)(q >> 16), (uint16_t)q };
+                if (dswap) { uint16_t a = h[0], b = h[1]; h[0] = h[2]; h[1] = h[3]; h[2] = a; h[3] = b; }
+                for (int k = 0; k < 4; k++) tmem16_wr(rdp, idx[k] | hb, h[k]);
+            }
+            s = (int32_t)(((uint32_t)s + (uint32_t)dsinc) & ~0x1Fu); /* wraps (angrylion's int arithmetic) */
+            t = (int32_t)(((uint32_t)t + (uint32_t)dtinc) & ~0x1Fu);
+            tiptr += (uint32_t)tiadvance;
+        }
+    }
+}
+
+/* The walk over a load's lines (angrylion edgewalker_for_loads): a
+   left-major "rectangle" from x = xh..xm, lines yh..yl (quarter lines),
+   spans with s, t at each line's start */
+static void load_walk(Rdp *rdp, unsigned tn, int32_t yl, int32_t yh, int32_t xh, int32_t xm,
+                      int32_t s, int32_t t, int32_t dsdx, int32_t dtdx, int32_t dtde, int coord_quad, int ltlut) {
+    int32_t xright = xh & ~1, xleft = xm & ~1;
+    int32_t maxxmx = 0, minxhx = 0;
+    int32_t xend = xright >> 16;
+    for (int32_t k = yh & ~3; k <= (yl | 3); k++) {
+        int spix = k & 3;
+        if (!(k & ~0xFFF)) {
+            int32_t j = k >> 2;
+            int valid_y = !(k < yh || k >= yl);
+            if (spix == 0) { maxxmx = 0; minxhx = 0xFFF; }
+            int32_t xrsc = (xright >> 13) & 0x7FFE, xlsc = (xleft >> 13) & 0x7FFE;
+            if (valid_y) {
+                if (((xlsc >> 3) & 0xFFF) > maxxmx) maxxmx = (xlsc >> 3) & 0xFFF;
+                if (((xrsc >> 3) & 0xFFF) < minxhx) minxhx = (xrsc >> 3) & 0xFFF;
+            }
+            if (j < RDP_SPANS) {
+                if (spix == 0) { rdp->span[j].unscrx = xend; rdp->span[j].s = s & ~0x3FF; rdp->span[j].t = t & ~0x3FF; }
+                if (spix == 3) { rdp->span[j].lx = maxxmx; rdp->span[j].rx = minxhx; }
+            }
+        }
+        if (spix == 3) t = (int32_t)((uint32_t)t + (uint32_t)dtde);
+    }
+    load_pipeline(rdp, yh >> 2, yl >> 2, tn, coord_quad, ltlut, dsdx & ~0x1F, dtdx & ~0x1F);
+}
+
+static void set_tile_size(RdpTile *tl, uint64_t w) {
+    tl->sl = (uint32_t)(w >> 44) & 0xFFFu; tl->tl = (uint32_t)(w >> 32) & 0xFFFu;
+    tl->sh = (uint32_t)(w >> 12) & 0xFFFu; tl->th = (uint32_t)w & 0xFFFu;
+}
+static void load_block(Rdp *rdp, uint64_t w) {
+    unsigned tn = (unsigned)(w >> 24) & 7u;
+    set_tile_size(&rdp->tile[tn], w); /* wiki: sets the tile size to (sl, tl, sh, dxt) */
+    int32_t sl = (int32_t)rdp->tile[tn].sl, tl = (int32_t)rdp->tile[tn].tl, sh = (int32_t)rdp->tile[tn].sh;
+    int32_t dxt = (int32_t)rdp->tile[tn].th;
+    if (sh - sl + 1 > 2048) return; /* wiki: more than 2048 texels: nothing written */
+    int32_t tlc = tl & 0x3FF;
+    load_walk(rdp, tn, (tlc << 2) | 3, tlc << 2, sl << 16, sh << 16, (sl << 3) << 16, (tl << 3) << 16,
+              (int32_t)((0x80u >> rdp->ti_size) << 16), dxt << 8, 0x20 << 16, 1, 0);
+}
+static void load_tile_tlut(Rdp *rdp, uint64_t w, int ltlut) {
+    unsigned tn = (unsigned)(w >> 24) & 7u;
+    set_tile_size(&rdp->tile[tn], w); /* wiki: both update the tile size */
+    int32_t sl = (int32_t)rdp->tile[tn].sl, tl = (int32_t)rdp->tile[tn].tl, sh = (int32_t)rdp->tile[tn].sh;
+    int32_t th = (int32_t)rdp->tile[tn].th;
+    load_walk(rdp, tn, th | 3, tl, (sl >> 2) << 16 | (sl & 3) << 14, (sh >> 2) << 16 | (sh & 3) << 14,
+              (sl << 3) << 16, (tl << 3) << 16, (int32_t)((0x200u >> rdp->ti_size) << 16), 0, 0x20 << 16, ltlut, ltlut);
+}
+
 static void execute(Rdp *rdp) {
     uint64_t w = rdp->cmd[0];
     unsigned id = (unsigned)(w >> 56) & 0x3Fu;
@@ -999,6 +1154,27 @@ static void execute(Rdp *rdp) {
     case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
         triangle(rdp);
         break;
+    case 0x3D: /* SET_TEXTURE_IMAGE (wiki) */
+        rdp->ti_format = (unsigned)(w >> 53) & 7u;
+        rdp->ti_size = (unsigned)(w >> 51) & 3u;
+        rdp->ti_width = ((uint32_t)(w >> 32) & 0x3FFu) + 1u;
+        rdp->ti_addr = (uint32_t)w & 0xFFFFFFu;
+        break;
+    case 0x35: { /* SET_TILE (wiki) */
+        RdpTile *t = &rdp->tile[(w >> 24) & 7u];
+        t->format = (unsigned)(w >> 53) & 7u; t->size = (unsigned)(w >> 51) & 3u;
+        t->line = (unsigned)(w >> 41) & 0x1FFu; t->tmem = (unsigned)(w >> 32) & 0x1FFu;
+        t->palette = (unsigned)(w >> 20) & 0xFu;
+        t->ct = (unsigned)(w >> 19) & 1u; t->mt = (unsigned)(w >> 18) & 1u;
+        t->mask_t = (unsigned)(w >> 14) & 0xFu; t->shift_t = (unsigned)(w >> 10) & 0xFu;
+        t->cs = (unsigned)(w >> 9) & 1u; t->ms = (unsigned)(w >> 8) & 1u;
+        t->mask_s = (unsigned)(w >> 4) & 0xFu; t->shift_s = (unsigned)w & 0xFu;
+        break;
+    }
+    case 0x32: set_tile_size(&rdp->tile[(w >> 24) & 7u], w); break; /* SET_TILE_SIZE */
+    case 0x33: load_block(rdp, w); break;
+    case 0x34: load_tile_tlut(rdp, w, 0); break;
+    case 0x30: load_tile_tlut(rdp, w, 1); break;
     case 0x24: case 0x25:
         rdp->not_drawn++; /* triangles, texture rectangles: later steps */
         break;

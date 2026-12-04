@@ -1061,3 +1061,58 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,430,393 checks, 0 failures.
 - nemu64-test: 46, unchanged (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3d-1: texture loading into TMEM (2026-12-03)
+
+**Commands:** SET_TEXTURE_IMAGE, SET_TILE, SET_TILE_SIZE, LOAD_BLOCK, LOAD_TILE, LOAD_TLUT. There is no sampling yet. TMEM (4 KB, big-endian) and the 8 tile descriptors are in Rdp.
+
+**From the wiki:**
+- All field layouts.
+- Load Tile:
+  - the upper-left texel goes to the tile's TMEM address, and rows are `line` words apart, padded to whole words;
+  - odd rows' 32-bit halves are swapped;
+  - it updates the tile size.
+- Load Block:
+  - loads sh − sl + 1 texels word after word;
+  - a u1.11 counter adds dxt per word and decides the odd (swapped) words;
+  - more than 2048 texels writes nothing;
+  - it sets the tile size to (sl, tl, sh, dxt).
+- Load TLUT quadruples each 16-bit entry and also sets the tile size.
+- upper_left offsets the RDRAM address.
+- Loads wrap at the end of TMEM.
+
+**Exact walk from angrylion** (tex.c loading_pipeline / edgewalker_for_loads, tmem.c get_tmem_idx).
+
+**NOT FROM THE WIKI:**
+- RGBA32 splits RG into the lower TMEM half and BA into the upper. This matches the programming manual's description.
+- YUV splits each texel's bytes into the two halves.
+- A 32-bit tile that isn't RGBA (unofficial) loads unsplit, with word 2j+1 overwriting word 2j. No source covers this; it's pinned as angrylion.
+- Load Tile pad texels are the next RDRAM texels.
+- A 4-bit texture image, or a TLUT spanning more than one line, "crashes" the pipeline. Nothing is written, and it's counted in load_crash.
+- RDRAM reads past the end return 0.
+- The 2048-texel limit counts sh − sl + 1, as libultra's lrs = texels − 1 implies; the wiki's "more than 2048 texels" doesn't say which way it counts.
+- Angrylion itself has no 2048 limit; the wiki (hardware) wins here.
+
+**Sanitizer find in the port:** angrylion's s/t accumulators rely on signed int overflow wrapping. That is UB in C and was flagged; they now use wrapping unsigned arithmetic.
+
+**Tests (8 suites):**
+- Fields on 200 random words.
+- Load Tile 8/16-bit: 600 random loads, with fractional coordinates, all tile numbers, wrap, and every byte outside the expected writes checked untouched.
+- The RGBA32/YUV splits: 400 loads.
+- Load Block 8/16/32-bit: 600 loads, exact and imprecise dxt, the whole TMEM compared.
+- The 2048 limit at 2047–2050.
+- TLUT: 300 loads, plus the multi-line crash.
+- The 4-bit crash and the read past the end of RDRAM.
+- Non-RGBA 32-bit.
+
+**Test mistakes caught along the way** (mine):
+- The 32-bit Load Block model ignored that later words can land on earlier ones. It now builds the expected TMEM in load order.
+- A guessed check-count threshold was replaced with the measured count (59088 → > 50000).
+- The first non-RGBA32 expectation assumed a linear layout.
+
+**Mutation check:** 29 mutants. 28 are caught, after one added test. 1 is equivalent: dropping the ^2 index flip on odd rows. Reachable loads always start index groups on a multiple of 4, so angrylion's bank sort undoes the flip and the swap comes only from the data swap, which is tested.
+
+**Results:**
+- Unit tests: 4,444,416 checks, 0 failures.
+- nemu64-test: 46, unchanged (cache only).
+- Dillon's: 26 of 26.

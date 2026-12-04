@@ -1612,6 +1612,306 @@ static void test_rdp_2cycle_mutation_gaps(void) {
     CHECK_EQ(distinct > 4, 1);
 }
 
+/* ---- step 3d-1: texture loading -------------------------------------------- */
+
+enum { TEX = 0x4000 };
+static uint64_t c_teximg(unsigned fmt, unsigned size, uint32_t width, uint32_t addr) {
+    return 0x3Dull << 56 | (uint64_t)fmt << 53 | (uint64_t)size << 51 | (uint64_t)((width - 1) & 0x3FFu) << 32 | (addr & 0xFFFFFFu);
+}
+static uint64_t c_settile(unsigned fmt, unsigned size, unsigned line, unsigned tmem, unsigned tile, unsigned pal) {
+    return 0x35ull << 56 | (uint64_t)fmt << 53 | (uint64_t)size << 51 | (uint64_t)(line & 0x1FFu) << 41 |
+           (uint64_t)(tmem & 0x1FFu) << 32 | (uint64_t)tile << 24 | (uint64_t)pal << 20;
+}
+/* LOAD_TLUT (0x30), SET_TILE_SIZE (0x32), LOAD_BLOCK (0x33), LOAD_TILE (0x34) */
+static uint64_t c_tilecmd(unsigned id, uint32_t sl, uint32_t tl, uint32_t sh, uint32_t th, unsigned tile) {
+    return (uint64_t)id << 56 | (uint64_t)(sl & 0xFFFu) << 44 | (uint64_t)(tl & 0xFFFu) << 32 | (uint64_t)tile << 24 |
+           (uint64_t)(sh & 0xFFFu) << 12 | (th & 0xFFFu);
+}
+/* Run commands (RAM keeps its texture data), TMEM first filled with 0xA5 */
+static void tex_run(const uint64_t *cmds, unsigned n) {
+    irqs = 0;
+    memset(rdp.tmem, 0xA5, sizeof rdp.tmem);
+    uint32_t a = 0x100;
+    for (unsigned i = 0; i < n; i++, a += 8) put64(ram, a, cmds[i]);
+    put64(ram, a, SYNC_FULL); a += 8;
+    run_list(0x100, a);
+    CHECK_EQ(irqs, 1);
+}
+static uint16_t tm16(uint32_t h) { h &= 0x7FF; return (uint16_t)(rdp.tmem[2 * h] << 8 | rdp.tmem[2 * h + 1]); }
+static void tex_fill(void) {
+    reset();
+    for (unsigned i = 0; i < 0x8000; i++) ram[TEX + i] = (uint8_t)rnd(256);
+}
+/* TMEM bytes written (1) or not (0) as expected: every byte either marked
+   or still 0xA5-filled (a byte the model marks may hold 0xA5 by chance;
+   unmarked bytes must all still be 0xA5) */
+static unsigned tmem_untouched_bad(const uint8_t *mark) {
+    unsigned bad = 0;
+    for (unsigned i = 0; i < 0x1000; i++) bad += !mark[i] && rdp.tmem[i] != 0xA5;
+    return bad;
+}
+
+/* SET_TILE, SET_TILE_SIZE, SET_TEXTURE_IMAGE fields (wiki) */
+static void test_rdp_tile_fields(void) {
+    for (unsigned t = 0; t < 200; t++) {
+        uint64_t w = (0x35ull << 56) | ((uint64_t)rnd(0x10000) << 40 | (uint64_t)rnd(0x10000) << 24 | (uint64_t)rnd(0x10000) << 8 | rnd(256));
+        w &= ~(0xFFull << 24 & 0xF8ull << 24); /* bits 31:27 reserved */
+        uint64_t sz = c_tilecmd(0x32, rnd(0x1000), rnd(0x1000), rnd(0x1000), rnd(0x1000), (unsigned)(w >> 24) & 7u);
+        uint64_t ti = (0x3Dull << 56) | (uint64_t)rnd(0x100) << 48 | (uint64_t)rnd(0x10000) << 32 | (uint64_t)rnd(0x10000) << 16 | rnd(0x10000);
+        reset();
+        tex_run((uint64_t[3]){ w, sz, ti }, 3);
+        const RdpTile *tl = &rdp.tile[(w >> 24) & 7u];
+        CHECK_EQ(tl->format, (w >> 53) & 7u); CHECK_EQ(tl->size, (w >> 51) & 3u);
+        CHECK_EQ(tl->line, (w >> 41) & 0x1FFu); CHECK_EQ(tl->tmem, (w >> 32) & 0x1FFu);
+        CHECK_EQ(tl->palette, (w >> 20) & 0xFu);
+        CHECK_EQ(tl->ct, (w >> 19) & 1u); CHECK_EQ(tl->mt, (w >> 18) & 1u);
+        CHECK_EQ(tl->mask_t, (w >> 14) & 0xFu); CHECK_EQ(tl->shift_t, (w >> 10) & 0xFu);
+        CHECK_EQ(tl->cs, (w >> 9) & 1u); CHECK_EQ(tl->ms, (w >> 8) & 1u);
+        CHECK_EQ(tl->mask_s, (w >> 4) & 0xFu); CHECK_EQ(tl->shift_s, w & 0xFu);
+        CHECK_EQ(tl->sl, (sz >> 44) & 0xFFFu); CHECK_EQ(tl->tl, (sz >> 32) & 0xFFFu);
+        CHECK_EQ(tl->sh, (sz >> 12) & 0xFFFu); CHECK_EQ(tl->th, sz & 0xFFFu);
+        CHECK_EQ(rdp.ti_format, (ti >> 53) & 7u); CHECK_EQ(rdp.ti_size, (ti >> 51) & 3u);
+        CHECK_EQ(rdp.ti_width, ((ti >> 32) & 0x3FFu) + 1); CHECK_EQ(rdp.ti_addr, ti & 0xFFFFFFu);
+    }
+}
+
+/* Load Tile (wiki): the RDRAM rectangle sl..sh x tl..th (u10.2, integer
+   texels), rows of width ti_width, goes to TMEM with the upper-left texel at
+   the tile's address and rows `line` 64-bit words apart, each row padded to
+   whole words; odd rows have their 32-bit halves swapped (wiki, Load
+   Block: "odd lines must have their 32-bit words swapped"; Load Tile does
+   it itself); TMEM wraps. 4-, 8- and 16-bit tiles share this layout
+   (texels packed in bytes). The pad texels are RDRAM's next texels
+   (angrylion: whole words are read). Fractional coordinates use the
+   integer texel. Also sets the tile size (wiki). */
+static void test_rdp_load_tile(void) {
+    static uint8_t mark[0x1000];
+    unsigned checked = 0, odd_rows = 0;
+    for (unsigned t = 0; t < 600; t++) {
+        unsigned size = 1 + (t % 2);          /* 8- or 16-bit */
+        unsigned bpt = size == 1 ? 1 : 2, tpw = 8 / bpt;
+        uint32_t W = 1 + rnd(60), w = 1 + rnd(24), h = 1 + rnd(8);
+        uint32_t sl = rnd(40), tl = rnd(8);
+        uint32_t padw = (w + tpw - 1) / tpw;
+        unsigned line = padw + rnd(3), tm = rnd(0x200), tn = rnd(8);
+        uint32_t slq = sl << 2 | rnd(4), tlq = tl << 2 | rnd(3), shq = (sl + w - 1) << 2 | rnd(4), thq = (tl + h - 1) << 2 | rnd(4);
+        tex_fill();
+        uint64_t c[3] = { c_teximg(0, size, W, TEX), c_settile(size == 1 ? 4 : 0, size, line, tm, tn, 0), c_tilecmd(0x34, slq, tlq, shq, thq, tn) };
+        tex_run(c, 3);
+        memset(mark, 0, sizeof mark);
+        unsigned bad = 0;
+        for (uint32_t r = 0; r < h; r++)
+            for (uint32_t k = 0; k < padw * tpw; k++) {
+                uint32_t src = TEX + ((tl + r) * W + sl + k) * bpt;
+                for (unsigned b = 0; b < bpt; b++) {
+                    uint32_t pos = ((tm * 8 + r * line * 8 + k * bpt + b) & 0xFFFu) ^ ((r & 1) ? 4u : 0u);
+                    mark[pos] = 1;
+                    bad += rdp.tmem[pos] != ram[src + b];
+                    checked++;
+                }
+            }
+        odd_rows += h > 1;
+        bad += tmem_untouched_bad(mark);
+        if (bad) printf("    load_tile %u: size %u W %u sl %u tl %u w %u h %u line %u tmem %u: %u bad\n", t, size, W, sl, tl, w, h, line, tm, bad);
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(rdp.tile[tn].sl, slq); CHECK_EQ(rdp.tile[tn].tl, tlq);
+        CHECK_EQ(rdp.tile[tn].sh, shq); CHECK_EQ(rdp.tile[tn].th, thq);
+        CHECK_EQ(rdp.load_crash, 0);
+    }
+    CHECK_EQ(checked > 50000, 1); /* measured 59088 */
+    CHECK_EQ(odd_rows > 400, 1);
+}
+
+/* 32-bit RGBA and YUV tiles (NOT FROM THE WIKI: the wiki only says
+   "32-bit texels have a different TMEM layout"; angrylion, matching the
+   programming manual's split): a 32-bit texel's first halfword (R, G) goes
+   to the lower TMEM half, its second (B, A) to the same place in the upper
+   half (+ 0x800 bytes); positions are one halfword per texel from the
+   tile's address, rows line words apart, odd rows swapped by 2 halfwords,
+   wrapping within each half. YUV (16-bit texels): the first byte of each
+   texel to the lower half, the second to the upper, one byte per texel,
+   odd rows swapped by 4 bytes. */
+static void test_rdp_load_tile_split(void) {
+    static uint8_t mark[0x1000];
+    for (unsigned t = 0; t < 400; t++) {
+        unsigned yuv = t % 2;
+        uint32_t W = 1 + rnd(40), w = 1 + rnd(16), h = 1 + rnd(6), sl = rnd(20), tl = rnd(6);
+        unsigned tpw = yuv ? 4 : 2; /* texels per 64-bit RDRAM word */
+        uint32_t padw = (w + tpw - 1) / tpw;
+        unsigned line = padw + rnd(3), tm = rnd(0x200), tn = rnd(8);
+        tex_fill();
+        uint64_t c[3] = { c_teximg(yuv, yuv ? 2 : 3, W, TEX), c_settile(yuv, yuv ? 2 : 3, line, tm, tn, 0),
+                          c_tilecmd(0x34, sl << 2, tl << 2, (sl + w - 1) << 2, (tl + h - 1) << 2, tn) };
+        tex_run(c, 3);
+        memset(mark, 0, sizeof mark);
+        unsigned bad = 0;
+        for (uint32_t r = 0; r < h; r++)
+            for (uint32_t k = 0; k < padw * tpw; k++) {
+                if (!yuv) {
+                    uint32_t src = TEX + ((tl + r) * W + sl + k) * 4;
+                    uint32_t hpos = ((tm * 4 + r * line * 4 + k) & 0x3FFu) ^ ((r & 1) ? 2u : 0u);
+                    for (unsigned b = 0; b < 2; b++) {
+                        mark[2 * hpos + b] = mark[0x800 + 2 * hpos + b] = 1;
+                        bad += rdp.tmem[2 * hpos + b] != ram[src + b];
+                        bad += rdp.tmem[0x800 + 2 * hpos + b] != ram[src + 2 + b];
+                    }
+                } else {
+                    uint32_t src = TEX + ((tl + r) * W + sl + k) * 2;
+                    uint32_t pos = ((tm * 8 + r * line * 8 + k) & 0x7FFu) ^ ((r & 1) ? 4u : 0u);
+                    mark[pos] = mark[0x800 + pos] = 1;
+                    bad += rdp.tmem[pos] != ram[src];
+                    bad += rdp.tmem[0x800 + pos] != ram[src + 1];
+                }
+            }
+        bad += tmem_untouched_bad(mark);
+        if (bad) printf("    load_tile_split %u: yuv %u W %u sl %u tl %u w %u h %u line %u tmem %u: %u bad\n", t, yuv, W, sl, tl, w, h, line, tm, bad);
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Load Block (wiki): sh - sl + 1 texels (u12.0) from RDRAM at the texture
+   image + (tl * width + sl) texels, one 64-bit word after another from the
+   tile's TMEM address (tile line 0, as for loading); a u1.11 counter adds
+   dxt per word and the word belongs to an odd line - its 32-bit halves
+   swapped - when the counter's integer part is odd (word m: (m * dxt) >>
+   11). dxt values include exact ones (2048 / words per line) and imprecise
+   ones. 8-, 16- and 32-bit (32-bit split as test_rdp_load_tile_split).
+   The whole TMEM is compared (unwritten bytes keep their fill). */
+static void test_rdp_load_block(void) {
+    static uint8_t mark[0x1000];
+    unsigned odd_words = 0;
+    for (unsigned t = 0; t < 600; t++) {
+        unsigned size = 1 + (t % 3), bpt = 1u << (size - 1);
+        uint32_t n = 1 + rnd(t % 5 == 0 ? 2048 : 300), W = 1 + rnd(200), sl = rnd(64), tl = rnd(4);
+        uint32_t words = (n * bpt + 7) / 8;
+        uint32_t wpl = 1 + rnd(8), dxt = (t % 4 == 0) ? rnd(0x1000) : (2048 + wpl - 1) / wpl;
+        unsigned tm = rnd(0x200), tn = rnd(8);
+        if (size == 3) tm &= 0xFF;
+        tex_fill();
+        uint64_t c[3] = { c_teximg(0, size, W, TEX), c_settile(size == 1 ? 4 : 0, size, 0, tm, tn, 0), c_tilecmd(0x33, sl, tl, sl + n - 1, dxt, tn) };
+        tex_run(c, 3);
+        /* expected TMEM, words written in order (a later word may land on
+           an earlier one: 32-bit words fill half a TMEM word per half, so
+           odd/even alternation can collide) */
+        memset(mark, 0xA5, sizeof mark);
+        uint32_t base = TEX + (tl * W + sl) * bpt;
+        for (uint32_t m = 0; m < words; m++) {
+            int odd = ((m * dxt) >> 11) & 1;
+            odd_words += (unsigned)odd;
+            for (unsigned b = 0; b < 8; b++) {
+                uint32_t src = base + 8 * m + b, pos;
+                if (size != 3)
+                    pos = ((tm * 8 + 8 * m + b) & 0xFFFu) ^ (odd ? 4u : 0u);
+                else { /* texel 2m + b / 4, halfword (b / 2) & 1 */
+                    uint32_t k = 2 * m + b / 4;
+                    uint32_t hpos = ((tm * 4 + k) & 0x3FFu) ^ (odd ? 2u : 0u);
+                    pos = ((b & 2u) ? 0x800u : 0) + 2 * hpos + (b & 1u);
+                }
+                mark[pos] = ram[src];
+            }
+        }
+        unsigned bad = 0;
+        for (unsigned i = 0; i < 0x1000; i++) bad += rdp.tmem[i] != mark[i];
+        if (bad) printf("    load_block %u: size %u n %u sl %u tl %u dxt %u tmem %u: %u bad\n", t, size, n, sl, tl, dxt, tm, bad);
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(rdp.tile[tn].sl, sl); CHECK_EQ(rdp.tile[tn].tl, tl);
+        CHECK_EQ(rdp.tile[tn].sh, sl + n - 1); CHECK_EQ(rdp.tile[tn].th, dxt); /* wiki: (sl, tl, sh, dxt) */
+    }
+    CHECK_EQ(odd_words > 1000, 1);
+}
+
+/* Wiki: "loads configured to read more than 2048 texels will fail
+   resulting in nothing being written into TMEM" (count sh - sl + 1, as
+   libultra's lrs = texels - 1): 2048 loads, 2049 writes nothing; the tile
+   size is still set. */
+static void test_rdp_load_block_limit(void) {
+    for (unsigned n = 2047; n <= 2050; n++) {
+        tex_fill();
+        uint64_t c[3] = { c_teximg(0, 1, 1, TEX), c_settile(4, 1, 0, 0, 2, 0), c_tilecmd(0x33, 0, 0, n - 1, 0, 2) };
+        tex_run(c, 3);
+        unsigned changed = 0;
+        for (unsigned i = 0; i < 0x1000; i++) changed += rdp.tmem[i] != 0xA5;
+        CHECK_EQ(changed > 1000, n <= 2048);
+        CHECK_EQ(changed == 0, n > 2048);
+        CHECK_EQ(rdp.tile[2].sh, n - 1);
+    }
+}
+
+/* Load TLUT (wiki): each 16-bit entry quadrupled into one 64-bit TMEM word,
+   entries from the texture image at (tl * width + sl), the tile 4-bit CI
+   in the upper half; a 256-entry TLUT fills 0x800 bytes. Also sets the
+   tile size. A TLUT of more than one line hangs the pipeline (angrylion,
+   NOT FROM THE WIKI): nothing written, counted in load_crash. */
+static void test_rdp_load_tlut(void) {
+    static uint8_t mark[0x1000];
+    for (unsigned t = 0; t < 300; t++) {
+        uint32_t n = 1 + rnd(t % 3 ? 16 : 256), sl = rnd(100), tl = rnd(4), W = 100 + rnd(100);
+        unsigned tm = 0x100 + rnd(0x100), tn = rnd(8);
+        tex_fill();
+        uint64_t c[3] = { c_teximg(0, 2, W, TEX), c_settile(2, 0, 0, tm, tn, 0), c_tilecmd(0x30, sl << 2, tl << 2, (sl + n - 1) << 2, tl << 2, tn) };
+        tex_run(c, 3);
+        memset(mark, 0, sizeof mark);
+        unsigned bad = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            uint16_t e = ram16(TEX + (tl * W + sl + k) * 2);
+            for (unsigned q = 0; q < 4; q++) {
+                uint32_t h = (tm * 4 + 4 * k + q) & 0x7FFu;
+                mark[2 * h] = mark[2 * h + 1] = 1;
+                bad += tm16(h) != e;
+            }
+        }
+        bad += tmem_untouched_bad(mark);
+        if (bad) printf("    tlut %u: n %u sl %u tmem %x: %u bad\n", t, n, sl, tm, bad);
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(rdp.tile[tn].sh, (sl + n - 1) << 2);
+    }
+    tex_fill();
+    uint64_t c[3] = { c_teximg(0, 2, 16, TEX), c_settile(2, 0, 0, 0x100, 0, 0), c_tilecmd(0x30, 0, 0, 15 << 2, 1 << 2, 0) };
+    tex_run(c, 3);
+    unsigned changed = 0;
+    for (unsigned i = 0; i < 0x1000; i++) changed += rdp.tmem[i] != 0xA5;
+    CHECK_EQ(changed, 0);
+    CHECK_EQ(rdp.load_crash, 1);
+}
+
+/* A 4-bit texture image can't be loaded (wiki: 4-bit textures are loaded
+   as 8- or 16-bit; angrylion: the pipeline crashes, NOT FROM THE WIKI):
+   nothing written, counted. Texture image reads past the end of RDRAM
+   read 0 (angrylion). */
+static void test_rdp_load_crash_and_range(void) {
+    tex_fill();
+    uint64_t c[3] = { c_teximg(0, 0, 16, TEX), c_settile(0, 0, 1, 0, 0, 0), c_tilecmd(0x34, 0, 0, 15 << 2, 0, 0) };
+    tex_run(c, 3);
+    unsigned changed = 0;
+    for (unsigned i = 0; i < 0x1000; i++) changed += rdp.tmem[i] != 0xA5;
+    CHECK_EQ(changed, 0);
+    CHECK_EQ(rdp.load_crash, 1);
+    /* 16 texels at the last 16 bytes of RAM and beyond */
+    uint64_t c2[3] = { c_teximg(0, 2, 16, sizeof ram - 16), c_settile(0, 2, 4, 0, 0, 0), c_tilecmd(0x34, 0, 0, 15 << 2, 0, 0) };
+    tex_run(c2, 3);
+    for (unsigned i = 0; i < 16; i++) CHECK_EQ(rdp.tmem[i], ram[sizeof ram - 16 + i]);
+    for (unsigned i = 16; i < 32; i++) CHECK_EQ(rdp.tmem[i], 0);
+}
+
+/* Only RGBA 32-bit tiles get the split layout (angrylion, NOT FROM THE
+   WIKI; the wiki lists 32-bit as RGBA only). A 32-bit IA tile (unofficial)
+   is not split: like RGBA32 its TMEM position advances one halfword per
+   texel, but each 8-byte word (2 texels) is written whole into the group of
+   4 halfwords it falls in, so words 2j and 2j + 1 share group j and the
+   later one stays (no source documents this combination; pinned as
+   angrylion). Row 1 is swapped as every odd row. */
+static void test_rdp_load_tile_32bit_not_rgba(void) {
+    tex_fill();
+    uint64_t c[3] = { c_teximg(3, 3, 8, TEX), c_settile(3, 3, 4, 0x10, 1, 0), c_tilecmd(0x34, 0, 0, 7 << 2, 1 << 2, 1) };
+    tex_run(c, 3);
+    for (uint32_t r = 0; r < 2; r++)
+        for (uint32_t g = 0; g < 4; g++)
+            for (uint32_t b = 0; b < 8; b++) {
+                uint8_t v = rdp.tmem[((0x10u * 8 + r * 32 + g * 8 + b) & 0xFFFu) ^ (r ? 4u : 0u)];
+                CHECK_EQ(v, g < 2 ? ram[TEX + r * 32 + 8 * (2 * g + 1) + b] : 0xA5u);
+            }
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -1661,4 +1961,12 @@ void run_rdp_tests(void) {
     RUN(test_rdp_2cycle_alpha_compare_next_pixel);
     RUN(test_rdp_2cycle_not_yet);
     RUN(test_rdp_2cycle_mutation_gaps);
+    RUN(test_rdp_tile_fields);
+    RUN(test_rdp_load_tile);
+    RUN(test_rdp_load_tile_split);
+    RUN(test_rdp_load_block);
+    RUN(test_rdp_load_block_limit);
+    RUN(test_rdp_load_tlut);
+    RUN(test_rdp_load_crash_and_range);
+    RUN(test_rdp_load_tile_32bit_not_rgba);
 }
