@@ -742,9 +742,13 @@ static uint64_t low_mask(unsigned bits) {
     return bits >= 64 ? ~0ull : (1ull << bits) - 1;
 }
 
+static inline int guard_ok(const uint64_t *g, const uint64_t *done, uint64_t pa) {
+    return !g || g[pa >> VR4300_GUARD_SHIFT] <= __atomic_load_n(done, __ATOMIC_ACQUIRE);
+}
+
 static Vr4300Result bus_read(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t *out) {
     const Vr4300Bus *b = cpu->bus;
-    if (b && b->fast_ram && pa + size <= b->fast_ram_size) {
+    if (b && b->fast_ram && pa + size <= b->fast_ram_size && guard_ok(b->guard_w, b->guard_done, pa)) {
         *out = fast_get(b->fast_ram + pa, size);
         return VR4300_OK;
     }
@@ -755,7 +759,7 @@ static Vr4300Result bus_read(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t *
 
 static Vr4300Result bus_write(Vr4300 *cpu, uint64_t pa, unsigned size, uint64_t val) {
     const Vr4300Bus *b = cpu->bus;
-    if (b && b->fast_ram && b->fast_ram_writes && pa + size <= b->fast_ram_size) {
+    if (b && b->fast_ram && b->fast_ram_writes && pa + size <= b->fast_ram_size && guard_ok(b->guard_rw, b->guard_done, pa)) {
         for (unsigned i = size; i-- > 0; val >>= 8) b->fast_ram[pa + i] = (uint8_t)val;
         return VR4300_OK;
     }
@@ -1934,7 +1938,7 @@ static Vr4300Result step_instruction(Vr4300 *cpu, const Vr4300Bus *bus) {
     /* Instruction fetch: must be word aligned (16.3, 6.4.7), then translated. */
     if (cur & 3)
         return address_error(cpu, cur, 0);
-    if (fast_kseg(cpu, cur, &pa) && bus->fast_ram && pa + 4 <= bus->fast_ram_size) {
+    if (fast_kseg(cpu, cur, &pa) && bus->fast_ram && pa + 4 <= bus->fast_ram_size && guard_ok(bus->guard_w, bus->guard_done, pa)) {
         word = fast_get(bus->fast_ram + pa, 4); /* speed: same as below for this case */
     } else {
         if (vr4300_translate(cpu, cur, VR4300_ACCESS_FETCH, &pa) != VR4300_OK)

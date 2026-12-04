@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 void rdp_init(Rdp *rdp, const RdpBus *bus) {
     memset(rdp, 0, sizeof *rdp);
@@ -26,8 +27,11 @@ static unsigned cmd_words(unsigned id) {
     return 1;
 }
 
+static void bound_check(uint32_t a, unsigned n);
+static _Atomic int chk_on;
 static void wr8(Rdp *rdp, uint32_t a, uint8_t v) {
     a &= 0xFFFFFFu;
+    if (atomic_load_explicit(&chk_on, memory_order_relaxed)) bound_check(a, 1);
     if (a < rdp->bus->rdram_size)
         rdp->bus->rdram[a] = v;
 }
@@ -310,10 +314,12 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
 /* RDRAM with hidden bits (halfword index h) */
 static uint8_t rd8(const Rdp *rdp, uint32_t a) {
     a &= 0xFFFFFFu;
+    if (atomic_load_explicit(&chk_on, memory_order_relaxed)) bound_check(a, 1);
     return a < rdp->bus->rdram_size ? rdp->bus->rdram[a] : 0;
 }
 static uint16_t rd16(const Rdp *rdp, uint32_t a) {
     a &= 0xFFFFFEu;
+    if (atomic_load_explicit(&chk_on, memory_order_relaxed)) bound_check(a, 2);
     if (a + 1 >= rdp->bus->rdram_size) return 0;
     return (uint16_t)(rdp->bus->rdram[a] << 8 | rdp->bus->rdram[a + 1]);
 }
@@ -1966,6 +1972,16 @@ static void render_copy(Rdp *rdp, const Derivs *dv, int flip) {
  * not depend on the earlier lines).
  */
 
+/* Spinning waits use the CPU's spin hint, not sched_yield (a system call
+   each time: thousands per primitive, which took more time than the drawing) */
+static inline void cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause");
+#endif
+}
+
 #define PAR_MAX 16
 static uint32_t par_seeds[RDP_SPANS];
 static int par_seeded;
@@ -2013,7 +2029,7 @@ static void *par_main(void *arg) {
         unsigned g;
         int spins = 0;
         while ((g = atomic_load(&par.gen)) == seen) {
-            if (++spins < 4000) { sched_yield(); continue; } /* stays responsive for a while */
+            if (++spins < 50000) { cpu_relax(); continue; } /* stays responsive for a while */
             pthread_mutex_lock(&par.mu);
             atomic_fetch_add(&par.sleeping, 1);
             while (atomic_load(&par.gen) == seen) pthread_cond_wait(&par.cv, &par.mu);
@@ -2256,6 +2272,7 @@ static void rect_primitive(Rdp *rdp, uint64_t w) {
 static uint32_t rdram_word(const Rdp *rdp, uint32_t idx) { /* 32-bit index */
     idx &= 0xFFFFFFu >> 2;
     uint32_t a = idx * 4;
+    if (atomic_load_explicit(&chk_on, memory_order_relaxed)) bound_check(a, 4);
     if (a + 4 > rdp->bus->rdram_size) return 0;
     const uint8_t *m = rdp->bus->rdram + a;
     return (uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
@@ -2400,10 +2417,13 @@ static void execute(Rdp *rdp) {
     unsigned id = (unsigned)(w >> 56) & 0x3Fu;
     rdp->commands++;
     switch (id) {
-    case 0x29: /* SYNC_FULL: pipeline counter halted, DP interrupt (wiki) */
-        rdp->flags &= ~(uint32_t)(RDP_ST_PIPE_BUSY | RDP_ST_GCLK);
-        if (rdp->bus->interrupt)
-            rdp->bus->interrupt(rdp->bus->ctx);
+    case 0x29: /* SYNC_FULL: pipeline counter halted, DP interrupt (wiki);
+                  with rdp_set_async, done when it was fetched (dispatch) */
+        if (!rdp->async) {
+            rdp->flags &= ~(uint32_t)(RDP_ST_PIPE_BUSY | RDP_ST_GCLK);
+            if (rdp->bus->interrupt)
+                rdp->bus->interrupt(rdp->bus->ctx);
+        }
         break;
     case 0x2D: /* SET_SCISSOR */
         rdp->sc_ulx = (uint32_t)(w >> 44) & 0xFFFu;
@@ -2496,11 +2516,314 @@ static uint64_t fetch64(Rdp *rdp, uint32_t a) {
             b = rdp->bus->dmem[(a + i) & 0xFFFu]; /* DMEM wraps; CURRENT does not (hardware) */
         else {
             uint32_t p = (a + i) & 0xFFFFFFu;
+            if (rdp->async) rdp_fence(rdp, p, 1, 0);
             b = p < rdp->bus->rdram_size ? rdp->bus->rdram[p] : 0;
         }
         v = v << 8 | b;
     }
     return v;
+}
+
+/* ---- speed: executing commands on a thread of their own (rdp_set_async) ----
+ *
+ * The emulation thread fetches commands as before and queues each whole
+ * command; the RDP thread executes them in order. Exactness: the commands
+ * affect the rest of the machine only through SYNC_FULL's interrupt and
+ * flags (done at fetch, as the RDP is not timed) and RDRAM. For RDRAM,
+ * page_bound gives each command a conservative bound of the bytes it may
+ * read and write (color and Z rows inside the scissor and the primitive's
+ * y range, texture rows of a load); the pages get the command's sequence
+ * number, and any other RDRAM access first waits (rdp_fence) until the
+ * commands that may touch those bytes have executed. rdp_check_bounds
+ * verifies the bounds against every access an executing command makes.
+ */
+#define RDP_Q_WORDS (1u << 20)
+#define RDP_NPAGES (0x1000000u >> RDP_PAGE_SHIFT) /* the RDP's 16 MiB address space */
+typedef struct RdpAsync {
+    uint64_t *q;                 /* ring: per command, a count then the words */
+    _Atomic uint64_t head, tail; /* words written / consumed */
+    uint64_t pushed;             /* commands queued (sequence numbers 1..pushed) */
+    _Atomic uint64_t done;       /* commands executed */
+    uint64_t guard_w[RDP_NPAGES], guard_rw[RDP_NPAGES];
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;           /* the worker waits for commands; the caller for done */
+    _Atomic int worker_sleeping, caller_sleeping, stop;
+    _Atomic int hold;            /* testing: execute nothing until someone waits */
+} RdpAsync;
+
+typedef struct { uint32_t a, len; int write; } RdpRange;
+static RdpRange chk_r[2];
+static unsigned chk_n;
+static _Atomic uint64_t chk_miss, chk_state;
+void rdp_check_bounds(int on) { atomic_store(&chk_on, on); }
+uint64_t rdp_bound_misses(void) { return atomic_load(&chk_miss); }
+uint64_t rdp_bound_state_mismatches(void) { return atomic_load(&chk_state); }
+/* Checking (synchronous): page_bound's state against the RDP's own. They
+   differ only when something set RDP state without a command (tests do);
+   counted, then taken from the RDP so that misses measure the bound alone. */
+static void bound_state_sync(Rdp *rdp) {
+    uint32_t want[9] = { rdp->ci_addr, rdp->ci_width, rdp->ci_size, rdp->z_addr, rdp->sc_uly, rdp->sc_lry,
+                         rdp->ti_addr, rdp->ti_width, rdp->ti_size };
+    uint32_t *have[9] = { &rdp->b_ci_addr, &rdp->b_ci_width, &rdp->b_ci_size, &rdp->b_z_addr, &rdp->b_sc_uly,
+                          &rdp->b_sc_lry, &rdp->b_ti_addr, &rdp->b_ti_width, &rdp->b_ti_size };
+    int diff = (rdp->b_om & 0x00FFFFFFFFFFFFFFull) != rdp->other_modes;
+    for (unsigned i = 0; i < 9; i++) diff |= *have[i] != want[i];
+    if (!diff) return;
+    atomic_fetch_add(&chk_state, 1);
+    for (unsigned i = 0; i < 9; i++) *have[i] = want[i];
+    rdp->b_om = rdp->other_modes;
+}
+static void bound_check(uint32_t a, unsigned n) {
+    for (unsigned k = 0; k < n; k++) {
+        uint32_t x = (a + k) & 0xFFFFFFu;
+        int ok = 0;
+        for (unsigned i = 0; i < chk_n && !ok; i++) ok = ((x - chk_r[i].a) & 0xFFFFFFu) < chk_r[i].len;
+        if (!ok) atomic_fetch_add(&chk_miss, 1);
+    }
+}
+
+static int32_t sext14(uint32_t v) { return (int32_t)(v << 18) >> 18; }
+static RdpRange range_of(uint64_t start, uint64_t end) { /* [start, end), mod 16 MiB */
+    RdpRange r;
+    r.a = (uint32_t)(start & 0xFFFFFFu);
+    r.len = end - start >= 0x1000000u ? 0x1000000u : (uint32_t)(end - start);
+    r.write = 1;
+    return r;
+}
+/* The RDRAM bytes command c may touch when executed (conservative; see
+   above); keeps the state it needs from state commands. Returns the number
+   of ranges (write: may also be written; loads only read). */
+static unsigned page_bound(Rdp *rdp, const uint64_t *c, RdpRange r[2]) {
+    uint64_t w = c[0];
+    unsigned id = (unsigned)(w >> 56) & 0x3Fu;
+    int32_t y0, y1;
+    switch (id) {
+    case 0x3F: rdp->b_ci_size = (uint32_t)(w >> 51) & 3u; rdp->b_ci_width = ((uint32_t)(w >> 32) & 0x3FFu) + 1u;
+               rdp->b_ci_addr = (uint32_t)w & 0xFFFFFFu; return 0;
+    case 0x3E: rdp->b_z_addr = (uint32_t)w & 0xFFFFFFu; return 0;
+    case 0x2D: rdp->b_sc_uly = (uint32_t)(w >> 32) & 0xFFFu; rdp->b_sc_lry = (uint32_t)w & 0xFFFu; return 0;
+    case 0x2F: rdp->b_om = w; return 0; /* SET_OTHER_MODES */
+    case 0x3D: rdp->b_ti_size = (uint32_t)(w >> 51) & 3u; rdp->b_ti_width = ((uint32_t)(w >> 32) & 0x3FFu) + 1u;
+               rdp->b_ti_addr = (uint32_t)w & 0xFFFFFFu; return 0;
+    case 0x30: case 0x33: case 0x34: { /* LOAD_TLUT, LOAD_BLOCK, LOAD_TILE (load_walk, load_pipeline):
+            rows r0..r1, each from unscrx u for `length` texels: ceil(length / spanadvance) reads of
+            16 bytes from tiptr & ~7, tiptr advancing tiadvance */
+        uint32_t sl = (uint32_t)(w >> 44) & 0xFFFu, tl = (uint32_t)(w >> 32) & 0xFFFu, sh = (uint32_t)(w >> 12) & 0xFFFu;
+        uint32_t th = (uint32_t)w & 0xFFFu;
+        uint32_t r0 = id == 0x33 ? (tl & 0x3FFu) : tl >> 2, r1 = id == 0x33 ? (tl & 0x3FFu) : th >> 2;
+        uint32_t u = id == 0x33 ? sl : sl >> 2, lx = id == 0x33 ? sh : sh >> 2;
+        if (r1 < r0) return 0;
+        uint32_t length = (lx - u + 1u) & 0xFFFu, tiadv, spanadv;
+        switch (rdp->b_ti_size) {
+        case 0: return 0; /* 4-bit texture image: the load crashes, reads nothing */
+        case 1: tiadv = 8; spanadv = 8; break;
+        case 2: tiadv = id == 0x30 ? 2u : 8u; spanadv = id == 0x30 ? 1u : 4u; break;
+        default: tiadv = 8; spanadv = 2; break;
+        }
+        uint64_t steps = (length + spanadv - 1u) / spanadv;
+        uint64_t a0 = (uint64_t)rdp->b_ti_addr + ((((uint64_t)rdp->b_ti_width * r0 + u) << rdp->b_ti_size) >> 1);
+        uint64_t a1 = (uint64_t)rdp->b_ti_addr + ((((uint64_t)rdp->b_ti_width * r1 + u) << rdp->b_ti_size) >> 1);
+        if (!steps) return 0;
+        r[0] = range_of(a0 & ~7ull, (a1 & ~7ull) + (steps - 1u) * tiadv + 16u + 8u);
+        r[0].write = 0;
+        return 1;
+    }
+    case 0x24: case 0x25: case 0x36: /* rectangles: lower y 43:32, upper y 11:0 (u10.2) */
+        y0 = (int32_t)(w & 0xFFFu) >> 2; y1 = (int32_t)((w >> 32) & 0xFFFu) >> 2;
+        break;
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+        y0 = sext14((uint32_t)w & 0x3FFFu) >> 2; y1 = sext14((uint32_t)(w >> 32) & 0x3FFFu) >> 2; /* YH, YL */
+        break;
+    default:
+        return 0;
+    }
+    /* drawing: rows y0 - 1 .. y1 + 1 inside the scissor's rows, each with
+       up to 1024 pixels past the row start (x may pass the width) */
+    int32_t sy0 = (int32_t)(rdp->b_sc_uly >> 2), sy1 = (int32_t)(rdp->b_sc_lry >> 2) + 1;
+    y0 = y0 - 1 < sy0 ? sy0 : y0 - 1;
+    y1 = y1 + 1 > sy1 ? sy1 : y1 + 1;
+    if (y0 < 0) y0 = 0;
+    if (y1 > 1024) y1 = 1024;
+    if (y1 < y0) return 0;
+    uint64_t bpp = rdp->b_ci_size == 3 ? 4u : rdp->b_ci_size == 2 ? 2u : 1u, wd = rdp->b_ci_width;
+    r[0] = range_of((uint64_t)rdp->b_ci_addr + (uint64_t)y0 * wd * bpp, (uint64_t)rdp->b_ci_addr + ((uint64_t)y1 + 1u) * wd * bpp + 1024u * 4u + 8u);
+    /* the Z buffer: only in 1/2-cycle mode with Z compare or update (wiki
+       "Set Other Modes" bits 4, 5; FILL and COPY ignore Z) */
+    unsigned cycle = (unsigned)(rdp->b_om >> 52) & 3u;
+    if (cycle >= 2 || !(rdp->b_om & 0x30u)) return 1;
+    r[1] = range_of((uint64_t)(rdp->b_z_addr & ~1u) + (uint64_t)y0 * wd * 2u, (uint64_t)(rdp->b_z_addr & ~1u) + ((uint64_t)y1 + 1u) * wd * 2u + 2048u + 8u);
+    return 2;
+}
+
+static void mark(RdpAsync *as, RdpRange r, uint64_t seq, uint32_t npages) {
+    if (!r.len) return;
+    uint32_t p0 = r.a >> RDP_PAGE_SHIFT, n = ((r.a + r.len - 1u) >> RDP_PAGE_SHIFT) - p0 + 1u;
+    if (n > RDP_NPAGES) n = RDP_NPAGES;
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t p = (p0 + k) & (RDP_NPAGES - 1u);
+        if (p < npages) {
+            as->guard_rw[p] = seq;
+            if (r.write) as->guard_w[p] = seq;
+        }
+    }
+}
+
+static void execute(Rdp *rdp);
+static void wake(RdpAsync *as, _Atomic int *sleeping) {
+    if (atomic_load(sleeping)) {
+        pthread_mutex_lock(&as->mu);
+        pthread_cond_broadcast(&as->cv);
+        pthread_mutex_unlock(&as->mu);
+    }
+}
+static void *rdp_thread(void *arg) {
+    Rdp *rdp = arg;
+    RdpAsync *as = rdp->async;
+    uint64_t tail = atomic_load(&as->tail);
+    for (;;) {
+        unsigned spins = 0;
+        while (atomic_load_explicit(&as->head, memory_order_acquire) == tail || atomic_load(&as->hold)) {
+            if (atomic_load(&as->stop)) return NULL;
+            if (++spins < 50000) { cpu_relax(); continue; }
+            pthread_mutex_lock(&as->mu);
+            atomic_store(&as->worker_sleeping, 1);
+            while ((atomic_load(&as->head) == tail || atomic_load(&as->hold)) && !atomic_load(&as->stop))
+                pthread_cond_wait(&as->cv, &as->mu);
+            atomic_store(&as->worker_sleeping, 0);
+            pthread_mutex_unlock(&as->mu);
+        }
+        uint64_t hdr = as->q[tail & (RDP_Q_WORDS - 1u)];
+        unsigned n = (unsigned)(hdr & 0xFFu), nr = (unsigned)(hdr >> 8) & 3u;
+        for (unsigned i = 0; i < n; i++) rdp->cmd[i] = as->q[(tail + 1u + i) & (RDP_Q_WORDS - 1u)];
+        if (hdr >> 10) { /* checking: the command's bound came with it */
+            chk_n = nr;
+            for (unsigned i = 0; i < nr; i++) {
+                uint64_t v = as->q[(tail + 1u + n + i) & (RDP_Q_WORDS - 1u)];
+                chk_r[i].a = (uint32_t)(v >> 32); chk_r[i].len = (uint32_t)v & 0x1FFFFFFu; chk_r[i].write = (int)(v >> 25) & 1;
+            }
+        }
+        execute(rdp);
+        tail += n + 1u + nr;
+        atomic_store_explicit(&as->tail, tail, memory_order_release);
+        /* seq_cst, as the sleeping flags: either the waiter sees the new
+           value or this sees its flag (a release store here lost wakeups) */
+        atomic_fetch_add(&as->done, 1);
+        wake(as, &as->caller_sleeping);
+    }
+}
+
+static void wait_done(RdpAsync *as, uint64_t seq) {
+    if (atomic_load(&as->hold) && atomic_load(&as->done) < seq) { /* testing: a wait releases the hold */
+        pthread_mutex_lock(&as->mu);
+        atomic_store(&as->hold, 0);
+        pthread_cond_broadcast(&as->cv);
+        pthread_mutex_unlock(&as->mu);
+    }
+    unsigned spins = 0;
+    while (atomic_load_explicit(&as->done, memory_order_acquire) < seq) {
+        if (++spins < 200000) { cpu_relax(); continue; }
+        pthread_mutex_lock(&as->mu);
+        atomic_store(&as->caller_sleeping, 1);
+        while (atomic_load(&as->done) < seq)
+            pthread_cond_wait(&as->cv, &as->mu);
+        atomic_store(&as->caller_sleeping, 0);
+        pthread_mutex_unlock(&as->mu);
+    }
+}
+
+void rdp_fence(Rdp *rdp, uint32_t a, uint32_t len, int write) {
+    RdpAsync *as = rdp->async;
+    if (!as || !len) return;
+    const uint64_t *g = write ? as->guard_rw : as->guard_w;
+    uint64_t need = 0;
+    a &= 0xFFFFFFu;
+    uint32_t p0 = a >> RDP_PAGE_SHIFT;
+    uint64_t n = (((uint64_t)a + len - 1u) >> RDP_PAGE_SHIFT) - p0 + 1u;
+    if (n > RDP_NPAGES) n = RDP_NPAGES;
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t v = g[(p0 + k) & (RDP_NPAGES - 1u)];
+        if (v > need) need = v;
+    }
+    if (need > atomic_load_explicit(&as->done, memory_order_acquire)) wait_done(as, need);
+}
+
+void rdp_async_hold(Rdp *rdp) {
+    if (rdp->async) atomic_store(&rdp->async->hold, 1);
+}
+
+void rdp_drain(Rdp *rdp) {
+    if (rdp->async) wait_done(rdp->async, rdp->async->pushed);
+}
+
+const uint64_t *rdp_guard_w(const Rdp *rdp) { return rdp->async ? rdp->async->guard_w : NULL; }
+const uint64_t *rdp_guard_rw(const Rdp *rdp) { return rdp->async ? rdp->async->guard_rw : NULL; }
+const uint64_t *rdp_guard_done(const Rdp *rdp) { return rdp->async ? (const uint64_t *)&rdp->async->done : NULL; }
+
+void rdp_set_async(Rdp *rdp, int on) {
+    if (!on == !rdp->async) return;
+    if (!on) {
+        RdpAsync *as = rdp->async;
+        rdp_drain(rdp);
+        atomic_store(&as->stop, 1);
+        pthread_mutex_lock(&as->mu);
+        pthread_cond_broadcast(&as->cv);
+        pthread_mutex_unlock(&as->mu);
+        pthread_join(as->thread, NULL);
+        rdp->async = NULL;
+        pthread_cond_destroy(&as->cv);
+        pthread_mutex_destroy(&as->mu);
+        free(as->q);
+        free(as);
+        return;
+    }
+    RdpAsync *as = calloc(1, sizeof *as);
+    if (!as) return;
+    if (!(as->q = malloc(RDP_Q_WORDS * sizeof *as->q))) { free(as); return; }
+    pthread_mutex_init(&as->mu, NULL);
+    pthread_cond_init(&as->cv, NULL);
+    rdp->async = as;
+    if (pthread_create(&as->thread, NULL, rdp_thread, rdp) != 0) {
+        rdp->async = NULL;
+        free(as->q);
+        free(as);
+    }
+}
+
+/* A whole command was fetched (fifo[0..n)): execute it now, or queue it */
+static void dispatch(Rdp *rdp, unsigned n) {
+    RdpRange r[2];
+    unsigned nr = 0;
+    if (!rdp->async && atomic_load_explicit(&chk_on, memory_order_relaxed))
+        bound_state_sync(rdp);
+    if (rdp->async || atomic_load_explicit(&chk_on, memory_order_relaxed))
+        nr = page_bound(rdp, rdp->fifo, r);
+    RdpAsync *as = rdp->async;
+    if (!as) {
+        if (atomic_load_explicit(&chk_on, memory_order_relaxed)) { chk_n = nr; for (unsigned i = 0; i < nr; i++) chk_r[i] = r[i]; }
+        memcpy(rdp->cmd, rdp->fifo, n * sizeof rdp->cmd[0]);
+        execute(rdp);
+        return;
+    }
+    if (((unsigned)(rdp->fifo[0] >> 56) & 0x3Fu) == 0x29) { /* SYNC_FULL: see execute */
+        rdp->flags &= ~(uint32_t)(RDP_ST_PIPE_BUSY | RDP_ST_GCLK);
+        if (rdp->bus->interrupt)
+            rdp->bus->interrupt(rdp->bus->ctx);
+    }
+    int chk = atomic_load_explicit(&chk_on, memory_order_relaxed);
+    unsigned qr = chk ? nr : 0; /* checking: the bound goes with the command */
+    uint64_t head = atomic_load_explicit(&as->head, memory_order_relaxed);
+    while (head + n + 1u + qr - atomic_load_explicit(&as->tail, memory_order_acquire) > RDP_Q_WORDS)
+        wait_done(as, atomic_load(&as->done) + 1u); /* full: wait for room */
+    uint64_t seq = ++as->pushed;
+    uint32_t npages = rdp->bus->rdram_size >> RDP_PAGE_SHIFT;
+    for (unsigned i = 0; i < nr; i++) mark(as, r[i], seq, npages);
+    as->q[head & (RDP_Q_WORDS - 1u)] = n | (uint64_t)qr << 8 | (uint64_t)(chk != 0) << 10;
+    for (unsigned i = 0; i < n; i++) as->q[(head + 1u + i) & (RDP_Q_WORDS - 1u)] = rdp->fifo[i];
+    for (unsigned i = 0; i < qr; i++)
+        as->q[(head + 1u + n + i) & (RDP_Q_WORDS - 1u)] = (uint64_t)r[i].a << 32 | (uint64_t)(r[i].write != 0) << 25 | r[i].len;
+    atomic_store(&as->head, head + n + 1u + qr); /* seq_cst: see rdp_thread */
+    wake(as, &as->worker_sleeping);
 }
 
 /* Run the DMA and the command processor until the transfer is exhausted (or
@@ -2511,11 +2834,11 @@ static void run(Rdp *rdp) {
         if (rdp->flags & (RDP_ST_FREEZE | RDP_ST_FLUSH))
             return;
         while (rdp->current < rdp->run_end) {
-            rdp->cmd[rdp->ncmd++] = fetch64(rdp, rdp->current);
+            rdp->fifo[rdp->ncmd++] = fetch64(rdp, rdp->current);
             rdp->current += 8;
-            unsigned id = (unsigned)(rdp->cmd[0] >> 56) & 0x3Fu;
+            unsigned id = (unsigned)(rdp->fifo[0] >> 56) & 0x3Fu;
             if (rdp->ncmd == cmd_words(id)) {
-                execute(rdp);
+                dispatch(rdp, rdp->ncmd);
                 rdp->ncmd = 0;
             }
         }

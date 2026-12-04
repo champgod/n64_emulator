@@ -108,6 +108,8 @@ typedef enum {
  * `size`-byte (1, 2, 4 or 8) value at addr, assembled big-endian; non-zero
  * means a bus error.
  */
+#define VR4300_GUARD_SHIFT 8u /* Vr4300Bus guard pages: 256 bytes */
+
 typedef struct {
     void *ctx;
     int (*read)(void *ctx, uint64_t addr, unsigned size, uint64_t *out);
@@ -124,6 +126,11 @@ typedef struct {
     uint8_t *fast_ram;
     uint32_t fast_ram_size;
     int fast_ram_writes;
+    /* Optional guard on the fast path (speed: an asynchronous RDP, see
+       rdp_set_async): per page of fast_ram (1 << VR4300_GUARD_SHIFT bytes), a number that must be <=
+       *guard_done (read with acquire) for a fast read (guard_w) or write
+       (guard_rw); otherwise the access goes through read/write. NULL: none. */
+    const uint64_t *guard_w, *guard_rw, *guard_done;
 } Vr4300Bus;
 
 /* One TLB entry (Figure 5-9). hi holds R || VPN2 || ASID with the PageMask

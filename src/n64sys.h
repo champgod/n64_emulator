@@ -21,6 +21,7 @@
 
 #include "rsp.h"
 #include "rdp.h"
+#include "vi.h"
 #include "pif.h"
 #include "save.h"
 #include "vr4300.h"
@@ -118,6 +119,12 @@ typedef struct N64Sys {
    reference). Returns 0 on success, -1 if RDRAM cannot be allocated. */
 int n64sys_init(N64Sys *sys, const uint8_t *rom, size_t rom_size);
 void n64sys_free(N64Sys *sys);
+/* Speed only, same results: execute RDP commands on a thread of their own
+   (rdp_set_async); every RDRAM access then waits for queued commands that
+   may touch it. Read RDP state (sys->rdp) only after rdp_drain. */
+void n64sys_set_rdp_async(N64Sys *sys, int on);
+/* vi_scanout of the current picture (after the RDP has drawn what it reads) */
+void n64sys_scanout(N64Sys *sys, ViFrame *out);
 
 /*
  * HLE of the PIF boot ROM (IPL1/IPL2) for a cold boot of an NTSC cartridge

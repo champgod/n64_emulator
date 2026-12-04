@@ -2083,3 +2083,27 @@ Mutation check, all caught:
   - After a restart the file loads, "Open this file?" appears, and the intro text leads into the forest.
   - The 3600-field hashes are unchanged, and `make test` reports 4,481,428 checks with 0 failures.
 - **Unresolved:** the user saw a black screen with a short red line at the top left. The intro is about 40 s of mostly black screens with text, which may be what they saw. No red pixels were found in the top-left of any scripted screenshot.
+
+## Speed: the RDP on a thread of its own (2026-12-04)
+
+- **User report:** file select and cutscenes ran at about 30 fps, the audio was choppy during slow moments, and gameplay was "playable but not smooth".
+- **Measured** (uncapped, quiet machine): file select ran at 35–49 VI/s.
+  - The main thread spent about half its time drawing (RDP), while the 7 scanline workers were mostly idle.
+  - The workers waited with `sched_yield`, thousands of system calls per primitive: 115–170 s of system time per 3600-field run.
+- **Spin waits** (all four loops) now use the CPU's spin hint (`yield`/`pause`) and then sleep on a condvar. System time per run went from 115–170 s to about 2–3 s.
+- **`rdp_set_async`** (on by default in n64run, `--rdp-async 0` turns it off): RDP commands execute on their own thread.
+  - The emulation thread still fetches commands, handles the DPC registers, and raises SYNC_FULL's interrupt and flags at fetch, which is what the untimed RDP did before.
+  - Each queued command marks the 256-byte RDRAM pages it may read or write with its sequence number. `page_bound` gives a conservative bound for each command: color rows (and Z rows when Z compare/update is on in 1/2-cycle) inside the scissor and the primitive's y range, plus 1024 pixels of slack; for loads, the exact row/step walk of `load_pipeline`, read-only.
+  - Every other RDRAM access waits until the commands that may touch those bytes have executed. That covers the CPU fast path (a guard in `Vr4300Bus`), bus reads/writes, DMA (`rdram_get`/`rdram_set`), MI repeat writes, idle-skip code reads, the RDP's own command fetch from RDRAM, and VI scan-out (`vi_read_range`, `n64sys_scanout`).
+  - The RDP's interface fields moved below `span`, so the scanline worker copies never touch them.
+- **Pages are 256 bytes, not 4 KiB.** Majora's Mask clears a Z buffer at 0x500, right above the exception vectors, so with 4 KiB pages every interrupt waited for the clear.
+- **Exactness checks:**
+  - `make test-bounds` and `n64run --rdp-check-bounds` check every RDP RDRAM access against its command's bound. The whole suite gives 0 misses; its 14 "state set without commands" are tests that poke RDP state directly. Majora's Mask over 6000 fields (title, file select, narration, forest) gives 0 misses and 0 state mismatches.
+  - New test `test_rdp_async_same`: the same command lists and CPU/bus/DMA accesses, synchronous and asynchronous, give the same RDRAM and the same reads. It covers RAW, WAW and WAR, by bus, by CPU instructions on the fast path and by PI DMA. `rdp_async_hold` keeps queued commands from running until something waits, so a missing guard fails deterministically. Mutants with no n64sys guard, no CPU guard, no load bound or no color bound all fail it.
+  - TSan is clean, and test/test-threads/test-scalar/test-bounds pass at 4,481,547 checks with 0 failures.
+  - The systemtest failure list is unchanged (46, all cache emulation), and romtest passes 26/26.
+  - MM frame hashes are identical to the baseline over 1800 and 3600 fields. The 6000-field scripted run (file created, opened, forest) gives identical hashes and save bytes with async on, async off, and the build from before this change.
+- **Fixed during the work:** a lost wakeup between the queue and its sleeping flags (deadlock); the head/done stores and the flag loads are now seq_cst.
+- **Speed:** a 3600-field MM run takes 41–43 s with async against 54–55 s without.
+  - Uncapped per-second: file select 69–73 VI/s (was 35–49), with one second at 52 during the transition into name entry; narration about 100; forest 65–88 (was 55–61).
+- **Not done yet:** the audio stretching itself is unchanged. With speed above 60, it should rarely kick in now.

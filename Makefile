@@ -7,7 +7,7 @@ LDFLAGS := -fsanitize=address,undefined
 SRC   := src/vr4300.c src/n64sys.c src/rsp.c src/rdp.c src/vi.c src/pif.c src/save.c src/stretch.c
 TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c tests/test_ldst.c tests/test_system.c tests/test_cop0.c tests/test_fpu.c tests/test_n64sys.c tests/test_rsp.c tests/test_rdp.c tests/test_vi.c tests/test_stretch.c
 
-.PHONY: test clean romtest systemtest test-threads test-tsan test-scalar
+.PHONY: test clean romtest systemtest test-threads test-tsan test-scalar test-bounds
 test: build/tests
 	./build/tests
 
@@ -17,6 +17,12 @@ test-threads: build/tests-threads
 	./build/tests-threads
 build/tests-threads: build/tests
 	$(CC) $(CFLAGS) -DRDP_TEST_THREADS=4 $(SRC) $(TESTS) $(LDFLAGS) -o $@
+# The same tests with every RDP RDRAM access checked against its command's
+# bound (rdp_set_async's exactness); fails on any access outside it
+test-bounds: build/tests-bounds
+	./build/tests-bounds
+build/tests-bounds: build/tests
+	$(CC) $(CFLAGS) -DRDP_TEST_BOUNDS $(SRC) $(TESTS) $(LDFLAGS) -o $@
 # The same tests with the portable RSP multiply code (no NEON)
 test-scalar: build/tests-scalar
 	./build/tests-scalar

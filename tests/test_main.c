@@ -10,6 +10,12 @@ int main(void) {
     rdp_set_threads(RDP_TEST_THREADS, 0);
     printf("RDP scanlines on %d threads\n", RDP_TEST_THREADS);
 #endif
+#ifdef RDP_TEST_BOUNDS
+    /* every RDRAM access by an executing RDP command checked against the
+       bound rdp_set_async relies on (page_bound) */
+    rdp_check_bounds(1);
+    printf("RDP command bounds checked\n");
+#endif
     printf("Group 1: computational instructions\n");
     run_alu_tests();
     printf("Group 2: jumps and branches\n");
@@ -37,6 +43,11 @@ int main(void) {
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
     #ifdef RDP_TEST_THREADS
     printf("RDP primitives drawn on several threads: %llu\n", (unsigned long long)rdp_parallel_primitives());
+#endif
+#ifdef RDP_TEST_BOUNDS
+    printf("RDP accesses outside their command's bound: %llu (bound state set without commands: %llu)\n",
+           (unsigned long long)rdp_bound_misses(), (unsigned long long)rdp_bound_state_mismatches());
+    if (rdp_bound_misses()) return 1;
 #endif
     return g_failures ? 1 : 0;
 }

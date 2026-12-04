@@ -7,6 +7,10 @@
  *   --rdp-threads N    draw on N threads (default: the CPU count, at most
  *                      8; 1: one thread); the picture is the same
  *   --rdp-min-pixels N smaller primitives are drawn on one thread (tuning)
+ *   --rdp-async 0|1    RDP commands on a thread of their own, overlapping
+ *                      the CPU and RSP (default 1); the picture is the same
+ *   --rdp-check-bounds (testing) check every RDP RDRAM access against the
+ *                      bound --rdp-async relies on; counts printed at exit
  *   --frame-hashes     print a hash of each field's picture (FNV-1a) to
  *                      stdout, to compare runs
  *   --press F:BUTTON[:N]  hold BUTTON on controller 1 from field F for N
@@ -231,6 +235,7 @@ int main(int argc, char **argv) {
     long rdp_threads = sysconf(_SC_NPROCESSORS_ONLN);
     int frame_hashes = 0;
     long rdp_min_pixels = 1024;
+    int rdp_async = 1, check_bounds = 0;
     static struct { long from, len; uint32_t bits; } press[256];
     unsigned npress = 0;
     long dump_every = 0;
@@ -247,6 +252,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rdp-min-pixels") && i + 1 < argc) rdp_min_pixels = strtol(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--dump-every") && i + 2 < argc) { dump_every = strtol(argv[++i], NULL, 0); dump_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--save-file") && i + 1 < argc) save_file = argv[++i];
+        else if (!strcmp(argv[i], "--rdp-async") && i + 1 < argc) rdp_async = atoi(argv[++i]) != 0;
+        else if (!strcmp(argv[i], "--rdp-check-bounds")) check_bounds = 1;
         else if (!strcmp(argv[i], "--press") && i + 1 < argc && npress < 256) {
             static const struct { const char *name; uint32_t bits; } names[] = {
                 { "a", PAD_A }, { "b", PAD_B }, { "z", PAD_Z }, { "start", PAD_START }, { "l", PAD_L }, { "r", PAD_R },
@@ -279,6 +286,8 @@ int main(int argc, char **argv) {
     static N64Sys sys;
     if (n64sys_init(&sys, rom, rom_size) != 0) { free(rom); return 2; }
     n64sys_hle_boot(&sys);
+    if (check_bounds) rdp_check_bounds(1), rdp_async = 0; /* checking runs commands at once */
+    n64sys_set_rdp_async(&sys, rdp_async);
     if (save_arg) {
         int t = -1;
         for (int i = 0; i < 5; i++) if (!strcmp(save_arg, save_type_name((SaveType)i))) t = i;
@@ -339,7 +348,7 @@ int main(int argc, char **argv) {
         if (field % 60 == 0) save_write(&sys.save, save_path);
         if (dump_every > 0 && field % dump_every == 0 && fr.w > 0) {
             char fn[4200];
-            vi_scanout(sys.vi, sys.rdram, N64_RDRAM_SIZE, &fr);
+            n64sys_scanout(&sys, &fr);
             snprintf(fn, sizeof fn, "%s/f%05ld.bmp", dump_dir, field);
             if (save_bmp(fn, &fr) != 0) fprintf(stderr, "cannot write %s\n", fn);
         }
@@ -350,7 +359,7 @@ int main(int argc, char **argv) {
             sys.joy.pad[0] = b;
         }
         fields_since++;
-        vi_scanout(sys.vi, sys.rdram, N64_RDRAM_SIZE, &fr);
+        n64sys_scanout(&sys, &fr);
         if (frame_hashes) {
             uint64_t h = 1469598103934665603ull;
             for (long k = 0; k < (long)fr.w * fr.h; k++) { h ^= pixels[k]; h *= 1099511628211ull; }
@@ -391,6 +400,9 @@ int main(int argc, char **argv) {
         if (fr.w <= 0) fprintf(stderr, "no picture to dump (VI blank)\n"), status = 1;
         else if (save_bmp(dump, &fr) != 0) fprintf(stderr, "cannot write %s\n", dump), status = 1;
     }
+    if (check_bounds)
+        fprintf(stderr, "RDP accesses outside their command's bound: %llu, bound state mismatches: %llu\n",
+                (unsigned long long)rdp_bound_misses(), (unsigned long long)rdp_bound_state_mismatches());
     double secs = (double)(SDL_GetTicksNS()) / 1e9;
     fprintf(stderr, "%ld VI fields, %.2f s, pc 0x%016llx, %llu idle steps skipped\n", field, secs,
             (unsigned long long)sys.cpu.pc, (unsigned long long)idle_steps);

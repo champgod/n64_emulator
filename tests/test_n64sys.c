@@ -1131,6 +1131,96 @@ static void test_save_flash_page_buffer_persists(void) {
     CHECK_EQ(sys.save.data[0x102 * 128 + 16], 0xFF);
 }
 
+/* ---- Speed: the RDP on a thread of its own (n64sys_set_rdp_async) ---------- */
+
+/* The same command lists and CPU/DMA accesses with the RDP executing each
+   command when fetched and on its own thread must leave the same RDRAM and
+   read the same values. rdp_async_hold keeps queued commands from running
+   until something waits for them, so each access below happens before the
+   RDP has run unless the guard makes it wait (it otherwise reads/writes too
+   early, deterministically):
+   - RAW: the CPU reads a pixel a queued FILL_RECTANGLE writes;
+   - WAW: the CPU writes a pixel a queued fill also writes (the CPU's write
+     is the later one, so it stays);
+   - the same RAW and WAW from CPU instructions (LHU, SH: the CPU's fast
+     RDRAM path and its guard);
+   - WAR: the CPU (and a PI DMA) overwrite texels a queued LOAD_TILE reads;
+     the COPY-mode rectangle drawn from TMEM afterwards shows which data the
+     load saw. Added with rdp_set_async. */
+static uint32_t rdpq_at;
+static void rdpq(const uint64_t *c, unsigned n) { /* queue n commands (a DPC transfer) */
+    uint32_t start = rdpq_at;
+    for (unsigned i = 0; i < n; i++, rdpq_at += 8) wr(rdpq_at, 8, c[i]);
+    wr(0x04100000, 4, start);
+    wr(0x04100004, 4, rdpq_at);
+}
+static void rdp_async_scenario(int async, uint8_t *img, uint32_t *vals) {
+    boot_sys();
+    n64sys_set_rdp_async(&sys, async);
+    rdpq_at = 0x300000;
+    for (uint32_t i = 0; i < 32; i += 4) wr(0x200000 + i, 4, 0x11223344u + i * 0x01010101u); /* texels: 8 x 2, 16-bit */
+    wr(0x1000, 4, 0x3C088010u);   /* LUI t0, 0x8010 */
+    wr(0x1004, 4, 0x95090006u);   /* LHU t1, 6(t0): pixel (3, 0) */
+    wr(0x1008, 4, 0xA50A0290u);   /* SH t2, 0x290(t0): pixel (8, 5) */
+    if (async) rdp_async_hold(&sys.rdp);
+    const uint64_t fill[6] = {
+        0x3Full << 56 | 2ull << 51 | 63ull << 32 | 0x100000u,        /* SET_COLOR_IMAGE 16-bit, width 64 */
+        0x2Dull << 56 | (64ull << 2) << 12 | (16ull << 2),           /* SET_SCISSOR 0,0 - 64,16 */
+        0x2Full << 56 | 3ull << 52,                                  /* SET_OTHER_MODES: FILL */
+        0x37ull << 56 | 0xF00FF00Fu,                                 /* SET_FILL_COLOR */
+        0x36ull << 56 | (31ull << 2) << 44 | (7ull << 2) << 32,      /* FILL_RECTANGLE 0,0 - 31,7 */
+        0x29ull << 56 };                                             /* SYNC_FULL */
+    rdpq(fill, 6);
+    vr4300_set_pc(&sys.cpu, 0xFFFFFFFF80001000ull);                  /* RAW, WAW by the CPU */
+    sys.cpu.gpr[10] = 0x5678;
+    for (unsigned i = 0; i < 3; i++) CHECK_EQ(n64sys_step(&sys), VR4300_OK);
+    vals[4] = (uint32_t)sys.cpu.gpr[9];
+    if (async) rdp_async_hold(&sys.rdp);
+    const uint64_t fill1[2] = { 0x37ull << 56 | 0xA00AA00Au, 0x36ull << 56 | (31ull << 2) << 44 | (3ull << 2) << 32 };
+    rdpq(fill1, 2);                                                  /* rows 0-3 */
+    vals[0] = (uint32_t)rd(0x100000 + 3 * 2, 2);                     /* RAW */
+    if (async) rdp_async_hold(&sys.rdp);
+    const uint64_t fill2[2] = { 0x37ull << 56 | 0x0F0F0F0Fu, 0x36ull << 56 | (31ull << 2) << 44 | (3ull << 2) << 32 };
+    rdpq(fill2, 2);
+    wr(0x100000 + 5 * 2, 2, 0x1234);                                 /* WAW */
+    if (async) rdp_async_hold(&sys.rdp);
+    const uint64_t load[3] = {
+        0x3Dull << 56 | 2ull << 51 | 7ull << 32 | 0x200000u,         /* SET_TEXTURE_IMAGE RGBA16, width 8 */
+        0x35ull << 56 | 2ull << 51 | 2ull << 41,                     /* SET_TILE 0: RGBA16, line 2, TMEM 0 */
+        0x34ull << 56 | (7ull << 2) << 12 | (1ull << 2) };           /* LOAD_TILE 0: 0,0 - 7,1 */
+    rdpq(load, 3);
+    wr(0x200000, 4, 0xDEADBEEFu);                                    /* WAR, CPU */
+    pi_from_cart(0x200008, 0x10000000, 8);                           /* WAR, DMA */
+    const uint64_t copy[4] = {
+        0x2Full << 56 | 2ull << 52,                                  /* SET_OTHER_MODES: COPY */
+        0x24ull << 56 | (7ull << 2) << 44 | (11ull << 2) << 32 | (0ull << 12) | (10ull << 2), /* TEX_RECT 0,10 - 7,11 */
+        0x1000ull << 16 | 0x400ull,                                  /* s, t 0; dsdx 4, dtdy 1 */
+        0x29ull << 56 };
+    rdpq(copy, 4);
+    vals[1] = (uint32_t)rd(0x100000 + 10 * 128, 4);                  /* RAW on the copied texels */
+    vals[2] = (uint32_t)rd(0x100000 + 5 * 2, 2);
+    vals[3] = (uint32_t)rd(0x04300008, 4) & 0x20u;                   /* MI_INTR: DP */
+    vals[5] = (uint32_t)rd(0x100290, 2);
+    n64sys_set_rdp_async(&sys, 0);
+    memcpy(img, sys.rdram + 0x100000, 64 * 16 * 2);
+    memcpy(img + 64 * 16 * 2, sys.rdram + 0x200000, 32);
+}
+static void test_rdp_async_same(void) {
+    static uint8_t a[64 * 16 * 2 + 32], b[64 * 16 * 2 + 32];
+    uint32_t va[6], vb[6];
+    rdp_async_scenario(0, a, va);
+    rdp_async_scenario(1, b, vb);
+    for (unsigned i = 0; i < 6; i++) CHECK_EQ(vb[i], va[i]);
+    CHECK_EQ(memcmp(a, b, sizeof a), 0);
+    /* and what the synchronous run shows is the intended order */
+    CHECK_EQ(va[0], 0xA00Au);                       /* the second fill */
+    CHECK_EQ(va[2], 0x1234u);                       /* the CPU's write after the second fill */
+    CHECK_EQ(va[1], 0x11223344u);                   /* the texels the load saw: the original ones */
+    CHECK_EQ(va[3], 0x20u);
+    CHECK_EQ(va[4], 0xF00Fu);                       /* the CPU's load sees the fill */
+    CHECK_EQ(va[5], 0x5678u);                       /* the CPU's store after the fill stays */
+}
+
 /* EEPROM on joybus channel 4: info 00 80 00 (4 Kbit) / 00 C0 00 (16 Kbit),
    write block (reply 0x00), read block; 4 Kbit blocks 64-255 repeat 0-63 */
 static void test_save_eeprom(void) {
@@ -1623,6 +1713,7 @@ void run_n64sys_tests(void) {
     RUN(test_save_sram);
     RUN(test_save_flash);
     RUN(test_save_flash_page_buffer_persists);
+    RUN(test_rdp_async_same);
     RUN(test_save_eeprom);
     RUN(test_save_detect);
     RUN(test_ai_queue);

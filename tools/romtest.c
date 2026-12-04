@@ -118,7 +118,7 @@ static int run_rom(const char *path, unsigned long max_steps) {
     }
     fclose(f);
 
-    Vr4300Bus bus = { &m, bus_read, bus_write, NULL, 0, 0 };
+    Vr4300Bus bus = { &m, bus_read, bus_write, NULL, 0, 0, NULL, NULL, NULL };
     static Vr4300 cpu;
     vr4300_cold_reset(&cpu, 0);
     /* State the boot code leaves behind (skipped here). */

@@ -104,15 +104,7 @@ typedef struct RdpColor {
 
 typedef struct Rdp {
     const RdpBus *bus;
-    /* Interface */
-    uint32_t start;        /* DPC_START as read: the latched (pending) start */
-    uint32_t end;          /* DPC_END as read: the last value written */
-    uint32_t current;      /* DPC_CURRENT: fetch pointer of the running transfer */
-    uint32_t run_end;      /* end of the running transfer */
-    uint32_t flags;        /* XBUS, FREEZE, FLUSH, PIPE_BUSY, GCLK, START/END_PENDING */
-    /* Command FIFO: words fetched but not yet forming a whole command */
-    uint64_t cmd[22];
-    unsigned ncmd;
+    uint64_t cmd[22];      /* the command being executed */
     /* State set by commands */
     uint32_t ci_addr, ci_width; /* color image: address, width in pixels */
     unsigned ci_format, ci_size;
@@ -151,6 +143,20 @@ typedef struct Rdp {
     uint64_t commands;    /* commands executed */
     /* last: worker copies (speed, rdp_set_threads) take everything above */
     RdpSpan span[RDP_SPANS]; /* spans of the last triangle */
+    /* Interface (the emulation thread's; below span so that worker copies
+       never touch it) */
+    uint32_t start;        /* DPC_START as read: the latched (pending) start */
+    uint32_t end;          /* DPC_END as read: the last value written */
+    uint32_t current;      /* DPC_CURRENT: fetch pointer of the running transfer */
+    uint32_t run_end;      /* end of the running transfer */
+    uint32_t flags;        /* XBUS, FREEZE, FLUSH, PIPE_BUSY, GCLK, START/END_PENDING */
+    /* Command FIFO: words fetched but not yet forming a whole command */
+    uint64_t fifo[22];
+    unsigned ncmd;
+    struct RdpAsync *async; /* rdp_set_async; NULL: commands run at once */
+    /* The state page_bound needs, kept from the commands as they are fetched */
+    uint32_t b_ci_addr, b_ci_width, b_ci_size, b_z_addr, b_sc_uly, b_sc_lry, b_ti_addr, b_ti_width, b_ti_size;
+    uint64_t b_om;
 } Rdp;
 
 void rdp_init(Rdp *rdp, const RdpBus *bus);
@@ -166,6 +172,46 @@ void rdp_init(Rdp *rdp, const RdpBus *bus);
 void rdp_set_threads(unsigned n, uint32_t min_pixels);
 /* Primitives drawn on several threads so far (statistics) */
 uint64_t rdp_parallel_primitives(void);
+/*
+ * Speed only: execute commands on a thread of their own (on != 0), so
+ * drawing overlaps the rest of the emulation, with the same results as
+ * executing each command when it is fetched (the default). Everything the
+ * emulated machine can observe stays on the caller's thread: the DPC
+ * registers, the command fetch, and SYNC_FULL's interrupt (the RDP is not
+ * timed). The only other effects are on RDRAM: each queued command marks
+ * the RDRAM pages it may read or write (a conservative bound of its
+ * addresses, page_bound), and every other RDRAM access must call
+ * rdp_fence first (or check rdp_guard_read/write), which waits until the
+ * commands that may touch those bytes have executed. rdp_drain waits for
+ * everything. RDP state other than the interface may be read only after
+ * rdp_drain. Turning it off drains.
+ */
+void rdp_set_async(Rdp *rdp, int on);
+void rdp_drain(Rdp *rdp);
+/* Testing (async): queued commands wait until something waits for them
+   (rdp_fence, rdp_drain), so a missing fence shows deterministically */
+void rdp_async_hold(Rdp *rdp);
+/* wait until no queued command may write [a, a + len) (read) or touch it
+   (write); addresses are taken mod 16 MiB as the RDP takes them */
+void rdp_fence(Rdp *rdp, uint32_t a, uint32_t len, int write);
+/* 256-byte pages: Majora's Mask clears a Z buffer at 0x500, just above the
+   exception vectors; 4 KiB pages made every interrupt wait for the clear */
+#define RDP_PAGE_SHIFT 8u
+/* For inline checks on hot paths: per RDRAM page, the sequence
+   number of the last queued command that may write it (guard_w) or touch
+   it (guard_rw); done: the last executed one. An access may go ahead
+   without rdp_fence when the page's number <= done (read with acquire).
+   NULL when async is off. */
+const uint64_t *rdp_guard_w(const Rdp *rdp);
+const uint64_t *rdp_guard_rw(const Rdp *rdp);
+const uint64_t *rdp_guard_done(const Rdp *rdp);
+/* Testing: count RDRAM accesses by executing commands outside the pages
+   their bound marked (0 when the bound is right). Works in both modes. */
+void rdp_check_bounds(int on);
+uint64_t rdp_bound_misses(void);
+/* Checking: commands whose bound state differed from the RDP's (state set
+   without a command, as tests do; 0 in a real run), then resynchronized */
+uint64_t rdp_bound_state_mismatches(void);
 uint32_t rdp_read(Rdp *rdp, unsigned reg);              /* reg 0..7 */
 void rdp_write(Rdp *rdp, unsigned reg, uint32_t value); /* reg 0..7 */
 

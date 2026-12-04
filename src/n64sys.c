@@ -97,10 +97,20 @@ static const uint32_t rdram_regs[16] = { 0xB4190010u, 0, 0x2B3B1A0Bu, 0, 0, 0, 0
                                          0, 0, 0, 0, 0, 0, 0, 0 };
 
 /* One byte of RDRAM as seen by DMA: beyond 8 MiB reads 0, writes are lost. */
+/* Every RDRAM access other than the CPU's fast path (which checks the same
+   guard) waits for queued RDP commands that may touch it (rdp_set_async) */
+_Static_assert(RDP_PAGE_SHIFT == VR4300_GUARD_SHIFT, "the CPU's guard pages are the RDP's");
+static inline void ram_guard(const N64Sys *s, uint32_t a, uint32_t len, int write) {
+    const uint64_t *g = write ? s->bus.guard_rw : s->bus.guard_w;
+    if (g && (g[(a & 0xFFFFFFu) >> RDP_PAGE_SHIFT] > __atomic_load_n(s->bus.guard_done, __ATOMIC_ACQUIRE) || len > 1))
+        rdp_fence((Rdp *)&s->rdp, a, len, write);
+}
 static uint8_t rdram_get(const N64Sys *s, uint32_t a) {
+    ram_guard(s, a, 1, 0);
     return a < N64_RDRAM_SIZE ? s->rdram[a] : 0;
 }
 static void rdram_set(N64Sys *s, uint32_t a, uint8_t v) {
+    ram_guard(s, a, 1, 1);
     if (a < N64_RDRAM_SIZE)
         s->rdram[a] = v;
 }
@@ -589,6 +599,7 @@ static uint64_t cart_bus_read(N64Sys *s, uint32_t a, unsigned size) {
  */
 static void rdram_write_repeat(N64Sys *s, uint32_t address, unsigned size, uint64_t value) {
     uint32_t length = (s->mi_mode & 0x7Fu) + 1u;
+    ram_guard(s, address & ~0x7FFu, 0x808u, 1); /* NEXT wraps inside 2 KiB; the tail may pass it */
     if (size == 1) {
         value &= 0xFFFFFFFFu >> (24u - (address & 3u) * 8u);
         value = (uint32_t)((value << 24) | (value >> 8));
@@ -659,6 +670,7 @@ static int bus_read(void *ctx, uint64_t addr64, unsigned size, uint64_t *out) {
 }
 static int bus_read_(N64Sys *s, uint32_t a, unsigned size, uint64_t *out) {
     if (a < N64_RDRAM_SIZE) {
+        ram_guard(s, a, size, 0);
         *out = get_be(s->rdram + a, size);
     } else if (a < 0x03F00000u) {
         *out = 0; /* unmapped RDRAM space */
@@ -709,6 +721,7 @@ static int bus_write_(N64Sys *s, uint32_t a, unsigned size, uint64_t val) {
         s->bus.fast_ram_writes = 1;
         rdram_write_repeat(s, a, size, val);
     } else if (a < N64_RDRAM_SIZE) {
+        ram_guard(s, a, size, 1);
         put_be(s->rdram + a, size, val);
     } else if (a < 0x04000000u) {
         /* unmapped RDRAM space, RDRAM registers: ignored */
@@ -888,7 +901,22 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     return 0;
 }
 
+void n64sys_set_rdp_async(N64Sys *s, int on) {
+    rdp_set_async(&s->rdp, on);
+    s->bus.guard_w = rdp_guard_w(&s->rdp);
+    s->bus.guard_rw = rdp_guard_rw(&s->rdp);
+    s->bus.guard_done = rdp_guard_done(&s->rdp);
+}
+
+void n64sys_scanout(N64Sys *s, ViFrame *out) {
+    uint32_t a, len;
+    vi_read_range(s->vi, &a, &len);
+    rdp_fence(&s->rdp, a, len, 0);
+    vi_scanout(s->vi, s->rdram, N64_RDRAM_SIZE, out);
+}
+
 void n64sys_free(N64Sys *s) {
+    n64sys_set_rdp_async(s, 0);
     free(s->rdram);
     free(s->rdram_hidden);
     s->rdram = NULL;
@@ -994,6 +1022,7 @@ static uint32_t random_advance(uint32_t r, uint32_t wired, uint64_t n) {
 static uint64_t idle_run_rsp(N64Sys *s, uint64_t max_steps, uint64_t head, uint32_t pa) {
     Vr4300 *c = &s->cpu;
     uint32_t w0, w1, w;
+    ram_guard(s, pa, 8, 0);
     memcpy(&w0, s->rdram + pa, 4);
     memcpy(&w1, s->rdram + pa + 4, 4);
     uint64_t steps = 0;
@@ -1010,6 +1039,7 @@ static uint64_t idle_run_rsp(N64Sys *s, uint64_t max_steps, uint64_t head, uint3
     for (;;) {
         if (steps >= max_steps || vr4300_interrupt_pending(c))
             return steps;
+        ram_guard(s, pa, (pa & 0xFFFu) > 0xFF8u ? 8u : 1u, 0);
         memcpy(&w, s->rdram + pa + 4u * (unsigned)(steps & 1u), 4);
         if (w != ((steps & 1u) ? w1 : w0))
             return steps;
@@ -1037,6 +1067,7 @@ static uint64_t idle_run_rsp(N64Sys *s, uint64_t max_steps, uint64_t head, uint3
                     stop = 1;
                 }
             }
+            if (stop) ram_guard(s, pa, (pa & 0xFFFu) > 0xFF8u ? 8u : 1u, 0);
             if (stop && (vr4300_interrupt_pending(c) || memcmp(s->rdram + pa, &w0, 4) || memcmp(s->rdram + pa + 4, &w1, 4)))
                 break;
         }
@@ -1080,6 +1111,7 @@ uint64_t n64sys_idle_skip(N64Sys *s, uint64_t max_steps) {
     uint32_t pa = (uint32_t)head & 0x1FFFFFFFu;
     if (pa + 8 > N64_RDRAM_SIZE)
         return 0;
+    ram_guard(s, pa, 8, 0);
     uint32_t w0 = (uint32_t)get_be(s->rdram + pa, 4), w1 = (uint32_t)get_be(s->rdram + pa + 4, 4);
     int self_jump = w0 == (0x08000000u | (((uint32_t)head >> 2) & 0x03FFFFFFu));
     if ((w0 != 0x1000FFFFu && !self_jump) || w1 != 0)

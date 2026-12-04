@@ -29,5 +29,7 @@ typedef struct ViFrame {
 
 /* vi: the 14 VI registers (CTRL .. Y_SCALE); rdram big-endian bytes. */
 void vi_scanout(const uint32_t vi[14], const uint8_t *rdram, uint32_t rdram_size, ViFrame *out);
+/* The RDRAM bytes vi_scanout reads: [*a, *a + *len) mod 16 MiB (len 0: none) */
+void vi_read_range(const uint32_t vi[14], uint32_t *a, uint32_t *len);
 
 #endif
