@@ -2222,8 +2222,11 @@ static void test_rdp_tex_rect_position(void) {
 /* Wiki: "In FILL mode this behaves identically to Fill Rectangle, the
    texturing properties are ignored" (inclusive edges, fill color); COPY
    mode: a later step (counted). 2-cycle with textures and the texture
-   modes not done yet (bilinear, TLUT, perspective, LOD, LOD fraction):
-   counted, nothing drawn. */
+   modes not done yet (bilinear, perspective, LOD, LOD fraction): counted,
+   nothing drawn.
+   History: until step 3d-2b flags[1] was TLUT (bit 47); TLUT draws from
+   3d-2b on (tests "test_rdp_tlut_*"), so it is now detail texture (bit 50),
+   still not drawn. */
 static void test_rdp_tex_rect_modes_not_yet(void) {
     reset();
     uint64_t r[2];
@@ -2237,7 +2240,7 @@ static void test_rdp_tex_rect_modes_not_yet(void) {
     uint64_t cc[3] = { c_modes(2), r[0], r[1] };
     tex_draw(cc, 3);
     CHECK_EQ(rdp.not_drawn, 1);
-    const uint64_t flags[5] = { 1ull << 45, 1ull << 47, 1ull << 51, 1ull << 48, 0 };
+    const uint64_t flags[5] = { 1ull << 45, 1ull << 50, 1ull << 51, 1ull << 48, 0 };
     for (unsigned k = 0; k < 6; k++) {
         reset();
         uint64_t om = k < 5 ? (PASS_OM | 1ull << 43 | flags[k]) : PASS_OM2;
@@ -2295,6 +2298,140 @@ static void test_rdp_tex_mutation_gaps(void) {
     rdp.tmem[1] = 0x01; /* b 0, a 1: A = 0 */
     tex_draw(c4, 6);
     CHECK_EQ(red(0, 0), 0);
+}
+
+/* ---- step 3d-2b: TLUT (palette) sampling ----------------------------------- */
+
+static void put16(uint8_t *m, uint32_t a, uint16_t v) { m[a] = (uint8_t)(v >> 8); m[a + 1] = (uint8_t)v; }
+/* Palette entry k's color: RGBA 5551 (tlut_type 0) or IA 88 (1) */
+static void m_entry(uint16_t e, unsigned ia, int32_t c[4]) {
+    if (!ia) { c[0] = rep5m((uint32_t)e >> 11); c[1] = rep5m((uint32_t)e >> 6); c[2] = rep5m((uint32_t)e >> 1); c[3] = (e & 1u) ? 255 : 0; }
+    else { c[0] = c[1] = c[2] = e >> 8; c[3] = e & 0xFF; }
+}
+/* The palette index of texel (u, v): wiki "Set Tile": CI4's index is the
+   tile's palette and the nibble, CI8's the byte. NOT FROM THE WIKI
+   (angrylion): every 4-bit format but YUV indexes like CI4 (4-bit YUV: the
+   texel's byte's upper nibble, no palette), every 8-bit format and YUV
+   16/32 with the byte at the 8-bit address, other 16/32-bit formats with
+   the upper byte of the halfword at the 16-bit address; the low half of
+   TMEM only. */
+static uint32_t m_tlut_idx(unsigned fmt, unsigned size, unsigned tmem, unsigned line, unsigned pal, uint32_t u, uint32_t v) {
+    const uint8_t *tm = rdp.tmem;
+    if (size == 0 && fmt != 1) {
+        uint8_t b = tm[m_taddr(tmem, line, u, v, 4) & 0x7FFu];
+        return (pal << 4 | ((u & 1u) ? (b & 0xFu) : (uint32_t)(b >> 4))) & 0xFFu;
+    }
+    if (size == 0) return (uint32_t)tm[m_taddr(tmem, line, u, v, 8) & 0x7FFu] >> 4;
+    if (size == 1 || fmt == 1) return tm[m_taddr(tmem, line, u, v, 8) & 0x7FFu];
+    return tm[m_taddr(tmem, line, u, v, 16) & 0x7FEu];
+}
+
+/* Wiki: with tlut_en (other modes bit 47) the texel indexes the palette in
+   the upper half of TMEM, entry i at halfword 0x400 + 4 i (Load TLUT stores
+   each entry four times), of type RGBA16 (tlut_type 0) or IA16 (1). Palettes
+   loaded by LOAD_TLUT from RDRAM: every tile format/size, both types, random
+   TMEM, fractional coordinates (the four equal copies make the sample exact
+   whatever the fraction). Then the YUV conversion (bi_lerp_0 = 0) of the
+   entry: R = B + K0 G etc. (the "Y" being the entry's blue). */
+static void test_rdp_tlut_point(void) {
+    static const unsigned fs[][2] = { { 2, 0 }, { 2, 1 }, { 3, 0 }, { 4, 0 }, { 0, 0 }, { 1, 0 }, { 3, 1 }, { 4, 1 }, { 0, 2 }, { 3, 2 }, { 2, 2 }, { 1, 2 }, { 0, 3 }, { 1, 1 } };
+    for (unsigned t = 0; t < 560; t++) {
+        unsigned fmt = fs[t % 14][0], size = fs[t % 14][1], ia = (t / 14) & 1u, alpha = (t / 28) & 1u, conv = t >= 420;
+        unsigned line = 1 + rnd(6), tm = rnd(0x80), pal = rnd(16), tn = rnd(8), tn2 = (tn + 1) & 7u;
+        uint32_t w = 1 + rnd(14), h = 1 + rnd(6);
+        int32_t s0 = (int32_t)rnd(12 * 32), t0 = (int32_t)rnd(10 * 32);
+        int32_t dsdx = (int32_t)rnd(2 << 10), dtdy = (int32_t)rnd(2 << 10);
+        reset();
+        for (unsigned i = 0; i < 0x1000; i++) rdp.tmem[i] = (uint8_t)rnd(256);
+        for (unsigned i = 0; i < 256; i++) put16(ram, TEX + 2 * i, (uint16_t)rnd(0x10000));
+        int32_t k[4] = { 0, 0, 0, 0 };
+        uint64_t cv = 0x2Cull << 56;
+        for (int i = 0; i < 4; i++) {
+            k[i] = (int32_t)rnd(512) - 256;
+            cv |= (uint64_t)((uint32_t)k[i] & 0x1FFu) << (45 - 9 * i);
+        }
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, w << 2, h << 2, tn, s0, t0, dsdx, dtdy);
+        uint64_t om = PASS_OM | 1ull << 47 | (uint64_t)ia << 46 | (conv ? 0 : 1ull << 43);
+        uint64_t c[10] = { om, alpha ? CC_TEX0_ALPHA : CC_TEX0, cv, c_teximg(0, 2, 256, TEX), c_settile(0, 0, 0, 0x100, tn2, 0),
+                           c_tilecmd(0x30, 0, 0, 255 << 2, 0, tn2), c_settile(fmt, size, line, tm, tn, pal),
+                           c_tilecmd(0x32, 0, 0, 63 << 2, 63 << 2, tn), r[0], r[1] };
+        tex_draw(c, 10);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t u = (uint32_t)((s0 * 32 + dsdx * (int32_t)x) >> 10), v = (uint32_t)((t0 * 32 + dtdy * (int32_t)y) >> 10);
+                uint32_t idx = m_tlut_idx(fmt, size, tm, line, pal, u, v);
+                int32_t e[4];
+                m_entry(ram16(TEX + 2 * idx), ia, e);
+                if (conv) {
+                    int32_t R = e[2] + (((2 * k[0] + 1) * e[1] + 0x80) >> 8);
+                    int32_t G = e[2] + (((2 * k[1] + 1) * e[0] + (2 * k[2] + 1) * e[1] + 0x80) >> 8);
+                    int32_t B = e[2] + (((2 * k[3] + 1) * e[0] + 0x80) >> 8);
+                    e[0] = R; e[1] = G; e[3] = e[2]; e[2] = B;
+                }
+                if (alpha) e[0] = e[1] = e[2] = e[3];
+                uint32_t want = (uint32_t)m_c9(e[0]) << 24 | (uint32_t)m_c9(e[1]) << 16 | (uint32_t)m_c9(e[2]) << 8 | 0xE0u;
+                bad += px32(x, y) != want;
+            }
+        if (bad) printf("    tlut_point %u: fmt %u size %u ia %u alpha %u conv %u: %u bad\n", t, fmt, size, ia, alpha, conv, bad);
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(rdp.not_drawn, 0);
+    }
+}
+
+/* When an entry's four copies differ (TMEM written other than by Load
+   TLUT), the point sample shows the hardware's filter (angrylion, NOT FROM
+   THE WIKI): the four copies are read as t0..t3 (reversed on the "upper"
+   triangle, sfrac + tfrac >= 32) and interpolated with the coordinate's
+   fraction, rounding; mid_texel (bit 44) at fraction (16, 16) averages all
+   four; a clamped coordinate's fraction is 0; for YUV-format tiles R/G use
+   the halved s fraction (with s's low bit) and the B/A copies are read the
+   other way; without bi_lerp_0 the YUV conversion takes Y from the B/A
+   copy and U/V from the R/G one. IA16 entries, CI8 index 0. Expected values
+   computed by a separate transcription of angrylion's formulas, one checked
+   by hand: (16, 16) upper is 0x10 + (16 * 0x18 + 16 * 0x60 + 16) >> 5 = 0x4C.
+   History: in 3d-2b's first version the copies were hi 0x10/0x30/0x50/0xF0
+   with 5 cases; mutation testing showed that symmetric set hid the copy
+   order, the rounding and the upper threshold, so the copies are now
+   asymmetric (all 5 cases kept, expectations recomputed) and 5 cases added;
+   a second mutation run added the rounding fractions (1, 0) and (2, 30),
+   a t clamp, and a copy set (0, 0, 0, 0x15) where the centre formula's ~t3
+   (= -t3 - 1) shows: 0x15 * 64 - 64 + 0xC0 >> 8 = 5 (6 with -t3). */
+static void test_rdp_tlut_copies_filter(void) {
+    static const struct { int32_t s, t; unsigned mid, fmt, sh, conv; uint32_t want; unsigned th, alt; } cs[] = {
+        { 0, 0, 0, 2, 15, 0, 0x10101000u, 15, 0 },   /* lower, fraction 0: copy 0 */
+        { 16, 16, 0, 2, 15, 0, 0x4C4C4C00u, 15, 0 }, /* upper */
+        { 16, 16, 1, 2, 15, 0, 0x5C5C5C00u, 15, 0 }, /* centre */
+        { 48, 16, 0, 2, 0, 0, 0x40404000u, 15, 0 },  /* s clamped (sh 0): sfrac 0 */
+        { 16, 16, 0, 1, 15, 0, 0x46464C00u, 15, 0 }, /* YUV tile: R/G lower (sfracrg 8), B upper */
+        { 3, 5, 0, 2, 15, 0, 0x21212100u, 15, 0 },   /* lower, rounding */
+        { 20, 30, 0, 2, 15, 0, 0x1F1F1F00u, 15, 0 }, /* upper, rounding */
+        { 7, 9, 0, 2, 15, 0, 0x30303000u, 15, 0 },
+        { 25, 25, 1, 2, 15, 0, 0x2A2A2A00u, 15, 0 }, /* mid_texel away from the centre: ordinary */
+        { 16, 16, 0, 1, 15, 1, 0x15071000u, 15, 0 }, /* YUV tile converted, K = 40, -90, 17, -3 */
+        { 1, 0, 0, 2, 15, 0, 0x11111100u, 15, 0 },   /* lower: the rounding carries */
+        { 2, 30, 0, 2, 15, 0, 0x2D2D2D00u, 15, 0 },  /* upper: the rounding carries */
+        { 16, 48, 0, 2, 15, 0, 0x1C1C1C00u, 0, 0 }, /* t clamped (th 0): tfrac 0, lower */
+        { 16, 16, 1, 2, 15, 0, 0x05050500u, 15, 1 }, /* centre, copies 0, 0, 0, 0x15 */
+    };
+    static const uint8_t hi[4] = { 0x10, 0x28, 0x70, 0xC8 }, lo[4] = { 0x05, 0x9A, 0x33, 0xE1 };
+    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+        reset();
+        memset(rdp.tmem, 0, sizeof rdp.tmem);
+        static const uint8_t hi2[4] = { 0, 0, 0, 0x15 };
+        for (unsigned q = 0; q < 4; q++) { rdp.tmem[0x800 + 2 * q] = cs[i].alt ? hi2[q] : hi[q]; rdp.tmem[0x801 + 2 * q] = lo[q]; }
+        unsigned th = cs[i].th;
+        uint64_t r[2];
+        c_texrect(r, 0, 0, 0, 1 << 2, 1 << 2, 0, cs[i].s, cs[i].t, 0, 0);
+        uint64_t om = PASS_OM | 1ull << 47 | 1ull << 46 | (cs[i].conv ? 0 : 1ull << 43) | (uint64_t)cs[i].mid << 44;
+        uint64_t cv = 0x2Cull << 56 | (uint64_t)(40u & 0x1FFu) << 45 | (uint64_t)((uint32_t)-90 & 0x1FFu) << 36 |
+                      (uint64_t)(17u & 0x1FFu) << 27 | (uint64_t)((uint32_t)-3 & 0x1FFu) << 18;
+        uint64_t c[7] = { om, CC_TEX0, cv, c_settile(cs[i].fmt, 1, 2, 0, 0, 0), c_tilecmd(0x32, 0, 0, cs[i].sh << 2, th << 2, 0), r[0], r[1] };
+        tex_draw(c, 7);
+        if (px32(0, 0) != (cs[i].want | 0xE0u)) printf("    copies_filter case %u\n", i);
+        CHECK_EQ(px32(0, 0), cs[i].want | 0xE0u);
+    }
 }
 
 void run_rdp_tests(void) {
@@ -2362,4 +2499,6 @@ void run_rdp_tests(void) {
     RUN(test_rdp_tex_rect_position);
     RUN(test_rdp_tex_rect_modes_not_yet);
     RUN(test_rdp_tex_mutation_gaps);
+    RUN(test_rdp_tlut_point);
+    RUN(test_rdp_tlut_copies_filter);
 }

@@ -1169,3 +1169,42 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,447,542 checks, 0 failures.
 - nemu64-test: 46, unchanged (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3d-2b: TLUT (palette) point sampling (2026-12-03)
+
+**What's in it:** textures with tlut_en (other modes bit 47) in 1-cycle point sampling. Both entry types: RGBA16 (tlut_type 0) and IA16 (1). The YUV conversion applies to the looked-up entry when bi_lerp_0 is 0.
+
+**Not yet:** bilinear filtering (TLUT bilinear included), 2-cycle texturing, perspective, LOD and detail.
+
+**From the wiki:**
+- The texel indexes the palette in the upper half of TMEM.
+- CI4's index is the tile palette plus the nibble; CI8's is the byte.
+- Entries are RGBA16 or IA16 by tlut_type.
+- Load TLUT quadruples each entry.
+
+**From angrylion (tex.c texture_pipeline_cycle TLUT branch, tmem.c fetch_texel_entlut_quadro_nearest, tile tlutswitch), NOT FROM THE WIKI:**
+- Index by tile kind:
+  - every 4-bit format except YUV indexes like CI4;
+  - 4-bit YUV uses the byte's upper nibble, with no palette;
+  - 8-bit formats, and YUV16/32, use the byte at the 8-bit address;
+  - other 16/32-bit formats use the halfword's upper byte;
+  - only the low half of TMEM is indexed.
+- The point sample still goes through the 3-texel filter over the entry's four copies, using the fraction. Copies are read reversed (index ^ 3) on the upper triangle (sfrac + tfrac ≥ 32). YUV tiles use a halved s fraction for R/G and read B/A in the other order. mid_texel averages all four copies at (16, 16). A clamped axis drops its fraction.
+- With equal copies, which Load TLUT always produces, the sample is exact. The filter only shows when TMEM holds unequal copies.
+
+**Test history:** in `test_rdp_tex_rect_modes_not_yet`, flags[1] was TLUT. It is now detail texture (bit 50), still not drawn, with a history comment.
+
+**Tests:**
+- `tlut_point`: 560 rectangles. Palettes go in through LOAD_TLUT from RDRAM. Covers all 14 tile kinds, both entry types, colour and alpha, fractional coordinates, and 140 with the YUV conversion and random K.
+- `tlut_copies_filter`: 14 cases with unequal copies. Expected values come from a separate Python transcription of angrylion's formulas, with two checked by hand.
+
+**Mutation check:**
+- First run: 27 mutants, 4 survived. Two more were void because they didn't compile.
+- The surviving cases used symmetric copy values (0x10/0x30/0x50/0xF0), which hid the copy order and the upper threshold. The copies are now asymmetric; the old 5 cases are kept with recomputed expectations and 5 cases were added.
+- Second run (9 mutants): the rounding constants, the centre formula's ~t3 and the t-clamp fraction survived. Fixed with fractions where rounding carries, a copy set exposing ~t3, and a t-clamp case.
+- Now 29 of 29 caught (27 first-run mutants, the 2 non-compiling ones rewritten, plus 2 added).
+
+**Results:**
+- Unit tests: 4,449,250 checks, 0 failures.
+- nemu64-test: 46, unchanged (cache only).
+- Dillon's: 26 of 26.
