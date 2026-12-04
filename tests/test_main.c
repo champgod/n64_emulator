@@ -38,6 +38,8 @@ int main(void) {
     run_vi_tests();
     printf("Front end: audio time-stretching\n");
     run_stretch_tests();
+    printf("Front end: key bindings, ROM list, home menu navigation\n");
+    run_frontend_tests();
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);

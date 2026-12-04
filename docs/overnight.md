@@ -2107,3 +2107,22 @@ Mutation check, all caught:
 - **Speed:** a 3600-field MM run takes 41–43 s with async against 54–55 s without.
   - Uncapped per-second: file select 69–73 VI/s (was 35–49), with one second at 52 during the transition into name entry; narration about 100; forest 65–88 (was 55–61).
 - **Not done yet:** the audio stretching itself is unchanged. With speed above 60, it should rarely kick in now.
+
+## n64run home menu and controls overlay (front end only)
+
+- **Home menu:** `./build/n64run` with no ROM opens a home screen listing the games in `roms/` (`--rom-dir DIR` for another folder). The layout follows the general console-home pattern: a row of large tiles, round buttons under it (Controls, ROM folder, Refresh, Quit), a clock, and a hint bar. All original drawing, with no third-party art or logos.
+  - Tiles show the header title (0x20, 20 bytes; the file name when it isn't ASCII), the region from 0x3E, and a SAVE badge when `rom.sav` exists.
+  - After a game has been played, its tile shows the last picture (`rom.z64.png`). Recently played games come first.
+  - Controls: arrows/WASD, a gamepad, or the mouse. Esc in a game started from the menu writes the save and returns home.
+- **Controls overlay:** F1, in a game or in the menu. The game waits and the audio pauses. Every N64 input has two key slots.
+  - Enter rebinds a slot. A key already in use swaps with it, so no key ever drives two inputs.
+  - Backspace clears a slot and F5 restores the defaults. Changes are saved to `n64run-keys.cfg` (`--keys PATH`). Esc and F1 are reserved.
+  - Gamepad buttons are still fixed.
+- **Code:** SDL-free logic is in `tools/frontend.c`, tested by `tests/test_frontend.c` (6 tests: defaults, swap, save/load and bad lines, all 3 header byte orders, scan and sort, navigation). The SDL drawing is in `tools/ui.c`, using SDL's built-in 8x8 font, so no font files are needed.
+  - `n64run.c`'s per-game code moved into `run_game()` and the audio state is reset for each game.
+  - The picture is now letterboxed at 4:3 instead of stretched to the window. In the default 640x480 window it looks the same.
+- **Checks:**
+  - `make test`: 4481669 checks, 0 failures.
+  - The 6000-field scripted MM run gives the same 6000 frame hashes and the same save bytes as the build at 18e1e32.
+  - Menu screens were rendered offscreen with a software renderer and inspected.
+  - Not checked: real keyboard and mouse input in a window. That needs a person.

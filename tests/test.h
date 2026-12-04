@@ -57,5 +57,6 @@ void run_rsp_tests(void);
 void run_rdp_tests(void);
 void run_vi_tests(void);
 void run_stretch_tests(void);
+void run_frontend_tests(void);
 
 #endif
