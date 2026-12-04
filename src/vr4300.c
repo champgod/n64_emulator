@@ -1276,9 +1276,11 @@ enum { HOP_ADD, HOP_SUB, HOP_MUL, HOP_DIV, HOP_SQRT, HOP_TO_S, HOP_TO_D, HOP_RIN
  */
 static uint64_t host_op(int op, uint64_t a, uint64_t b, int dbl, int rm, unsigned *exc) {
     uint64_t out = 0;
-    int saved = fegetround();
+    /* speed: the host stays in round-to-nearest between operations (every
+       change below is undone), so that mode needs no switch */
+    int saved = FE_TONEAREST;
+    if (rm != FE_TONEAREST) { saved = fegetround(); fesetround(rm); }
     feclearexcept(FE_ALL_EXCEPT);
-    fesetround(rm);
     if (op == HOP_W_TO_S || op == HOP_L_TO_S) {
         volatile int64_t vi = op == HOP_W_TO_S ? (int64_t)(int32_t)(uint32_t)a : (int64_t)a;
         volatile float vr = (float)vi;
@@ -1342,7 +1344,7 @@ static uint64_t host_op(int op, uint64_t a, uint64_t b, int dbl, int rm, unsigne
         }
     }
     *exc = host_exc(fetestexcept(FE_ALL_EXCEPT));
-    fesetround(saved);
+    if (rm != FE_TONEAREST) fesetround(saved);
     return out;
 }
 

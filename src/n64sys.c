@@ -649,9 +649,15 @@ static void rdram_write_repeat(N64Sys *s, uint32_t address, unsigned size, uint6
 
 /* ---- CPU bus ------------------------------------------------------------------------- */
 
+static void tick_resched(N64Sys *s);
+static int bus_read_(N64Sys *s, uint32_t a, unsigned size, uint64_t *out);
 static int bus_read(void *ctx, uint64_t addr64, unsigned size, uint64_t *out) {
     N64Sys *s = ctx;
     uint32_t a = (uint32_t)addr64;
+    if (a >= N64_RDRAM_SIZE) n64sys_sync(s); /* registers may show the clocks' effects */
+    return bus_read_(s, a, size, out);
+}
+static int bus_read_(N64Sys *s, uint32_t a, unsigned size, uint64_t *out) {
     if (a < N64_RDRAM_SIZE) {
         *out = get_be(s->rdram + a, size);
     } else if (a < 0x03F00000u) {
@@ -687,9 +693,17 @@ static int bus_read(void *ctx, uint64_t addr64, unsigned size, uint64_t *out) {
     return 0;
 }
 
+static int bus_write_(N64Sys *s, uint32_t a, unsigned size, uint64_t val);
 static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
     N64Sys *s = ctx;
     uint32_t a = (uint32_t)addr64;
+    if (a < N64_RDRAM_SIZE) return bus_write_(s, a, size, val);
+    n64sys_sync(s);
+    int r = bus_write_(s, a, size, val);
+    tick_resched(s); /* the write may change a period or start an event */
+    return r;
+}
+static int bus_write_(N64Sys *s, uint32_t a, unsigned size, uint64_t val) {
     if (a < 0x03F00000u && (s->mi_mode & 0x80u)) {
         s->mi_mode &= ~0x80u; /* repeat mode applies to one write */
         s->bus.fast_ram_writes = 1;
@@ -733,7 +747,15 @@ static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
 
 /* ---- VI timing --------------------------------------------------------------------- */
 
-void n64sys_tick(N64Sys *s, uint32_t pclocks) {
+static void vi_line_update(N64Sys *s) {
+    uint32_t htotal = s->vi[7] & 0xFFFu;
+    if (htotal != s->vi_line_htotal || !s->vi_line_len) {
+        s->vi_line_htotal = htotal;
+        s->vi_line_len = htotal ? (uint32_t)(((uint64_t)(htotal + 1u) * 93750000u + 24340906u) / 48681812u)
+                                : N64_PCLOCKS_PER_VI_LINE;
+    }
+}
+static void tick_raw(N64Sys *s, uint32_t pclocks) {
     if (s->cart_latch_valid) {
         s->cart_latch_age += pclocks;
         if (s->cart_latch_age >= N64_CART_LATCH_PCLOCKS)
@@ -742,12 +764,7 @@ void n64sys_tick(N64Sys *s, uint32_t pclocks) {
     if (s->ai_count && (s->ai[2] & 1u))
         ai_tick(s, pclocks);
     s->vi_line_clock += pclocks;
-    uint32_t htotal = s->vi[7] & 0xFFFu;
-    if (htotal != s->vi_line_htotal || !s->vi_line_len) {
-        s->vi_line_htotal = htotal;
-        s->vi_line_len = htotal ? (uint32_t)(((uint64_t)(htotal + 1u) * 93750000u + 24340906u) / 48681812u)
-                                : N64_PCLOCKS_PER_VI_LINE;
-    }
+    vi_line_update(s);
     uint32_t line = s->vi_line_len;
     while (s->vi_line_clock >= line) {
         s->vi_line_clock -= line;
@@ -763,6 +780,42 @@ void n64sys_tick(N64Sys *s, uint32_t pclocks) {
     }
 }
 
+/*
+ * Speed: n64sys_step counts PClocks (tick_pending) and applies them with
+ * tick_raw only when the next event is due (tick_left: the VI line end,
+ * the next AI sample, the cart latch's expiry) or before anything that
+ * reads or changes this state (CPU and RSP register accesses, the idle
+ * skip, n64sys_tick); tick_raw(n) is n times tick_raw(1) when no event
+ * falls before the last of them. Writes reschedule (a period may change).
+ */
+static void tick_resched(N64Sys *s) {
+    vi_line_update(s);
+    uint64_t left = s->vi_line_clock < s->vi_line_len ? s->vi_line_len - s->vi_line_clock : 1u;
+    if (s->ai_count && (s->ai[2] & 1u)) {
+        uint64_t period = (uint64_t)((s->ai[4] & 0x3FFFu) + 1u) * AI_CPU_CLOCK;
+        uint64_t k = s->ai_clock >= period ? 1u : (period - s->ai_clock + AI_VI_CLOCK - 1u) / AI_VI_CLOCK;
+        if (k < left) left = k;
+    }
+    if (s->cart_latch_valid) {
+        uint64_t k = s->cart_latch_age < N64_CART_LATCH_PCLOCKS ? N64_CART_LATCH_PCLOCKS - s->cart_latch_age : 1u;
+        if (k < left) left = k;
+    }
+    s->tick_left = left > 0x40000000u ? 0x40000000u : (uint32_t)left;
+}
+void n64sys_sync(N64Sys *s) {
+    if (s->tick_pending) {
+        uint32_t n = s->tick_pending;
+        s->tick_pending = 0;
+        tick_raw(s, n);
+    }
+    tick_resched(s);
+}
+void n64sys_tick(N64Sys *s, uint32_t pclocks) {
+    n64sys_sync(s);
+    tick_raw(s, pclocks);
+    tick_resched(s);
+}
+
 /* ---- RSP ------------------------------------------------------------------------- */
 
 /* The RSP's COP0 registers are the VR4300-visible SP registers (c0-c7,
@@ -773,32 +826,24 @@ static void rdp_interrupt(void *ctx) { mi_raise((N64Sys *)ctx, N64_MI_DP); }
 
 static uint32_t rsp_cop0_read(void *ctx, unsigned reg) {
     N64Sys *s = ctx;
+    n64sys_sync(s);
     return mmio_read32(s, (reg < 8 ? SP_REG_BASE : DP_BASE) + 4u * (reg & 7u));
 }
 
 static void rsp_cop0_write(void *ctx, unsigned reg, uint32_t v) {
     N64Sys *s = ctx;
+    n64sys_sync(s);
     mmio_write32(s, (reg < 8 ? SP_REG_BASE : DP_BASE) + 4u * (reg & 7u), v);
+    tick_resched(s);
 }
 
 /*
- * Run the RSP for `cpu_steps` CPU steps' worth of RCP cycles (2 per 3), one
+ * The RSP runs 2 RCP cycles per 3 CPU steps (n64sys_step, rsp_clock), one
  * instruction per cycle while not halted. SSTEP: "whenever SSTEP is set
  * while the RSP is running, RSP will pause itself before next instruction by
  * setting the HALT flag" (Interface). The cycle ratio is an approximation:
  * the RSP's own stalls are not modelled.
  */
-static void rsp_run(N64Sys *s, uint32_t cpu_steps) {
-    s->rsp_clock += 2u * cpu_steps;
-    while (s->rsp_clock >= 3u) {
-        s->rsp_clock -= 3u;
-        if (s->sp_status & N64_SP_HALTED)
-            continue;
-        rsp_step(&s->rsp);
-        if (s->sp_status & N64_SP_SSTEP)
-            s->sp_status |= N64_SP_HALTED;
-    }
-}
 
 /* ---- setup ------------------------------------------------------------------------- */
 
@@ -889,8 +934,18 @@ void n64sys_hle_boot(N64Sys *s) {
 
 Vr4300Result n64sys_step(N64Sys *s) {
     Vr4300Result r = vr4300_step_and_handle(&s->cpu, &s->bus);
-    n64sys_tick(s, 1);
-    rsp_run(s, 1);
+    if (++s->tick_pending >= s->tick_left) /* n64sys_tick(s, 1), applied lazily */
+        n64sys_sync(s);
+    /* rsp_run(s, 1): rsp_clock < 3 before, so at most one RSP step */
+    s->rsp_clock += 2u;
+    if (s->rsp_clock >= 3u) {
+        s->rsp_clock -= 3u;
+        if (!(s->sp_status & N64_SP_HALTED)) {
+            rsp_step(&s->rsp);
+            if (s->sp_status & N64_SP_SSTEP)
+                s->sp_status |= N64_SP_HALTED;
+        }
+    }
     return r;
 }
 
@@ -912,6 +967,7 @@ static uint32_t random_step(uint32_t r, uint32_t wired) { return r == wired ? 31
 
 uint64_t n64sys_idle_skip(N64Sys *s, uint64_t max_steps) {
     Vr4300 *c = &s->cpu;
+    n64sys_sync(s);
     uint64_t head = c->pc;
     if (c->cur_pc != head + 4 || !c->in_delay_slot || c->next_in_delay_slot || c->next_pc != head + 4)
         return 0;

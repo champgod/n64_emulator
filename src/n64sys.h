@@ -86,6 +86,10 @@ typedef struct N64Sys {
     uint32_t vi[14];
     uint32_t vi_line_clock;
     uint32_t vi_line_htotal, vi_line_len; /* speed: line length cached for this H_TOTAL */
+    /* speed: PClocks stepped but not yet applied to the VI line clock, AI
+       and cart latch, and PClocks until the next of their events; applied
+       at that event and before any register access (n64sys_sync) */
+    uint32_t tick_pending, tick_left;
     /* AI (0x04500000): ai[0] DRAM_ADDR, ai[2] CONTROL, ai[4] DACRATE, ai[5]
        BITRATE as written; the DMA queue (wiki: double-buffered) */
     uint32_t ai[6];
@@ -136,6 +140,12 @@ uint64_t n64sys_idle_skip(N64Sys *sys, uint64_t max_steps);
 static inline int n64sys_maybe_idle(const N64Sys *sys) {
     return sys->cpu.in_delay_slot && sys->cpu.cur_pc == sys->cpu.pc + 4;
 }
+
+/* Apply the PClocks n64sys_step has counted but not yet applied (the VI
+   line clock, AI and cart latch advance lazily between events): after it
+   vi_line_clock, ai_clock and cart_latch_age are exact. Register accesses
+   do it themselves; call it before reading those fields directly. */
+void n64sys_sync(N64Sys *sys);
 
 /* Advance the VI line counter by n PClocks (VI interrupt on V_INTR). */
 void n64sys_tick(N64Sys *sys, uint32_t pclocks);

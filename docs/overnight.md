@@ -1865,3 +1865,34 @@ This doesn't change emulation: the headless MM 600-field frame is byte-identical
 - Unit tests: 4,480,848 checks, 0 failures; also in the threaded and TSan builds.
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## CPU-side speed, step 1: lazy system clocks, single-step RSP clock, FPU rounding (2026-12-04)
+
+**Measured first** (quiet machine; MM 1,800 fields; release build):
+- 644M CPU steps executed (2.18 billion skipped as idle) and 308M RSP steps.
+- About 29 ns per CPU step and 25 ns per RSP step on the main thread.
+- A standalone microbenchmark (a simple KSEG0 loop through n64sys_step) runs at 14.9 ns/step. Removing the per-step system clock and RSP clocking (incorrect, used only as a bound) gives 11.2 ns, so that overhead is at most 25%. The CPU core itself is the larger part.
+
+**Changes:**
+- **Lazy clocks.** n64sys_step counts PClocks (`tick_pending`) and applies them with tick_raw only at the next event (`tick_left`: VI line end, next AI sample, cart latch expiry) or before anything that reads or changes that state (`n64sys_sync`: CPU accesses outside RDRAM, RSP COP0 accesses, the idle skip, n64sys_tick). Writes reschedule. tick_raw(n) equals n × tick_raw(1) when no event falls before the last of them; the idle skip already relies on this. `n64sys_sync()` is public. test_idle_skip_same now calls it before reading vi_line_clock/ai_clock directly (history comment in the test).
+- **RSP clocking.** The per-step RSP clock is inlined. rsp_clock < 3 holds before each step, so there is at most one RSP step per CPU step, and the rsp_run loop is gone.
+- **FPU.** host_op no longer saves, switches and restores the host rounding mode for round-to-nearest. The host is always in that mode between operations.
+
+**Test.** New `test_lazy_clock_same` uses `n64sys_sync()` after every step as the eager reference. Its program:
+- logs VI_CURRENT, AI_LEN and PI_STATUS;
+- changes H_TOTAL by up to 1792 just before 150 iterations without register accesses;
+- writes the cart (latch) every 4th iteration;
+- runs 10-line fields (frequent VI interrupts) and AI interrupts whose handler logs EPC.
+
+RDRAM (both logs) and CPU/VI/MI/AI/latch state must match.
+
+Mutation check (writing the test took several rounds: register reads apply the clocks themselves, so only interrupt timing during register-free stretches exposes a wrong deadline):
+- Caught: VI deadline +1, AI deadline +1, cart latch deadline ignored, no reschedule after a write.
+- Equivalent, kept as defensive: the sync before register reads (registers change only at events, which sync anyway) and the sync in RSP COP0 accesses (SP/DP registers don't show these clocks).
+
+**Results:**
+- MM 1,800 fields: frame hashes identical to before.
+- Time: 34.2 s → about 31.2 s, roughly 96% of full speed on average.
+- Unit tests: 4,480,956 checks, 0 failures (threaded build too).
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.

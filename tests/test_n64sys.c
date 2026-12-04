@@ -1341,6 +1341,7 @@ static void test_idle_skip_same(void) {
         const uint64_t N = 400000;
         idle_setup(77 + t, t & 1);
         for (uint64_t n = 0; n < N; n++) n64sys_step(&sys);
+        n64sys_sync(&sys); /* the clocks are applied lazily (history: added with tick_pending) */
         Vr4300 a = sys.cpu;
         N64Sys sa = sys; /* registers only (pointers are not compared) */
         unsigned samples_a = idle_samples;
@@ -1354,6 +1355,7 @@ static void test_idle_skip_same(void) {
             n++;
         }
         steps_total += N;
+        n64sys_sync(&sys);
         Vr4300 *b = &sys.cpu;
         int same = memcmp(a.gpr, b->gpr, sizeof a.gpr) == 0 && a.pc == b->pc && a.next_pc == b->next_pc &&
                    a.cur_pc == b->cur_pc && a.in_delay_slot == b->in_delay_slot &&
@@ -1375,6 +1377,91 @@ static void test_idle_skip_same(void) {
     CHECK_EQ(bad, 0);
     CHECK_EQ(skipped_total * 10 > steps_total * 8, 1); /* over 80% skipped */
     CHECK_EQ(handler_calls > 12, 1);                    /* interrupts were taken */
+}
+
+static N64Sys lazy_ref;
+/* ---- lazy clocks (speed): same as applying every PClock at once ----------------- */
+
+/* n64sys_step applies the VI line clock, AI and cart latch lazily
+   (tick_pending); n64sys_sync after every step is the eager reference. A
+   program polls VI_CURRENT, AI_LEN and PI_STATUS and logs every value to
+   RDRAM; every 4th iteration it changes H_TOTAL (the line length, by up
+   to 1792) just
+   before 150 iterations without register accesses (events then come from
+   the deadline alone, which the write must reschedule) and writes the
+   cart (the latch, seen by the next PI_STATUS read). The interrupt handler acknowledges VI and AI,
+   queues another 16-sample buffer and logs EPC, so the step at which
+   each interrupt is taken is compared too; 10-line fields make VI
+   interrupts frequent. Register reads apply the clocks themselves, so the
+   deadline matters for interrupts and, through them, EPC. Both runs must leave the same
+   CPU, VI, MI, AI state and RDRAM (both logs included). */
+static void test_lazy_clock_same(void) {
+    static uint8_t ram_a[N64_RDRAM_SIZE];
+    static const uint32_t prog[] = {
+        0x3C11A440u, 0x3C12A450u, 0x3C13A460u, 0x3C14B000u, 0x3C108020u,  /* lui s1 VI, s2 AI, s3 PI, s4 cart, s0 log */
+        0x8E280010u, 0xAE080000u, 0x8E490004u, 0xAE090004u,                /* loop: VI_CURRENT, AI_LEN to the log */
+        0x8E6A0010u, 0xAE0A0008u,                                          /* PI_STATUS to the log */
+        0x27390001u, 0x332B0003u, 0x15600005u, 0x00000000u,                /* t9++; every 4th iteration: */
+        0x00196180u, 0x318C07C0u, 0x258C0B54u, 0xAE2C001Cu,                /*   H_TOTAL = 2900 + ((t9 << 6) & 0x7C0),
+                                                                              a different length each time */
+        0x240D0096u, 0x25ADFFFFu, 0x15A0FFFEu, 0x00000000u,                /* 150 iterations without register
+                                                                              accesses: events come from the deadline */
+        0x15600002u, 0x00000000u, 0xAE990000u,                             /* every 4th: cart write (the latch, seen
+                                                                              by the PI_STATUS read just after) */
+        0x2610000Cu, 0x08000405u, 0x00000000u };                           /* s0 += 12; j loop */
+    unsigned bad = 0, distinct_line = 0, latch_seen = 0, interrupts = 0;
+    for (unsigned t = 0; t < 4; t++) {
+        const uint64_t N = 300000;
+        for (int run = 0; run < 2; run++) {
+            idle_setup(300 + t, 0);
+            for (unsigned i = 0; i < sizeof prog / 4; i++) put32be(sys.rdram + 0x1000 + 4 * i, prog[i]);
+            static const uint32_t handler[] = {
+                0x3C1AA440u, 0xAF400010u, 0x3C1AA450u, 0xAF40000Cu, 0x241B0040u, 0xAF5B0004u, /* ack VI, AI; queue */
+                0x3C1A8030u, 0x8F5A0000u, 0x401B7000u, 0xAF5B0000u, 0x275A0004u,              /* *ptr++ = EPC */
+                0x3C1B8030u, 0xAF7A0000u, 0x42000018u };
+            for (unsigned i = 0; i < sizeof handler / 4; i++) put32be(sys.rdram + 0x180 + 4 * i, handler[i]);
+            put32be(sys.rdram + 0x300000, 0x80300004u);
+            sys.cpu.cp0_compare = sys.cpu.cp0_count - 1u; /* no timer interrupt (the handler does not re-arm it) */
+            wr(0x04400018, 4, 20);                 /* V_SYNC: 10-line fields, a VI interrupt every 10 lines */
+            wr(0x0440000C, 4, 2u * (t % 10u));     /* V_INTR */
+            for (uint64_t n = 0; n < N; n++) {
+                n64sys_step(&sys);
+                if (run == 0) n64sys_sync(&sys); /* eager: every PClock applied at its step */
+            }
+            n64sys_sync(&sys);
+            if (run == 0) {
+                memcpy(ram_a, sys.rdram, N64_RDRAM_SIZE);
+                static N64Sys sa;
+                sa = sys;
+                for (uint32_t k = 0; k + 12 <= 0x80000; k += 12) {
+                    uint32_t v = get_be32(sys.rdram + 0x200000 + k), pi = get_be32(sys.rdram + 0x200000 + k + 8);
+                    if (k && v != get_be32(sys.rdram + 0x200000 + k - 12)) distinct_line++;
+                    latch_seen += (pi & 2u) != 0;
+                }
+                interrupts += (get_be32(sys.rdram + 0x300000) - 0x80300004u) / 4u;
+                /* keep the eager run's state for the comparison below */
+                memcpy(&lazy_ref, &sa, sizeof sa);
+            } else {
+                int same = memcmp(ram_a, sys.rdram, N64_RDRAM_SIZE) == 0 &&
+                           memcmp(lazy_ref.cpu.gpr, sys.cpu.gpr, sizeof sys.cpu.gpr) == 0 && lazy_ref.cpu.pc == sys.cpu.pc &&
+                           lazy_ref.cpu.cp0_count == sys.cpu.cp0_count && lazy_ref.cpu.cp0_cause == sys.cpu.cp0_cause &&
+                           memcmp(lazy_ref.vi, sys.vi, sizeof sys.vi) == 0 && lazy_ref.vi_line_clock == sys.vi_line_clock &&
+                           lazy_ref.mi_intr == sys.mi_intr && lazy_ref.ai_count == sys.ai_count && lazy_ref.ai_clock == sys.ai_clock &&
+                           memcmp(lazy_ref.ai_len, sys.ai_len, sizeof sys.ai_len) == 0 &&
+                           lazy_ref.cart_latch_valid == sys.cart_latch_valid && lazy_ref.cart_latch_age == sys.cart_latch_age &&
+                           lazy_ref.rsp_clock == sys.rsp_clock;
+                if (!same && bad < 3) printf("    lazy clocks differ: seed %u pc %llx/%llx line %u/%u ai %llu/%llu\n", t,
+                                             (unsigned long long)lazy_ref.cpu.pc, (unsigned long long)sys.cpu.pc,
+                                             lazy_ref.vi_line_clock, sys.vi_line_clock,
+                                             (unsigned long long)lazy_ref.ai_clock, (unsigned long long)sys.ai_clock);
+                bad += !same;
+            }
+        }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(distinct_line > 50, 1); /* the log saw the line counter move (about 100 lines per seed) */
+    CHECK_EQ(latch_seen > 100, 1);    /* and the cart latch set */
+    CHECK_EQ(interrupts > 20, 1);     /* interrupts were taken (EPC log) */
 }
 
 void run_n64sys_tests(void) {
@@ -1403,6 +1490,7 @@ void run_n64sys_tests(void) {
     RUN(test_ai_playback);
     RUN(test_cpu_fast_path_same);
     RUN(test_idle_skip_same);
+    RUN(test_lazy_clock_same);
     RUN(test_vi);
     RUN(test_hle_boot);
     RUN(test_cart_latch);
