@@ -2007,3 +2007,28 @@ Mutation check, all caught: compare window +1; Count increments swapped by phase
 - Dillon's: 26 of 26.
 - MM: 3,600 frames identical.
 - MM 3,600 fields with 1 RDP thread: user time 76.1/76.0 → 73.6/73.5 s.
+
+## RSP multiply group with NEON; portable fallback tested (2026-12-04)
+
+**Why.** VMADL/VMADM/VMADN/VMADH were about 60% of the RSP replay. Clang fully unrolls the 8-lane loops before its loop vectorizer runs, and SLP vectorization judged them unprofitable, so the code stayed scalar (about 256 instructions per VMADH).
+
+**Change.** `mul_neon` (AArch64 only, unless RSP_NO_SIMD) does the same arithmetic for all 12 multiplies:
+- 16×16→32-bit products (`vmull`), widened to 64 bits, scaled (×2, ×65536) and rounded (+0x8000);
+- added to the accumulator mod 2^48;
+- results from bits 47:16 as int32. The signed clamp is a saturating narrow (`vqmovn`, exactly [−32768, 32767]); the unsigned and low-slice clamps use masks.
+
+The portable MULOP stays for other hosts. The scalar products are now formed in 32 bits (all 16×16 products fit) and widened. New `make test-scalar` runs the unit tests with -DRSP_NO_SIMD.
+
+**New checks** (test_rsp_vu_clamping_wiki): the low slice for VMADL and VMADN, with bits 15:0 nonzero at, inside and beyond both bounds. Without them, dropping the low-side clamp went unseen. Both builds pass.
+
+**Mutation check of the NEON code:**
+- Caught: no low-side clamp; no unsigned high clamp; no rounding; no 48-bit mask; signed×unsigned treating unsigned as signed; wrong high half; the U×U product without its >>16; the accumulator not stored.
+- One survivor, equivalent: VMUDM's raw mid slice replaced by a clamped one. VMUDM does not accumulate and |S×U| < 2^31, so bits 47:16 always fit in 16 bits.
+
+**Results:**
+- Unit tests: 4,481,242 checks, 0 failures (NEON, scalar and threaded builds).
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+- MM: 3,600 frames identical.
+- RSP replay: 8.6 → 5.8 ns per instruction, same checksum.
+- MM 3,600 fields with 1 RDP thread: user time 74.1/74.1 → 71.5/71.1 s.

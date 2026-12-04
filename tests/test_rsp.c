@@ -849,6 +849,21 @@ static void test_rsp_vu_clamping_wiki(void) {
             CHECK_EQ(rsp.acc[i], (uint64_t)c[k].acc & 0xFFFFFFFFFFFFull);
         }
     }
+    /* Low slice (VMADN/VMADL; the reading in rsp.c, hardware per nemu64-test
+       VMADL/VMADN): bits 47:16 < -32768 -> 0x0000, > 32767 -> 0xFFFF, else
+       bits 15:0. Added with the NEON multiply code: no check had bits 15:0
+       nonzero below the range, so dropping the low bound went unseen. */
+    static const struct { int64_t acc; uint16_t low; } lc[] = {
+        { 0x1234, 0x1234 }, { -32768 * 65536LL + 0x1234, 0x1234 }, { -32769 * 65536LL + 0x1234, 0 },
+        { 32767 * 65536LL + 0x5678, 0x5678 }, { 32768 * 65536LL + 0x5678, 0xFFFF }, { -0x800000000000LL + 0x9ABC, 0 } };
+    for (unsigned k = 0; k < sizeof lc / sizeof *lc; k++) {
+        for (unsigned op = 0x0C; op <= 0x0E; op += 2) { /* VMADL, VMADN: + 0 * 0 */
+            reset();
+            for (unsigned i = 0; i < 8; i++) rsp.acc[i] = (uint64_t)lc[k].acc & 0xFFFFFFFFFFFFull;
+            exec1(vop(op, 2, 0, 0, 0));
+            for (unsigned i = 0; i < 8; i++) CHECK_EQ(vlane(rsp.vr[2], i), lc[k].low);
+        }
+    }
 }
 
 /* nemu64-test op_vector_arithmetic.rs: its per-lane models, ported as

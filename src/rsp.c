@@ -382,19 +382,96 @@ static uint8_t bsel_tab[16][8];
 /* speed: bits 47:16 as a signed 32-bit value, which is sext48(a) >> 16
    (a holds 48 bits); 32-bit selects vectorize */
 static inline int32_t acc_hi32(uint64_t a) { return (int32_t)(uint32_t)(a >> 16); }
-static uint16_t clamp_mid(uint64_t a) {
+__attribute__((unused)) static inline uint16_t clamp_mid(uint64_t a) { /* unused with NEON */
     int32_t x = acc_hi32(a);
     return (uint16_t)(x < -32768 ? -32768 : x > 32767 ? 32767 : x); /* 0x8000 / 0x7FFF */
 }
-static uint16_t clamp_low(uint64_t a) {
+__attribute__((unused)) static inline uint16_t clamp_low(uint64_t a) { /* unused with NEON */
     int32_t x = acc_hi32(a);
     return x < -32768 ? 0x0000 : x > 32767 ? 0xFFFF : (uint16_t)a;
 }
 /* Unsigned clamping (wiki): on bits 47:16, < 0 -> 0, > 32767 -> 65535. */
-static uint16_t clamp_unsigned(uint64_t a) {
+__attribute__((unused)) static inline uint16_t clamp_unsigned(uint64_t a) { /* unused with NEON */
     int32_t x = acc_hi32(a);
     return x < 0 ? 0 : x > 32767 ? 0xFFFF : (uint16_t)x;
 }
+
+/*
+ * Speed: the multiply group with AArch64 NEON (the compiler does not
+ * vectorize the portable form, MULOP below, which other hosts and
+ * `make test-scalar` use). Same arithmetic: 16 x 16 -> 32-bit products
+ * (vmull), widened to 64 bits, scaled (x2, x65536) and rounded (+0x8000)
+ * as MULOP does, added to the accumulator mod 2^48; results from bits
+ * 47:16 as int32: signed clamp = saturating narrow (vqmovn: [-32768,
+ * 32767], i.e. 0x8000/0x7FFF), unsigned and low-slice clamps with masks.
+ */
+#if defined(__aarch64__) && !defined(RSP_NO_SIMD)
+#include <arm_neon.h>
+#define RSP_NEON 1
+enum { P_SS, P_SU, P_US, P_UU16 };              /* products: S*S, S*U, U*S, (U*U) >> 16 */
+enum { O_MID, O_UNS, O_LOW, O_RAWLO, O_RAWMID }; /* clamp_mid, clamp_unsigned, clamp_low,
+                                                   (uint16_t)acc, (uint16_t)(acc >> 16) */
+static inline __attribute__((always_inline)) void mul_neon(uint64_t *acc, const uint16_t *s, const uint16_t *t,
+                                                           uint16_t *d, int pk, int sh, int rnd, int accum, int ok) {
+    int32x4_t p0, p1;
+    if (pk == P_SS) {
+        int16x8_t S = vreinterpretq_s16_u16(vld1q_u16(s)), T = vreinterpretq_s16_u16(vld1q_u16(t));
+        p0 = vmull_s16(vget_low_s16(S), vget_low_s16(T));
+        p1 = vmull_high_s16(S, T);
+    } else if (pk == P_SU) {
+        int16x8_t S = vreinterpretq_s16_u16(vld1q_u16(s));
+        uint16x8_t T = vld1q_u16(t);
+        p0 = vmulq_s32(vmovl_s16(vget_low_s16(S)), vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(T))));
+        p1 = vmulq_s32(vmovl_high_s16(S), vreinterpretq_s32_u32(vmovl_high_u16(T)));
+    } else if (pk == P_US) {
+        uint16x8_t S = vld1q_u16(s);
+        int16x8_t T = vreinterpretq_s16_u16(vld1q_u16(t));
+        p0 = vmulq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(S))), vmovl_s16(vget_low_s16(T)));
+        p1 = vmulq_s32(vreinterpretq_s32_u32(vmovl_high_u16(S)), vmovl_high_s16(T));
+    } else {
+        uint16x8_t S = vld1q_u16(s), T = vld1q_u16(t);
+        p0 = vreinterpretq_s32_u32(vshrq_n_u32(vmull_u16(vget_low_u16(S), vget_low_u16(T)), 16));
+        p1 = vreinterpretq_s32_u32(vshrq_n_u32(vmull_high_u16(S, T), 16));
+    }
+    int64x2_t q[4] = { vmovl_s32(vget_low_s32(p0)), vmovl_high_s32(p0), vmovl_s32(vget_low_s32(p1)), vmovl_high_s32(p1) };
+    const uint64x2_t m48 = vdupq_n_u64(0xFFFFFFFFFFFFull);
+    uint64x2_t a[4];
+    for (int k = 0; k < 4; k++) {
+        int64x2_t x = q[k];
+        if (sh == 1) x = vshlq_n_s64(x, 1);
+        else if (sh == 16) x = vshlq_n_s64(x, 16);
+        if (rnd) x = vaddq_s64(x, vdupq_n_s64(0x8000));
+        uint64x2_t u = vreinterpretq_u64_s64(x);
+        if (accum) u = vaddq_u64(u, vld1q_u64(acc + 2 * k));
+        a[k] = vandq_u64(u, m48);
+        vst1q_u64(acc + 2 * k, a[k]);
+    }
+    int32x4_t h0 = vreinterpretq_s32_u32(vcombine_u32(vshrn_n_u64(a[0], 16), vshrn_n_u64(a[1], 16)));
+    int32x4_t h1 = vreinterpretq_s32_u32(vcombine_u32(vshrn_n_u64(a[2], 16), vshrn_n_u64(a[3], 16)));
+    uint16x8_t out;
+    if (ok == O_MID) {
+        out = vreinterpretq_u16_s16(vcombine_s16(vqmovn_s32(h0), vqmovn_s32(h1)));
+    } else if (ok == O_RAWMID) {
+        out = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(h0)), vmovn_u32(vreinterpretq_u32_s32(h1)));
+    } else {
+        uint16x8_t gt = vcombine_u16(vmovn_u32(vcgtq_s32(h0, vdupq_n_s32(32767))),
+                                     vmovn_u32(vcgtq_s32(h1, vdupq_n_s32(32767))));
+        if (ok == O_UNS) {
+            out = vorrq_u16(vcombine_u16(vqmovun_s32(h0), vqmovun_s32(h1)), gt);
+        } else {
+            uint32x4_t l0 = vcombine_u32(vmovn_u64(a[0]), vmovn_u64(a[1]));
+            uint32x4_t l1 = vcombine_u32(vmovn_u64(a[2]), vmovn_u64(a[3]));
+            out = vcombine_u16(vmovn_u32(l0), vmovn_u32(l1));
+            if (ok == O_LOW) {
+                uint16x8_t lt = vcombine_u16(vmovn_u32(vcltq_s32(h0, vdupq_n_s32(-32768))),
+                                             vmovn_u32(vcltq_s32(h1, vdupq_n_s32(-32768))));
+                out = vbicq_u16(vorrq_u16(out, gt), lt);
+            }
+        }
+    }
+    vst1q_u16(d, out);
+}
+#endif
 
 /* ---- vector unit: single-lane instructions (step 2d) ------------------------ */
 
@@ -493,7 +570,12 @@ static inline __attribute__((always_inline)) void exec_vu_k(Rsp *rsp, uint32_t i
        nemu64-test op_vm*.rs, as ares). vs is the S/U "first" operand. */
     /* speed: one loop per opcode (VMUL/VMAC selected outside the loop);
        the arithmetic is the same for each. */
-    /* speed: separate passes (products, accumulate, result) vectorize */
+    /* speed: separate passes (products, accumulate, result) vectorize; the
+       16 x 16-bit products fit in 32 bits (S*S, S*U: |p| < 2^31), so they
+       are formed in 32 bits and widened (NEON has no 64-bit multiply) */
+#define SS32(i) ((int32_t)(int16_t)s[i] * (int32_t)(int16_t)t[i])
+#define SU32(i) ((int32_t)(int16_t)s[i] * (int32_t)t[i])
+#define US32(i) ((int32_t)s[i] * (int32_t)(int16_t)t[i])
 #define MULOP(EXPR_P, ACCUM, OUT)                                         \
         {                                                                 \
             int64_t pr[8];                                                \
@@ -503,31 +585,40 @@ static inline __attribute__((always_inline)) void exec_vu_k(Rsp *rsp, uint32_t i
                 acc[i] = (ACCUM) ? acc48((int64_t)(acc[i] + (uint64_t)pr[i])) : acc48(pr[i]); \
             for (unsigned i = 0; i < 8; i++) d[i] = (OUT);                \
         }
+#ifdef RSP_NEON
+#define MULX(PK, SH, RND, ACC, OK, EXPR_P, OUT) mul_neon(acc, s, t, d, PK, SH, RND, ACC, OK); break;
+#else
+#define MULX(PK, SH, RND, ACC, OK, EXPR_P, OUT) MULOP(EXPR_P, ACC, OUT) break;
+#endif
     case 0x00: /* VMULF */
-        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2 + 0x8000, 0, clamp_mid(acc[i])) break;
+        MULX(P_SS, 1, 1, 0, O_MID, (int64_t)SS32(i) * 2 + 0x8000, clamp_mid(acc[i]))
     case 0x01: /* VMULU */
-        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2 + 0x8000, 0, clamp_unsigned(acc[i])) break;
+        MULX(P_SS, 1, 1, 0, O_UNS, (int64_t)SS32(i) * 2 + 0x8000, clamp_unsigned(acc[i]))
     case 0x08: /* VMACF */
-        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2, 1, clamp_mid(acc[i])) break;
+        MULX(P_SS, 1, 0, 1, O_MID, (int64_t)SS32(i) * 2, clamp_mid(acc[i]))
     case 0x09: /* VMACU */
-        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 2, 1, clamp_unsigned(acc[i])) break;
+        MULX(P_SS, 1, 0, 1, O_UNS, (int64_t)SS32(i) * 2, clamp_unsigned(acc[i]))
     case 0x04: /* VMUDL: U * U >> 16 */
-        MULOP((int64_t)(((uint32_t)s[i] * t[i]) >> 16), 0, (uint16_t)acc[i]) break;
+        MULX(P_UU16, 0, 0, 0, O_RAWLO, (int64_t)(((uint32_t)s[i] * t[i]) >> 16), (uint16_t)acc[i])
     case 0x0C: /* VMADL */
-        MULOP((int64_t)(((uint32_t)s[i] * t[i]) >> 16), 1, clamp_low(acc[i])) break;
+        MULX(P_UU16, 0, 0, 1, O_LOW, (int64_t)(((uint32_t)s[i] * t[i]) >> 16), clamp_low(acc[i]))
     case 0x05: /* VMUDM: S(vs) * U(vt) */
-        MULOP((int64_t)(int16_t)s[i] * t[i], 0, (uint16_t)(acc[i] >> 16)) break;
+        MULX(P_SU, 0, 0, 0, O_RAWMID, (int64_t)SU32(i), (uint16_t)(acc[i] >> 16))
     case 0x0D: /* VMADM */
-        MULOP((int64_t)(int16_t)s[i] * t[i], 1, clamp_mid(acc[i])) break;
+        MULX(P_SU, 0, 0, 1, O_MID, (int64_t)SU32(i), clamp_mid(acc[i]))
     case 0x06: /* VMUDN: U(vs) * S(vt) */
-        MULOP((int64_t)s[i] * (int16_t)t[i], 0, (uint16_t)acc[i]) break;
+        MULX(P_US, 0, 0, 0, O_RAWLO, (int64_t)US32(i), (uint16_t)acc[i])
     case 0x0E: /* VMADN */
-        MULOP((int64_t)s[i] * (int16_t)t[i], 1, clamp_low(acc[i])) break;
+        MULX(P_US, 0, 0, 1, O_LOW, (int64_t)US32(i), clamp_low(acc[i]))
     case 0x07: /* VMUDH: S * S << 16 */
-        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 65536, 0, clamp_mid(acc[i])) break;
+        MULX(P_SS, 16, 0, 0, O_MID, (int64_t)SS32(i) * 65536, clamp_mid(acc[i]))
     case 0x0F: /* VMADH */
-        MULOP((int64_t)(int16_t)s[i] * (int16_t)t[i] * 65536, 1, clamp_mid(acc[i])) break;
+        MULX(P_SS, 16, 0, 1, O_MID, (int64_t)SS32(i) * 65536, clamp_mid(acc[i]))
+#undef MULX
 #undef MULOP
+#undef SS32
+#undef SU32
+#undef US32
     /* NOT FROM THE WIKI (hardware: nemu64-test VMULQ, VMACQ, VRNDN, VRNDP;
        algorithm as ares). */
     case 0x03: /* VMULQ */
