@@ -728,6 +728,7 @@ static int interrupt_pending(const Vr4300 *cpu) {
     return (st & VR4300_STATUS_IE) && !(st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)) &&
            (cpu->cp0_cause & st & VR4300_STATUS_IM_MASK) != 0;
 }
+int vr4300_interrupt_pending(const Vr4300 *cpu) { return interrupt_pending(cpu); }
 
 /* ---- loads and stores (16.2, pp.439-523) -------------------------------- */
 

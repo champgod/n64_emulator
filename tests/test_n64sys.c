@@ -1379,6 +1379,105 @@ static void test_idle_skip_same(void) {
     CHECK_EQ(handler_calls > 12, 1);                    /* interrupts were taken */
 }
 
+/* The idle skip with the RSP running (speed: idle_run_rsp) must equal plain
+   stepping. The RSP counts in a loop with a vector op; every 64 iterations
+   it DMAs its counter to RDRAM 0x380000 and raises an SP interrupt; every
+   4096 it halts (BREAK), so the halted path alternates with the running
+   one. The CPU's handler acknowledges VI, AI and SP, restarts the RSP,
+   re-arms Compare (timer interrupts too) and logs EPC and Cause; in seed 5
+   the RSP halts by setting SSTEP itself instead of BREAK, so the step at which each
+   interrupt is taken is compared, including interrupts between the
+   branch and its delay slot (BD set). */
+static void test_idle_skip_rsp_same(void) {
+    static uint8_t ram_a[N64_RDRAM_SIZE], spmem_a[0x2000];
+    static N64Sys sa;
+    static const uint32_t rsp_prog[] = {
+        0x20010000u,                              /* addi $1, $0, 0 */
+        0x20210001u, 0xAC010000u, 0x4A031047u,    /* loop: $1++; DMEM[0] = $1; vmudh */
+        0x3022003Fu, 0x1440FFFBu, 0x00000000u,    /* every 64th: */
+        0x30270FFFu, 0x14E00003u, 0x00000000u,    /*   every 4096th, before the interrupt (so the
+                                                     CPU is idle, a mutant survived otherwise): */
+        0x0000000Du, 0x00000000u,                 /*     break (seed 5: SSTEP set by the RSP
+                                                     itself, halting it after this instruction) */
+        0x40800000u, 0x30230FC0u, 0x3C040038u,    /*   SP_MEM_ADDR 0; $3 = ($1 & 0xFC0) */
+        0x00832025u, 0x40840800u, 0x20050007u,    /*   SP_DRAM_ADDR 0x380000 | $3 */
+        0x40851800u, 0x20060010u, 0x40862000u,    /*   WR_LEN 7 (8 bytes); SP_STATUS set interrupt */
+        0x08000001u, 0x00000000u };               /* j loop */
+    static const uint32_t handler[] = {
+        0x3C1AA440u, 0xAF400010u,                 /* ack VI */
+        0x3C1AA450u, 0xAF40000Cu, 0x241B0040u, 0xAF5B0004u, /* ack AI, queue a buffer */
+        0x3C1AA404u, 0x241B0029u, 0xAF5B0010u,    /* SP_STATUS: clear interrupt, halt, SSTEP */
+        0x3C1A8030u, 0x8F5B0000u,                 /* k1 = log pointer (0x80300000) */
+        0x40017000u, 0xAF610000u, 0x40016800u, 0xAF610004u, /* log EPC, Cause (before the
+                                                     Compare write clears IP7) */
+        0x277B0008u, 0xAF5B0000u,                 /* advance */
+        0x401B4800u, 0x277B0100u, 0x409B5800u,    /* Compare = Count + 256: timer interrupts
+                                                     compete with SP ones (a mutant survived at 3000) */
+        0x42000018u };                            /* eret */
+    unsigned bad = 0;
+    uint64_t skipped = 0, total = 0, ints = 0, bd = 0, dmas = 0, timer = 0;
+    for (unsigned t = 0; t < 6; t++) {
+        const uint64_t N = 400000;
+        for (int run = 0; run < 2; run++) {
+            idle_setup(500 + t, t & 1);
+            for (unsigned i = 0; i < sizeof handler / 4; i++) put32be(sys.rdram + 0x180 + 4 * i, handler[i]);
+            put32be(sys.rdram + 0x300000, 0x80300004u);
+            for (unsigned i = 0; i < sizeof rsp_prog / 4; i++) put32be(sys.spmem + 0x1000 + 4 * i, rsp_prog[i]);
+            wr(0x0430000C, 4, 0x2);       /* MI_MASK: SP too */
+            wr(0x04080000, 4, 0);         /* SP_PC */
+            wr(0x04040010, 4, 1);         /* clear halt: the RSP runs */
+            if (t == 5) { /* addi $6, $0, 0x40; mtc0 $6, SP_STATUS (a mutant survived without it) */
+                put32be(sys.spmem + 0x1000 + 4 * 10, 0x20060040u);
+                put32be(sys.spmem + 0x1000 + 4 * 11, 0x40862000u);
+            }
+            uint64_t n = 0;
+            while (n < N) {
+                uint64_t k = run ? n64sys_idle_skip(&sys, N - n) : 0;
+                if (k) { n += k; skipped += k; continue; }
+                n64sys_step(&sys);
+                n++;
+            }
+            n64sys_sync(&sys);
+            if (run == 0) {
+                sa = sys;
+                memcpy(ram_a, sys.rdram, N64_RDRAM_SIZE);
+                memcpy(spmem_a, sys.spmem, sizeof spmem_a);
+                uint32_t end = get_be32(sys.rdram + 0x300000) - 0x80300000u;
+                for (uint32_t k = 4; k + 8 <= end && k < 0x80000; k += 8) {
+                    ints++;
+                    bd += get_be32(sys.rdram + 0x300000 + k + 4) >> 31;
+                    timer += (get_be32(sys.rdram + 0x300000 + k + 4) >> 15) & 1u;
+                }
+                for (uint32_t k = 0; k < 0x1000; k += 64) dmas += get_be32(sys.rdram + 0x380000 + k) != 0;
+                continue;
+            }
+            total += N;
+            Vr4300 *a = &sa.cpu, *b = &sys.cpu;
+            int same = memcmp(a->gpr, b->gpr, sizeof a->gpr) == 0 && a->pc == b->pc && a->next_pc == b->next_pc &&
+                       a->cur_pc == b->cur_pc && a->in_delay_slot == b->in_delay_slot &&
+                       a->next_in_delay_slot == b->next_in_delay_slot && a->cp0_count == b->cp0_count &&
+                       a->count_phase == b->count_phase && a->cp0_compare == b->cp0_compare &&
+                       a->cp0_cause == b->cp0_cause && a->cp0_random == b->cp0_random && a->cp0_epc == b->cp0_epc &&
+                       a->cp0_status == b->cp0_status && memcmp(sa.vi, sys.vi, sizeof sa.vi) == 0 &&
+                       sa.vi_line_clock == sys.vi_line_clock && sa.mi_intr == sys.mi_intr &&
+                       sa.ai_clock == sys.ai_clock && sa.rsp_clock == sys.rsp_clock && sa.sp_status == sys.sp_status &&
+                       sa.rsp.pc == sys.rsp.pc && memcmp(sa.rsp.r, sys.rsp.r, sizeof sa.rsp.r) == 0 &&
+                       memcmp(spmem_a, sys.spmem, sizeof spmem_a) == 0 && memcmp(ram_a, sys.rdram, N64_RDRAM_SIZE) == 0;
+            if (!same && bad < 3)
+                printf("    idle skip (RSP running) differs: seed %u pc %llx/%llx count %x/%x rsp pc %x/%x status %x/%x\n", t,
+                       (unsigned long long)a->pc, (unsigned long long)b->pc, a->cp0_count, b->cp0_count,
+                       sa.rsp.pc, sys.rsp.pc, sa.sp_status, sys.sp_status);
+            bad += !same;
+        }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(skipped * 10 > total * 7, 1); /* most steps skipped */
+    CHECK_EQ(ints > 200, 1);               /* interrupts were taken */
+    CHECK_EQ(bd > 0, 1);                   /* some between the branch and its delay slot */
+    CHECK_EQ(dmas > 30, 1);                /* the RSP ran and DMAed */
+    CHECK_EQ(timer > 50, 1);               /* Count = Compare interrupts (Cause IP7) */
+}
+
 static N64Sys lazy_ref;
 /* ---- lazy clocks (speed): same as applying every PClock at once ----------------- */
 
@@ -1490,6 +1589,7 @@ void run_n64sys_tests(void) {
     RUN(test_ai_playback);
     RUN(test_cpu_fast_path_same);
     RUN(test_idle_skip_same);
+    RUN(test_idle_skip_rsp_same);
     RUN(test_lazy_clock_same);
     RUN(test_vi);
     RUN(test_hle_boot);

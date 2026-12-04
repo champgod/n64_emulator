@@ -803,12 +803,13 @@ static void tick_resched(N64Sys *s) {
     s->tick_left = left > 0x40000000u ? 0x40000000u : (uint32_t)left;
 }
 void n64sys_sync(N64Sys *s) {
+    /* nothing pending: nothing changed since the last reschedule */
     if (s->tick_pending) {
         uint32_t n = s->tick_pending;
         s->tick_pending = 0;
         tick_raw(s, n);
+        tick_resched(s);
     }
-    tick_resched(s);
 }
 void n64sys_tick(N64Sys *s, uint32_t pclocks) {
     n64sys_sync(s);
@@ -965,13 +966,71 @@ Vr4300Result n64sys_step(N64Sys *s) {
  */
 static uint32_t random_step(uint32_t r, uint32_t wired) { return r == wired ? 31u : (r - 1u) & 63u; }
 
+/*
+ * With the RSP running (or a cart write latched) the passes are stepped one
+ * instruction at a time, like n64sys_step, with the CPU's part replaced by
+ * its known effect: the branch at head (state after it: cur_pc head, pc
+ * head + 4, next_pc head, next instruction in its delay slot), then the NOP
+ * (back to the state at entry). Random, Count/Compare, the system clocks
+ * and the RSP advance exactly as in n64sys_step. Stops before a step at
+ * which an interrupt would be taken (the caller then steps it: that step
+ * raises the interrupt as usual, also between the branch and its delay
+ * slot) and when the code at head changes (RSP DMA). Returns the steps
+ * done, possibly odd.
+ */
+static uint64_t idle_run_rsp(N64Sys *s, uint64_t max_steps, uint64_t head, uint32_t pa) {
+    Vr4300 *c = &s->cpu;
+    uint32_t w0, w1;
+    memcpy(&w0, s->rdram + pa, 4);
+    memcpy(&w1, s->rdram + pa + 4, 4);
+    uint64_t steps = 0;
+    for (;;) {
+        for (int half = 0; half < 2; half++) {
+            if (steps >= max_steps || vr4300_interrupt_pending(c))
+                return steps;
+            uint32_t w;
+            memcpy(&w, s->rdram + pa + 4u * (unsigned)half, 4);
+            if (w != (half ? w1 : w0))
+                return steps;
+            c->exc_ce = 0;
+            c->random_hold = 0;
+            if (!half) { /* the branch at head */
+                c->in_delay_slot = 0;
+                c->cur_pc = head;
+                c->pc = head + 4;
+                c->next_pc = head;
+                c->next_in_delay_slot = 1;
+            } else {     /* the NOP in its delay slot */
+                c->in_delay_slot = 1;
+                c->cur_pc = head + 4;
+                c->pc = head;
+                c->next_pc = head + 4;
+                c->next_in_delay_slot = 0;
+            }
+            c->cp0_random = random_step(c->cp0_random, c->cp0_wired);
+            c->count_phase ^= 1u; /* as vr4300_step */
+            if (c->count_phase == 0 && ++c->cp0_count == c->cp0_compare)
+                c->cp0_cause |= VR4300_CAUSE_IP7;
+            if (++s->tick_pending >= s->tick_left) /* as n64sys_step */
+                n64sys_sync(s);
+            s->rsp_clock += 2u;
+            if (s->rsp_clock >= 3u) {
+                s->rsp_clock -= 3u;
+                if (!(s->sp_status & N64_SP_HALTED)) {
+                    rsp_step(&s->rsp);
+                    if (s->sp_status & N64_SP_SSTEP)
+                        s->sp_status |= N64_SP_HALTED;
+                }
+            }
+            steps++;
+        }
+    }
+}
+
 uint64_t n64sys_idle_skip(N64Sys *s, uint64_t max_steps) {
     Vr4300 *c = &s->cpu;
-    n64sys_sync(s);
     uint64_t head = c->pc;
     if (c->cur_pc != head + 4 || !c->in_delay_slot || c->next_in_delay_slot || c->next_pc != head + 4)
-        return 0;
-    if (!(s->sp_status & N64_SP_HALTED) || s->cart_latch_valid)
         return 0;
     uint32_t st = c->cp0_status;
     if (!c->mmu || (st & (VR4300_STATUS_KSU_MASK | VR4300_STATUS_KX)) ||
@@ -984,6 +1043,9 @@ uint64_t n64sys_idle_skip(N64Sys *s, uint64_t max_steps) {
     int self_jump = w0 == (0x08000000u | (((uint32_t)head >> 2) & 0x03FFFFFFu));
     if ((w0 != 0x1000FFFFu && !self_jump) || w1 != 0)
         return 0;
+    if (!(s->sp_status & N64_SP_HALTED) || s->cart_latch_valid)
+        return idle_run_rsp(s, max_steps, head, pa);
+    n64sys_sync(s); /* the clocks below must be exact */
     if ((st & VR4300_STATUS_IE) && !(st & (VR4300_STATUS_EXL | VR4300_STATUS_ERL)) &&
         (c->cp0_cause & st & VR4300_STATUS_IM_MASK))
         return 0; /* an interrupt is taken at the next step */

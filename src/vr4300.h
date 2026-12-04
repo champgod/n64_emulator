@@ -286,4 +286,7 @@ void vr4300_take_exception(Vr4300 *cpu);
    step's result (VR4300_EXCEPTION means the handler is now the next PC). */
 Vr4300Result vr4300_step_and_handle(Vr4300 *cpu, const Vr4300Bus *bus);
 
+/* An interrupt is taken at the next step (sampled at instruction boundaries). */
+int vr4300_interrupt_pending(const Vr4300 *cpu);
+
 #endif

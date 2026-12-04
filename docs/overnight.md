@@ -1896,3 +1896,34 @@ Mutation check (writing the test took several rounds: register reads apply the c
 - Unit tests: 4,480,956 checks, 0 failures (threaded build too).
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## Speed, step 2: idle skip while the RSP runs; per-second profile of MM (2026-12-04)
+
+**Why.** The user reported large frame-rate drops. A per-second measurement (60 fields per sample) over 3,600 fields showed the cause. The first ~15 game seconds (the opening cutscene, used for all earlier benchmarks) run near full speed. From about game second 16, in heavier scenes, speed fell to 14–35 fps. Profiling that stretch (non-LTO build, main thread):
+- RSP about 33%, CPU about 33%, serial RDP about 16%. The RDP workers were mostly idle.
+- About 14% was n64sys_sync inside n64sys_idle_skip. That was a regression from step 1: the idle skip synced, and so recomputed every deadline, before discovering it could not skip because the RSP was running. The CPU spends much of these scenes in libultra's idle loop waiting for the RSP.
+
+**Changes:**
+- n64sys_sync only reschedules when it applied pending PClocks. Nothing else changes the deadlines without rescheduling itself; writes do.
+- n64sys_idle_skip does its cheap checks before syncing.
+- New `idle_run_rsp`: with the RSP running (or a cart write latched), idle passes are stepped one instruction at a time as n64sys_step does. The CPU's part is replaced by the known effect of the branch and of its delay-slot NOP. Random, Count/Compare (IP7), the lazy clocks, the RSP clock and step, and SSTEP all advance as in n64sys_step. It stops before any step at which an interrupt would be taken; the caller then steps that one normally, so an interrupt between the branch and its delay slot gets BD/EPC exactly as before. It also stops if the code at the loop changes. It may return an odd count.
+- `vr4300_interrupt_pending()` is now public.
+
+**Test.** New `test_idle_skip_rsp_same`, compared against plain stepping over 6 seeds × 400,000 steps:
+- The RSP program counts with a vector op; every 64 iterations it DMAs to RDRAM and raises an SP interrupt; every 4,096 it halts. Seed 5 halts by setting SSTEP on itself, while the CPU idles.
+- The CPU handler acknowledges VI/AI/SP, restarts the RSP, logs EPC and Cause, and re-arms Compare at +256 so timer interrupts compete with SP ones.
+- Requires: more than 70% of steps skipped, more than 200 interrupts, some with BD set, more than 50 timer interrupts, and DMAs seen.
+
+Mutation check:
+- Caught: no interrupt check before the delay-slot step; Random not stepped; IP7 not raised; wrong delay-slot flag; no SSTEP halt; deadline +1; sync never rescheduling.
+- Getting the IP7 and SSTEP mutants caught took three rounds of test changes (Compare too far, Cause logged after the Compare write cleared IP7, SSTEP only ever set during real steps).
+- Survives, defensive: the code-changed check, which only matters if the RSP DMAs over the idle loop.
+
+**Results:**
+- MM 3,600 fields: frame hashes identical to the previous build. The first 1,800 still match the original baseline.
+- Game seconds 16–60: average 32.3 → 47.0 fps; worst second 11.5 → 31.3 fps. Same loaded machine, back-to-back runs.
+- Unit tests: 4,481,130 checks, 0 failures (threaded build too).
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+
+**Still below 60 in heavy scenes.** What remains there is the RSP interpreter (scalar dispatch costs more than the vector math), the CPU core, and serial RDP work.
