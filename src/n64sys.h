@@ -7,10 +7,9 @@
  * manual, which does not cover the RCP. Behaviour that is simplified or
  * uncertain is listed in docs/overnight.md ("System layer").
  *
- * The RSP scalar unit runs alongside the CPU (rsp.c); its vector unit is not
- * emulated yet. Not emulated: RSP vector unit, RDP, audio,
- * joybus/controllers, caches, cycle-accurate DMA timing (all DMAs complete
- * instantly).
+ * The RSP runs alongside the CPU (rsp.c), the RDP on its command DMA
+ * (rdp.c), joybus/controllers in the PIF (pif.c). Not emulated: audio,
+ * caches, cycle-accurate DMA timing (all DMAs complete instantly).
  */
 #ifndef N64SYS_H
 #define N64SYS_H
@@ -20,6 +19,7 @@
 
 #include "rsp.h"
 #include "rdp.h"
+#include "pif.h"
 #include "vr4300.h"
 
 #define N64_RDRAM_SIZE 0x800000u /* 8 MiB (expansion pak fitted) */
@@ -58,6 +58,10 @@ typedef struct N64Sys {
     const uint8_t *rom;
     size_t rom_size;
     uint8_t pif_ram[64];
+    PifJoy joy;          /* parsed joybus frame and controller state (pif.c) */
+    int pif_boot_done;   /* command 0x08 (terminate boot) seen */
+    unsigned cic;        /* cartridge CIC model (pif_cic_detect), set by n64sys_init */
+    uint32_t cic_seed;
     uint8_t isv_buf[0x200]; /* ISViewer buffer at cart 0x03FF0020 */
 
     /* SP interface (0x04040000) */
@@ -99,7 +103,8 @@ int n64sys_init(N64Sys *sys, const uint8_t *rom, size_t rom_size);
 void n64sys_free(N64Sys *sys);
 
 /*
- * HLE of the PIF boot ROM (IPL1/IPL2) for a cold boot of an NTSC cartridge:
+ * HLE of the PIF boot ROM (IPL1/IPL2) for a cold boot of an NTSC cartridge
+ * with the CIC found by n64sys_init (seed in s6 and PIF RAM 0x24):
  * copy cart 0x40..0xFFF to DMEM 0x40, CPU register and CP0 state as IPL2
  * leaves it, PC = 0xA4000040. RI_SELECT is set nonzero so that IPL3 skips
  * RDRAM initialisation (as the libdragon/nemu64-test READMEs suggest).

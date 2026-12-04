@@ -9,6 +9,10 @@
  * .z64 (big-endian), .v64 (byte-swapped) and .n64 (little-endian words) are
  * detected from the header's first word. The boot is n64sys_hle_boot.
  * A picture is taken each time V_CURRENT wraps (the end of a field).
+ *
+ * Controller 1 (keyboard or the first SDL gamepad):
+ *   stick: arrow keys (Shift: half way)   A: X       B: C       Z: Z
+ *   Start: Enter   L: A   R: S   C buttons: I J K L   D-pad: T F G H
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +22,7 @@
 
 #include "../src/n64sys.h"
 #include "../src/vi.h"
+#include "../src/pif.h"
 
 static uint8_t *load(const char *path, size_t *size) {
     FILE *f = fopen(path, "rb");
@@ -75,6 +80,53 @@ static int save_bmp(const char *path, const ViFrame *f) {
 
 static uint32_t pixels[VI_MAX_W * VI_MAX_H];
 
+static int8_t axis8(int16_t v) { /* SDL -32768..32767 to the N64's about +-80 */
+    int r = v * 80 / 32767;
+    if (r > -8 && r < 8) r = 0; /* dead zone */
+    return (int8_t)(r < -80 ? -80 : r);
+}
+
+static uint32_t read_pad(SDL_Gamepad *gp) {
+    const bool *k = SDL_GetKeyboardState(NULL);
+    uint32_t b = 0;
+    static const struct { SDL_Scancode sc; uint32_t bit; } map[] = {
+        { SDL_SCANCODE_X, PAD_A }, { SDL_SCANCODE_C, PAD_B }, { SDL_SCANCODE_Z, PAD_Z },
+        { SDL_SCANCODE_RETURN, PAD_START }, { SDL_SCANCODE_A, PAD_L }, { SDL_SCANCODE_S, PAD_R },
+        { SDL_SCANCODE_I, PAD_CUP }, { SDL_SCANCODE_K, PAD_CDOWN }, { SDL_SCANCODE_J, PAD_CLEFT },
+        { SDL_SCANCODE_L, PAD_CRIGHT }, { SDL_SCANCODE_T, PAD_UP }, { SDL_SCANCODE_G, PAD_DOWN },
+        { SDL_SCANCODE_F, PAD_LEFT }, { SDL_SCANCODE_H, PAD_RIGHT },
+    };
+    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (k[map[i].sc]) b |= map[i].bit;
+    int mag = (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) ? 40 : 80;
+    int x = (k[SDL_SCANCODE_RIGHT] ? mag : 0) - (k[SDL_SCANCODE_LEFT] ? mag : 0);
+    int y = (k[SDL_SCANCODE_UP] ? mag : 0) - (k[SDL_SCANCODE_DOWN] ? mag : 0);
+    if (gp) {
+        static const struct { SDL_GamepadButton btn; uint32_t bit; } gm[] = {
+            { SDL_GAMEPAD_BUTTON_SOUTH, PAD_A }, { SDL_GAMEPAD_BUTTON_WEST, PAD_B },
+            { SDL_GAMEPAD_BUTTON_START, PAD_START }, { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, PAD_L },
+            { SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_R }, { SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_UP },
+            { SDL_GAMEPAD_BUTTON_DPAD_DOWN, PAD_DOWN }, { SDL_GAMEPAD_BUTTON_DPAD_LEFT, PAD_LEFT },
+            { SDL_GAMEPAD_BUTTON_DPAD_RIGHT, PAD_RIGHT },
+        };
+        for (unsigned i = 0; i < sizeof gm / sizeof gm[0]; i++)
+            if (SDL_GetGamepadButton(gp, gm[i].btn)) b |= gm[i].bit;
+        if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) b |= PAD_Z;
+        /* right stick as C buttons */
+        int16_t rx = SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX), ry = SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY);
+        if (rx < -16000) b |= PAD_CLEFT;
+        if (rx > 16000) b |= PAD_CRIGHT;
+        if (ry < -16000) b |= PAD_CUP;
+        if (ry > 16000) b |= PAD_CDOWN;
+        int gx = axis8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX));
+        int gy = -axis8(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY)); /* SDL: down positive */
+        if (gx || gy) { x = gx; y = gy; }
+    }
+    if ((b & PAD_START) && (b & PAD_L) && (b & PAD_R)) /* L+R+Start: reset the stick, RST (ares) */
+        return (b & ~PAD_START) | PAD_RST;
+    return b | PAD_STICK(x, y);
+}
+
 int main(int argc, char **argv) {
     const char *rom_path = NULL, *dump = NULL;
     long frames = -1;
@@ -105,13 +157,15 @@ int main(int argc, char **argv) {
     SDL_Texture *tex = NULL;
     int tw = 0, th = 0;
     if (!headless) {
-        if (!SDL_Init(SDL_INIT_VIDEO) || !SDL_CreateWindowAndRenderer("n64emulator", 640, 480, SDL_WINDOW_RESIZABLE, &win, &ren)) {
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) || !SDL_CreateWindowAndRenderer("n64emulator", 640, 480, SDL_WINDOW_RESIZABLE, &win, &ren)) {
             fprintf(stderr, "SDL: %s\n", SDL_GetError());
             return 2;
         }
         SDL_SetRenderVSync(ren, 0);
     }
 
+    sys.joy.present = 1u; /* a controller in port 1 */
+    SDL_Gamepad *gp = NULL;
     ViFrame fr = { 0, 0, pixels };
     uint32_t prev_v = sys.vi[4];
     long field = 0;
@@ -133,7 +187,12 @@ int main(int argc, char **argv) {
         if (headless) continue;
         SDL_Event e;
         while (SDL_PollEvent(&e))
+        {
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE)) quit = 1;
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED && !gp) gp = SDL_OpenGamepad(e.gdevice.which);
+            if (e.type == SDL_EVENT_GAMEPAD_REMOVED && gp && SDL_GetGamepadID(gp) == e.gdevice.which) { SDL_CloseGamepad(gp); gp = NULL; }
+        }
+        sys.joy.pad[0] = read_pad(gp);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
         if (fr.w > 0) {
@@ -161,6 +220,7 @@ int main(int argc, char **argv) {
     }
     double secs = (double)(SDL_GetTicksNS()) / 1e9;
     fprintf(stderr, "%ld VI fields, %.2f s, pc 0x%016llx\n", field, secs, (unsigned long long)sys.cpu.pc);
+    if (gp) SDL_CloseGamepad(gp);
     if (tex) SDL_DestroyTexture(tex);
     if (ren) SDL_DestroyRenderer(ren);
     if (win) SDL_DestroyWindow(win);

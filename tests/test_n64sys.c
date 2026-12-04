@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /*
  * System layer tests (src/n64sys.c). Expected behaviour is from the n64brew
  * wiki register descriptions and libdragon's IPL3 sources (see n64sys.h),
@@ -606,7 +607,11 @@ static void test_si(void) {
     wr(0x04800000, 4, 0x300000);
     wr(0x04800010, 4, 0); /* PIF_AD_WR64B: RDRAM -> PIF RAM */
     CHECK_EQ(rd(0x1FC007C0, 4), 0x80818283);
-    CHECK_EQ(rd(0x1FC007FC, 4), 0xBCBDBEBF);
+    /* History: expected 0xBCBDBEBF before the PIF processed its command
+       byte. 0xBF has bit 0x01 (parse the joybus frame, then cleared: wiki
+       "PIF-NUS") and 0x08 (terminate boot: the first one clears the byte,
+       ares), so it reads 0. */
+    CHECK_EQ(rd(0x1FC007FC, 4), 0xBCBDBE00);
     CHECK_EQ(rd(0x04300008, 4), N64_MI_SI);
     CHECK_EQ(rd(0x04800018, 4), 0x1000); /* SI_STATUS interrupt bit */
     wr(0x04800018, 4, 0); /* any write clears */
@@ -617,6 +622,12 @@ static void test_si(void) {
     wr(0x04800018, 4, 0);
     wr(0x1FC007FC, 4, 8); /* CPU write to PIF RAM completes with SI interrupt */
     CHECK_EQ(rd(0x04300008, 4), N64_MI_SI);
+    wr(0x04800018, 4, 0);
+    /* after boot, a command byte without 0x01 is kept as written */
+    wr(0x0030003F, 1, 0xBE);
+    wr(0x04800000, 4, 0x300000);
+    wr(0x04800010, 4, 0);
+    CHECK_EQ(rd(0x1FC007FC, 4), 0xBCBDBEBE);
 }
 
 static void test_vi(void) {
@@ -848,6 +859,176 @@ static void test_rsp_clock_ratio_not_from_wiki(void) {
     CHECK_EQ(rd(0x04080000, 4), 20u * 4u); /* halted: no progress */
 }
 
+/* ---- PIF joybus (wiki "PIF-NUS", "Joybus Protocol") ---------------------- */
+
+static uint8_t pif_out[64];
+/* Write a frame to PIF RAM by SI DMA (command byte 0x01), then read it
+   back by SI DMA, which executes it */
+static void pif_xfer(const uint8_t *frame, unsigned n, int write) {
+    if (write) {
+        for (uint32_t i = 0; i < 64; i++) wr(0x00300000 + i, 1, i < n ? frame[i] : 0);
+        wr(0x0030003F, 1, 0x01);
+        wr(0x04800000, 4, 0x300000);
+        wr(0x04800010, 4, 0);
+    }
+    wr(0x04800000, 4, 0x301000);
+    wr(0x04800004, 4, 0);
+    for (uint32_t i = 0; i < 64; i++) pif_out[i] = (uint8_t)rd(0x00301000 + i, 1);
+    wr(0x04800018, 4, 0);
+}
+
+/* The libultra controller read: per port FF (padding) 01 04 01 and four
+   reply bytes, then FE. Port 1 has a controller, the others not: their RX
+   byte gets 0x80 (no device), replies untouched. */
+static void test_pif_read_buttons(void) {
+    boot_sys();
+    sys.joy.present = 1u;
+    sys.joy.pad[0] = PAD_A | PAD_START | PAD_CLEFT | PAD_STICK(-80, 37);
+    uint8_t f[64];
+    unsigned n = 0;
+    for (unsigned p = 0; p < 4; p++) {
+        f[n++] = 0xFF; f[n++] = 0x01; f[n++] = 0x04; f[n++] = 0x01;
+        for (unsigned i = 0; i < 4; i++) f[n++] = 0xEE;
+    }
+    f[n++] = 0xFE;
+    pif_xfer(f, n, 1);
+    CHECK_EQ(pif_out[2], 0x04);
+    CHECK_EQ(pif_out[4], 0x90); /* A, Start */
+    CHECK_EQ(pif_out[5], 0x02); /* C-Left */
+    CHECK_EQ(pif_out[6], 0xB0); /* X = -80 */
+    CHECK_EQ(pif_out[7], 37);
+    for (unsigned p = 1; p < 4; p++) {
+        CHECK_EQ(pif_out[p * 8 + 2], 0x84);
+        CHECK_EQ(pif_out[p * 8 + 4], 0xEE);
+    }
+    CHECK_EQ(pif_out[0x3F], 0); /* bit 0x01 cleared after the parse */
+    /* the parsed frame runs again on every read ("valid to write a new
+       frame once, and then execute it multiple times") */
+    sys.joy.pad[0] = PAD_Z | PAD_STICK(0, -1);
+    pif_xfer(NULL, 0, 0);
+    CHECK_EQ(pif_out[4], 0x20);
+    CHECK_EQ(pif_out[6], 0x00);
+    CHECK_EQ(pif_out[7], 0xFF);
+}
+
+/* Info (0x00) and reset (0xFF): identifier 0x0500 and status 0x02 (no
+   pak); 0x00 skips a channel; 0xFD resets one (no reply); the cartridge
+   channel (5th) has no device here (0x80). */
+static void test_pif_info_and_channels(void) {
+    boot_sys();
+    sys.joy.present = 0xFu;
+    static const uint8_t f[] = { 0x01, 0x03, 0x00, 0xEE, 0xEE, 0xEE, /* ch0: info */
+                                 0x00,                               /* ch1: skipped */
+                                 0xFD,                               /* ch2: reset */
+                                 0x01, 0x03, 0xFF, 0xEE, 0xEE, 0xEE, /* ch3: reset/info */
+                                 0x02, 0x08, 0x04, 0x00, 0xEE,       /* ch4: EEPROM read, no device */
+                                 0xFE };
+    pif_xfer(f, sizeof f, 1);
+    CHECK_EQ(pif_out[1], 0x03);
+    CHECK_EQ(pif_out[3], 0x05); CHECK_EQ(pif_out[4], 0x00); CHECK_EQ(pif_out[5], 0x02);
+    CHECK_EQ(pif_out[6], 0x00); CHECK_EQ(pif_out[7], 0xFD);
+    CHECK_EQ(pif_out[9], 0x03);
+    CHECK_EQ(pif_out[11], 0x05); CHECK_EQ(pif_out[12], 0x00); CHECK_EQ(pif_out[13], 0x02);
+    CHECK_EQ(pif_out[15], 0x88);
+    CHECK_EQ(pif_out[18], 0xEE);
+}
+
+/* Error bits: RX longer than the reply, or a command the controller does
+   not answer: 0x40 (timeout); the error bits of the RX byte are cleared
+   first; TX bit 0x80 skips the channel (RX byte untouched); a handshake
+   running past the 64 bytes is not executed. */
+static void test_pif_errors(void) {
+    boot_sys();
+    sys.joy.present = 0xFu;
+    sys.joy.pad[1] = PAD_B;
+    static const uint8_t f[] = { 0x01, 0x06, 0x01, 0, 0, 0, 0, 0, 0,     /* ch0: 4-byte reply, RX 6 */
+                                 0x01, 0xC1, 0x01, 0x11,               /* ch1: RX 1 with stale error bits */
+                                 0x01, 0x01, 0x7A, 0xEE,               /* ch2: unknown command */
+                                 0x81, 0x84, 0x01, 0xEE, 0xEE, 0xEE, 0xEE, /* ch3: skip flag */
+                                 0xFE };
+    pif_xfer(f, sizeof f, 1);
+    CHECK_EQ(pif_out[1], 0x46);
+    CHECK_EQ(pif_out[10], 0x01); /* cleared; reply cut to 1 byte */
+    CHECK_EQ(pif_out[12], 0x40); /* B */
+    CHECK_EQ(pif_out[14], 0x41);
+    CHECK_EQ(pif_out[18], 0x84);
+    CHECK_EQ(pif_out[20], 0xEE);
+    uint8_t g[64];
+    memset(g, 0, sizeof g);
+    g[60] = 0x01; g[61] = 0x04; g[62] = 0x01; /* the reply would pass 0x3F */
+    pif_xfer(g, 63, 1);
+    CHECK_EQ(pif_out[61], 0x04);
+}
+
+/* Pak commands with no pak (wiki): read gives 32 zeros and the CRC
+   complemented; write answers the CRC of the data complemented. CRC8,
+   seed 0, polynomial 0x85, here bit by bit with the data shifted in
+   (libultra's form) against pif_crc8. */
+static uint8_t crc_shift_in(const uint8_t *d, unsigned n) {
+    uint32_t t = 0;
+    for (unsigned i = 0; i <= n; i++)
+        for (int b = 7; b >= 0; b--) {
+            t <<= 1;
+            if (i < n && (d[i] >> b & 1)) t |= 1;
+            if (t & 0x100u) t ^= 0x185u;
+        }
+    return (uint8_t)t;
+}
+static void test_pif_pak_and_crc(void) {
+    uint8_t d[32];
+    unsigned bad = 0;
+    for (unsigned t = 0; t < 200; t++) {
+        for (unsigned i = 0; i < 32; i++) d[i] = (uint8_t)rand();
+        bad += pif_crc8(d, 32) != crc_shift_in(d, 32);
+    }
+    CHECK_EQ(bad, 0);
+    boot_sys();
+    sys.joy.present = 1u;
+    uint8_t f[64] = { 0x03, 0x21, 0x02, 0x00, 0x00 };
+    for (unsigned i = 5; i < 38; i++) f[i] = 0xEE;
+    f[38] = 0xFE;
+    pif_xfer(f, 39, 1);
+    unsigned nz = 0;
+    for (unsigned i = 5; i < 37; i++) nz += pif_out[i] != 0;
+    CHECK_EQ(nz, 0);
+    CHECK_EQ(pif_out[37], 0xFF);
+    uint8_t w[64] = { 0x23, 0x01, 0x03, 0x80, 0x01 };
+    for (unsigned i = 0; i < 32; i++) w[5 + i] = d[i];
+    w[37] = 0xEE; w[38] = 0xFE;
+    pif_xfer(w, 39, 1);
+    CHECK_EQ(pif_out[37], (uint8_t)~crc_shift_in(d, 32));
+}
+
+/* Command 0x02 runs the CIC challenge instead of the joybus frame, only
+   with a 6105 (ares PIF::intA); the HLE boot for a 6105 leaves seed 0x91
+   (wiki "PIF-NUS" table), the boot word at PIF RAM 0x24 and IPL2's tail in
+   IMEM (mupen64plus, NOT FROM THE WIKI). */
+static void test_pif_cic6105(void) {
+    for (unsigned m = 0; m < 2; m++) {
+        boot_sys();
+        sys.cic = m ? 6105 : 6102;
+        sys.cic_seed = m ? 0x91 : 0x3F;
+        n64sys_hle_boot(&sys);
+        CHECK_EQ(sys.cpu.gpr[22], m ? 0x91 : 0x3F);
+        CHECK_EQ(rd(0x1FC007E4, 4), m ? 0x9100u : 0x3F00u);
+        CHECK_EQ(rd(0x04001000, 4), m ? 0x3C0DBFC0u : 0u);
+        CHECK_EQ(rd(0x0400101C, 4), m ? 0x3C0BB000u : 0u);
+        uint8_t f[64];
+        memset(f, 0, sizeof f);
+        for (unsigned i = 0; i < 15; i++) f[0x30 + i] = (uint8_t)(0x10 * i + 3);
+        for (uint32_t i = 0; i < 64; i++) wr(0x00300000 + i, 1, f[i]);
+        wr(0x0030003F, 1, 0x02);
+        wr(0x04800000, 4, 0x300000);
+        wr(0x04800010, 4, 0);
+        pif_xfer(NULL, 0, 0);
+        unsigned same = 0;
+        for (unsigned i = 0; i < 15; i++) same += pif_out[0x30 + i] == f[0x30 + i];
+        if (m) CHECK_EQ(same < 15, 1); else CHECK_EQ(same, 15);
+        /* first nibble: key 0xB + 5 * nibble (ares) */
+        if (m) CHECK_EQ(pif_out[0x30] >> 4, (0xBu + 5u * 0u) & 0xFu);
+    }
+}
+
 void run_n64sys_tests(void) {
     RUN(test_memory_map);
     RUN(test_mi);
@@ -861,6 +1042,11 @@ void run_n64sys_tests(void) {
     RUN(test_pi_dma);
     RUN(test_isviewer);
     RUN(test_si);
+    RUN(test_pif_read_buttons);
+    RUN(test_pif_info_and_channels);
+    RUN(test_pif_errors);
+    RUN(test_pif_pak_and_crc);
+    RUN(test_pif_cic6105);
     RUN(test_vi);
     RUN(test_hle_boot);
     RUN(test_cart_latch);

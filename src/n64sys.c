@@ -305,16 +305,41 @@ static void pi_reg_write(N64Sys *s, uint32_t a, uint32_t v) {
 
 /* ---- SI / PIF ----------------------------------------------------------------- */
 
-/* SI DMA, 64 bytes, then the SI interrupt. Joybus commands in PIF RAM are not
-   processed (no controllers). */
+/* After a write to PIF RAM (SI DMA or CPU), the PIF looks at the command
+   byte (wiki "PIF-NUS"): 0x01 parses the joybus frame and is cleared; the
+   first 0x08 (terminate boot) clears the byte (ares: WaitTerminateBoot).
+   The boot steps before it (0x10/0x20/0x40) belong to IPL2, which is HLE. */
+static void pif_command(N64Sys *s) {
+    uint8_t *cmd = &s->pif_ram[0x3F];
+    if (*cmd & 0x01u) {
+        *cmd &= (uint8_t)~0x01u;
+        pif_joy_parse(&s->joy, s->pif_ram);
+    }
+    if (!s->pif_boot_done && (*cmd & 0x08u)) {
+        *cmd = 0;
+        s->pif_boot_done = 1;
+    }
+}
+
+/* SI DMA, 64 bytes, then the SI interrupt. A read of PIF RAM first runs the
+   joybus frame, or the CIC challenge when command bit 0x02 is set (wiki
+   "PIF-NUS"; ares PIF::intA). */
 static void si_dma(N64Sys *s, int to_rdram) {
     uint32_t dram = s->si_dram & 0xFFFFF8u;
+    if (to_rdram) {
+        if (s->pif_ram[0x3F] & 0x02u) {
+            if (s->cic == 6105) pif_cic_challenge(s->pif_ram);
+        } else {
+            pif_joy_run(&s->joy, s->pif_ram);
+        }
+    }
     for (uint32_t i = 0; i < 64; i++) {
         if (to_rdram)
             rdram_set(s, dram + i, s->pif_ram[i]);
         else
             s->pif_ram[i] = rdram_get(s, dram + i);
     }
+    if (!to_rdram) pif_command(s);
     mi_raise(s, N64_MI_SI);
 }
 
@@ -616,6 +641,7 @@ static int bus_write(void *ctx, uint64_t addr64, unsigned size, uint64_t val) {
         }
     } else if (a >= PIF_RAM_BASE && a < PIF_RAM_BASE + 64u) {
         put_be(s->pif_ram + ((a - PIF_RAM_BASE) & ~3u), 4, rcp_bus_word(a, size, val));
+        pif_command(s);
         mi_raise(s, N64_MI_SI); /* the SI write to the PIF completes with an interrupt */
     } else {
         if (a < 0x05000000u || a >= 0x1FC00800u)
@@ -701,6 +727,8 @@ int n64sys_init(N64Sys *s, const uint8_t *rom, size_t rom_size) {
     s->bus.read = bus_read;
     s->bus.write = bus_write;
     s->sp_status = N64_SP_HALTED; /* RSP halted at power-on */
+    pif_joy_init(&s->joy);
+    s->cic = rom_size >= 0x1000 ? pif_cic_detect(rom + 0x40, &s->cic_seed) : (s->cic_seed = 0x3F, 6102u);
     s->rsp_bus.ctx = s;
     s->rsp_bus.cop0_read = rsp_cop0_read;
     s->rsp_bus.cop0_write = rsp_cop0_write;
@@ -735,14 +763,14 @@ void n64sys_hle_boot(N64Sys *s) {
     /* CPU state at the end of IPL2 (libdragon boot_trampoline.S and ipl3.c:
        t1 = 0, t2 = 0x40, t3 = 0xA4000040, ra = 0xA4001550, sp = 0xA4001FF0;
        s3 = ROM type (0 cart), s4 = TV type (1 NTSC), s5 = reset type (0
-       cold), s6 = CIC seed (0x3F, 6102/7101), s7 = version). */
+       cold), s6 = CIC seed (pif_cic_detect), s7 = version). */
     c->gpr[9] = 0;
     c->gpr[10] = 0x40;
     c->gpr[11] = 0xFFFFFFFFA4000040ull;
     c->gpr[19] = 0;
     c->gpr[20] = 1;
     c->gpr[21] = 0;
-    c->gpr[22] = 0x3F;
+    c->gpr[22] = s->cic_seed;
     c->gpr[23] = 0;
     c->gpr[29] = 0xFFFFFFFFA4001FF0ull;
     c->gpr[31] = 0xFFFFFFFFA4001550ull;
@@ -751,6 +779,18 @@ void n64sys_hle_boot(N64Sys *s) {
     c->cp0_status = VR4300_STATUS_CU1 | VR4300_STATUS_CU0 | VR4300_STATUS_FR;
     c->cp0_config = (7u << 28) | VR4300_CONFIG_BE | VR4300_CONFIG_FIXED | 3u;
     s->ri[3] = 0x14; /* RI_SELECT nonzero: IPL3 skips RDRAM init */
+    /* PIF RAM 0x24: the boot word IPL2 reads (seed in bits 15:8; ROM type,
+       version and reset type 0), as mupen64plus bootrom_hle.c parses it,
+       NOT FROM THE WIKI (the wiki places "region, seeds" there). */
+    put_be(s->pif_ram + 0x24, 4, s->cic_seed << 8);
+    /* CIC x105 IPL3 calls back into IPL2's code left in IMEM: its last
+       eight words (wait for PIF RAM 0x3F bit 7 clear, read the boot word
+       at 0x24), from mupen64plus bootrom_hle.c, NOT FROM THE WIKI. */
+    if (s->cic == 6105) {
+        static const uint32_t ipl2_tail[8] = { 0x3C0DBFC0u, 0x8DA807FCu, 0x25AD07C0u, 0x31080080u,
+                                               0x5500FFFCu, 0x3C0DBFC0u, 0x8DA80024u, 0x3C0BB000u };
+        for (unsigned i = 0; i < 8; i++) put_be(s->spmem + 0x1000 + 4 * i, 4, ipl2_tail[i]);
+    }
     vr4300_set_pc(c, 0xFFFFFFFFA4000040ull);
 }
 

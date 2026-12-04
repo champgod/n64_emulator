@@ -1629,3 +1629,47 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,475,778 checks, 0 failures.
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## PIF: joybus, controllers, CIC-6105 (2026-12-03)
+
+**Sources:**
+- **Wiki "PIF-NUS":** the frame format, the command byte, error bits, execution on SI DMA reads, and the CIC table (6105 seed 0x91, checksum 0x8618A45BC2D3).
+- **Wiki "Joybus Protocol":** commands, lengths, identifier 0x0500 and status, pak CRC8 0x85, and the absent-pak answers.
+- **Where the wiki is silent (NOT FROM THE WIKI):**
+  - ares: joyParse rules, the button bit layout (the wiki's is an image), the 6105 challenge algorithm, the IPL2 checksum used for CIC detection, and the CIC table;
+  - mupen64plus bootrom_hle.c: the boot word at PIF RAM 0x24, and the 8 IPL2 words in IMEM for x105.
+
+**Added (`src/pif.c`):**
+- **Parse:** command bit 0x01, after a PIF RAM write by SI DMA or the CPU. Handles 00 skip, FD reset, FE end, FF padding; an incomplete handshake stops the parse.
+- **Run:** on every SI DMA read. Error bits are cleared first; 0x80 means no device, 0x40 means timeout; the reply is cut to RX.
+- **Controller:** 00/FF answer 05 00 02 (no pak); 01 answers the state; 02 and 03 give the absent-pak answers.
+- **Cartridge channel:** no device (EEPROM is not emulated yet).
+- **Command 0x02:** runs the 6105 challenge instead of the frame.
+- **Command 0x08:** the first one clears the byte (terminate boot).
+- **CIC detection:** from cart 0x40..0xFFF at init. The ported checksum gives the table's 6102 value 0xA536C0F1D859 on the nemu64 and Dillon IPL3s, which checks the port.
+- **HLE boot:** s6 and PIF RAM 0x24 take the detected seed. For a 6105, IPL2's tail goes in IMEM.
+
+**Front end:**
+- Controller 1 from the keyboard: arrows = stick, X/C/Z = A/B/Z, Enter = Start, A/S = L/R, IJKL = C buttons, TFGH = D-pad.
+- Or from an SDL gamepad: left stick, south/west = A/B, left trigger = Z, right stick = C buttons.
+
+**Test history:** `test_si` DMA'd 0xBF into the command byte and expected 0xBF back. The PIF now acts on it: 0x01 is cleared, and the first 0x08 clears the byte, so it reads 0. A history comment explains it, and a new check after it shows that a byte without 0x01 is kept as written.
+
+**Tests:**
+- `pif_read_buttons`: the libultra 4-port read; ports without a controller get 0x84; the same frame runs again on a second read.
+- `pif_info_and_channels`: skip, reset, the cartridge channel without a device.
+- `pif_errors`: over-long RX, unknown command, stale error bits, skip flag, a handshake past 64 bytes.
+- `pif_pak_and_crc`: CRC8 against libultra's shift-in form, absent-pak read and write.
+- `pif_cic6105`: boot registers, PIF 0x24, IMEM, and the challenge gated on 6105.
+
+**Uncertainties:**
+- **Unknown command or short reply:** I set 0x40 (the wiki's timeout causes). ares sets 0x80 for unanswered commands.
+- **The challenge's output** is checked only for its first nibble, which follows from the algorithm; there is no independent vector. It cannot be tested end to end without a 6105 cartridge, and none is in the project or scratchpad.
+- **Boot word at 0x24:** follows mupen's parse. ares's PIF writes an osInfo layout that I did not reconcile.
+- **Not emulated:** controller pak, rumble pak, EEPROM (channel 4).
+
+**Results:**
+- Unit tests: 4,476,984 checks, 0 failures.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
+- The front end runs windowed and headless.
