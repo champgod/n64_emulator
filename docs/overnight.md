@@ -815,7 +815,7 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 **Sources:**
 - Wiki "Single-lane instructions": encoding, de = vd_elem & 7, and the se pseudo-code. VMOV follows the se rule, which equals the broadcast table applied at lane de. nemu64 confirms this for VMOV on all e × vd_elem.
 - Tables, algorithm and hidden registers follow hardware (NOT FROM THE WIKI). The tables are generated as in ares rsp.cpp, which nemu64's "verify table" tests check against hardware. RSQ uses a binary search with the same result as ares's count-up loop.
-- **WIKI CONTRADICTION, PENDING USER APPROVAL:** VRCP/VRCPL/VRSQ/VRSQL/VRCPH/VRSQH read source lane `e & 7` for every e. That is hardware: nemu64 "register and element combinations" sweeps all 16 e and passes only this way. For e < 8 it contradicts the wiki's se rule. Implemented as hardware, matching every previous decision. Easy to revert if the user prefers the wiki.
+- **WIKI CONTRADICTION, APPROVED BY THE USER 2026-12-04 (hardware kept):** VRCP/VRCPL/VRSQ/VRSQL/VRCPH/VRSQH read source lane `e & 7` for every e. That is hardware: nemu64 "register and element combinations" sweeps all 16 e and passes only this way. For e < 8 it contradicts the wiki's se rule. Implemented as hardware, matching every previous decision. Easy to revert if the user prefers the wiki.
 
 **Behavior:**
 - All seven instructions set accumulator low = vt with the broadcast applied; high and mid are unchanged.
@@ -876,7 +876,7 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - 4-bit images ("crash" on hardware): nothing is drawn.
 - Scissor interlace (field/odd) is parsed but not applied yet.
 
-**WIKI CONTRADICTION, PENDING USER APPROVAL:** the wiki says writing DPC_START while START_PENDING is set "will update the pending value". Hardware ignores the write (nemu64-test "RSP STATUS: start-valid": "Writes to start address should be ignored while start-valid is set"). Implemented as hardware.
+**WIKI CONTRADICTION, APPROVED BY THE USER 2026-12-04 (hardware kept):** the wiki says writing DPC_START while START_PENDING is set "will update the pending value". Hardware ignores the write (nemu64-test "RSP STATUS: start-valid": "Writes to start address should be ignored while start-valid is set"). Implemented as hardware.
 
 **Tests:**
 - tests/test_rdp.c: 10 suites, about 3,000 checks.
@@ -1328,7 +1328,7 @@ Every 1-cycle texture mode now draws. What's left: textures in 2-cycle, COPY mod
   - Near the end of a span it can instead come from the next line's start, depending on whether the span length plus scissor offset is over 7, exactly 7 or exactly 6.
 - **State between primitives:** the tile and fraction carry from pixel to pixel through the TEX1 sample. Each span's first pixel computes its own.
 
-**Pending decision for the user (new):** SET_PRIM_COLOR's min_level is 47:40 (8 bits) in the wiki, but 44:40 (5 bits) in angrylion. No hardware test settles it.
+**Decision, approved by the user 2026-12-04 (angrylion's 5 bits kept):** SET_PRIM_COLOR's min_level is 47:40 (8 bits) in the wiki, but 44:40 (5 bits) in angrylion. No hardware test settles it.
 - Kept at 5 bits (hardware-derived), like the other pending items.
 - It only matters for values of 32 and up.
 - `test_rdp_lod_hand`'s last case (min_level written as 0x48) pins it and flips with the decision.
@@ -2032,3 +2032,12 @@ The portable MULOP stays for other hosts. The scalar products are now formed in 
 - MM: 3,600 frames identical.
 - RSP replay: 8.6 → 5.8 ns per instruction, same checksum.
 - MM 3,600 fields with 1 RDP thread: user time 74.1/74.1 → 71.5/71.1 s.
+
+## User decisions (2026-12-04)
+
+The user approved the recommendation on all three pending items, so the code and tests are unchanged:
+1. VRCP/VRSQ group reads source lane `e & 7` for every e: hardware (nemu64-test), not the wiki's element rule.
+2. A DPC_START write while START_PENDING is ignored: hardware (nemu64-test), not the wiki's "update the pending value".
+3. SET_PRIM_COLOR min_level is 5 bits (44:40): angrylion, not the wiki's 8 bits (47:40). No hardware test exists, and it only matters for values of 32 and up.
+
+No decisions are pending now.
