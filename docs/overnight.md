@@ -2041,3 +2041,33 @@ The user approved the recommendation on all three pending items, so the code and
 3. SET_PRIM_COLOR min_level is 5 bits (44:40): angrylion, not the wiki's 8 bits (47:40). No hardware test exists, and it only matters for values of 32 and up.
 
 No decisions are pending now.
+
+## Front end: audio time-stretching during slowdowns (2026-12-04)
+
+**Why.** The user reported that the audio "sounds very off" when the frame rate dips. In n64run an underrun paused the device until 50 ms had queued again. At 70–90% speed that becomes a cycle of about 50 ms of sound then a gap, several times a second.
+
+**Change.**
+- New `src/stretch.c` (plain C, no SDL; not part of the emulated system): SOLA time-stretching as in SoundTouch's TDStretch. It uses 40 ms sequences, 8 ms linear cross-fades, and a 15 ms seek window chosen by normalized cross-correlation of L+R. At tempo 1 it is exact pass-through, after any frames still held.
+- `audio_ctl_tempo` is the policy. It smooths the emulation speed (samples made per real second / rate) and starts stretching below 0.97 speed or below 20 ms queued. It stops at 0.995 speed with 40 ms queued. Tempo is the smoothed speed, lowered up to 10% more while the queue is under 40 ms, in [0.5, 0.995].
+- n64run puts every field's samples through it. The pause-and-cushion path remains as a last resort.
+
+Emulation is unaffected (the MM frame hashes are unchanged). What the user hears during a dip: slower tempo at the same pitch instead of stop-start.
+
+**Tests** (new suite, "Front end: audio time-stretching"):
+- tempo 1 output is byte-exact;
+- at tempos 0.9, 0.75 and 0.5, on a 440/660 Hz sine: input consumed is tempo × output to within a frame, the zero-crossing rate is within 1% (at 0.75: 880.0/1319.7 crossings/s), RMS is within 5%, and no frame-to-frame step exceeds 1.2× the sine's own maximum;
+- a 200→2000 Hz sweep at tempo 0.6 has no step over 1.3× the sweep's own maximum (3096 against 3142);
+- returning to pass-through loses nothing held, and then outputs the input unchanged;
+- out_cap and the tempo floor are respected;
+- a simulated device with a 3 s dip to 0.7 speed: the queue never runs dry (it stays at 33.8 ms or more), and the tempo returns to exactly 1 after the dip.
+
+Mutation check, all caught:
+- missing cross-fade (only the sweep test sees it);
+- no offset search;
+- tempo ignored in the advance;
+- fractional advance dropped (needed the exact consumed/output check);
+- held frames lost on returning to pass-through (needed an exact count);
+- tempo floor;
+- policy: never stretching (today's behaviour: the queue runs dry), never leaving stretching, no refill boost, floor 0.8.
+
+**Not verifiable here:** how it sounds. Opening a window and audio device on the user's machine from a session was avoided. The behaviour is checked numerically only.

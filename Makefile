@@ -4,8 +4,8 @@ CFLAGS  := -std=c11 -g -O1 \
            -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 LDFLAGS := -fsanitize=address,undefined
 
-SRC   := src/vr4300.c src/n64sys.c src/rsp.c src/rdp.c src/vi.c src/pif.c src/save.c
-TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c tests/test_ldst.c tests/test_system.c tests/test_cop0.c tests/test_fpu.c tests/test_n64sys.c tests/test_rsp.c tests/test_rdp.c tests/test_vi.c
+SRC   := src/vr4300.c src/n64sys.c src/rsp.c src/rdp.c src/vi.c src/pif.c src/save.c src/stretch.c
+TESTS := tests/test_main.c tests/test_alu.c tests/test_branch.c tests/test_ldst.c tests/test_system.c tests/test_cop0.c tests/test_fpu.c tests/test_n64sys.c tests/test_rsp.c tests/test_rdp.c tests/test_vi.c tests/test_stretch.c
 
 .PHONY: test clean romtest systemtest test-threads test-tsan test-scalar
 test: build/tests
@@ -28,7 +28,7 @@ build/tests-tsan: build/tests
 	$(CC) $(subst address$(comma)undefined,thread,$(CFLAGS)) -DRDP_TEST_THREADS=4 $(SRC) $(TESTS) -fsanitize=thread -o $@
 comma := ,
 
-build/tests: $(SRC) $(TESTS) src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/vi.h src/pif.h src/save.h tests/test.h tests/testmem.h tests/rsp_vu_hw_tables.h
+build/tests: $(SRC) $(TESTS) src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/vi.h src/pif.h src/save.h src/stretch.h tests/test.h tests/testmem.h tests/rsp_vu_hw_tables.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) $(TESTS) $(LDFLAGS) -o $@
 
@@ -36,7 +36,7 @@ build/tests: $(SRC) $(TESTS) src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/v
 romtest: build/romtest
 	./build/romtest $(ROMS)
 
-build/romtest: $(SRC) tools/romtest.c src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/pif.h src/save.h
+build/romtest: $(SRC) tools/romtest.c src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/pif.h src/save.h src/stretch.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) tools/romtest.c $(LDFLAGS) -o $@
 
@@ -44,7 +44,7 @@ build/romtest: $(SRC) tools/romtest.c src/vr4300.h src/n64sys.h src/rsp.h src/rd
 systemtest: build/systemtest
 	./build/systemtest $(ROM)
 
-build/systemtest: $(SRC) tools/systemtest.c src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/pif.h src/save.h
+build/systemtest: $(SRC) tools/systemtest.c src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/pif.h src/save.h src/stretch.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SRC) tools/systemtest.c $(LDFLAGS) -o $@
 
@@ -57,6 +57,6 @@ RELFLAGS := -std=c11 -O2 -flto -DNDEBUG -Wall -Wextra -Wpedantic -Wconversion -W
 .PHONY: n64run
 n64run: build/n64run
 
-build/n64run: $(SRC) tools/n64run.c src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/vi.h src/pif.h src/save.h
+build/n64run: $(SRC) tools/n64run.c src/vr4300.h src/n64sys.h src/rsp.h src/rdp.h src/vi.h src/pif.h src/save.h src/stretch.h
 	@mkdir -p build
 	$(CC) $(RELFLAGS) -isystem $(SDL_PREFIX)/include $(SRC) tools/n64run.c -L$(SDL_PREFIX)/lib -lSDL3 -Wl,-rpath,$(SDL_PREFIX)/lib -o $@

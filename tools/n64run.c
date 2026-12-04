@@ -34,6 +34,7 @@
 #include <SDL3/SDL.h>
 
 #include "../src/n64sys.h"
+#include "../src/stretch.h"
 #include "../src/vi.h"
 #include "../src/pif.h"
 
@@ -98,11 +99,19 @@ static uint8_t save_shadow[SAVE_FLASH_SIZE];
    once per VI field, at the AI's current rate.
    Pacing: the emulator waits while more than AUDIO_HIGH_MS of sound is
    queued, so running faster than real time no longer piles up audio.
-   Underruns: when the device has drained (emulation behind real time), it
-   is paused until AUDIO_CUSHION_MS has queued again, which gives a few
-   short gaps instead of crackle on every field. */
+   Slowdown: when emulation runs behind real time (samples made per real
+   second), the sound is time-stretched by that ratio (src/stretch.c,
+   audio_ctl_tempo: same pitch, longer), a little more while the queue is
+   short so it refills; at full speed it passes through unchanged.
+   Underruns: if the device drains anyway, it is paused until
+   AUDIO_CUSHION_MS has queued again (a last resort). */
 #define AUDIO_HIGH_MS    80u
 #define AUDIO_CUSHION_MS 50u
+#define AUDIO_TARGET_MS  40u /* queue level stretching aims to keep */
+static Stretch stretch;
+static int16_t sbuf[2 * 65536];
+static AudioCtl actl = { 1.0, 0 };
+static uint64_t speed_t0;
 static int16_t abuf[2 * 16384];
 static unsigned an;
 static int audio_paused;
@@ -119,17 +128,27 @@ static void audio_flush(SDL_AudioStream **st, uint32_t rate, uint32_t *cur_rate)
         if (!*st) fprintf(stderr, "audio: %s\n", SDL_GetError());
         audio_paused = 1; /* starts once the cushion is queued */
         *cur_rate = rate;
+        stretch_init(&stretch, rate);
     } else if (rate != *cur_rate) {
         SDL_SetAudioStreamFormat(*st, &spec, NULL);
         *cur_rate = rate;
+        stretch_init(&stretch, rate);
     }
+    /* emulation speed: these samples against the real time they took */
+    uint64_t now = SDL_GetTicksNS();
+    double speed = 1.0; /* first chunk, or after a long stop: assume full speed */
+    if (speed_t0 && now > speed_t0 && now - speed_t0 < 500000000ull)
+        speed = (double)(an / 2u) / ((double)rate * (double)(now - speed_t0) * 1e-9);
+    speed_t0 = now;
     if (*st) {
         uint64_t bytes_per_ms = (uint64_t)rate * 4u / 1000u;
         int queued = SDL_GetAudioStreamQueued(*st);
         if (queued > (int)(rate * 4u)) SDL_ClearAudioStream(*st), queued = 0; /* over 1 s behind */
         if (!audio_paused && queued == 0) { SDL_PauseAudioStreamDevice(*st); audio_paused = 1; }
-        SDL_PutAudioStreamData(*st, abuf, (int)(an * sizeof abuf[0]));
-        queued += (int)(an * sizeof abuf[0]);
+        double tempo = audio_ctl_tempo(&actl, speed, (double)queued / (double)bytes_per_ms, AUDIO_TARGET_MS);
+        size_t frames = stretch_process(&stretch, abuf, an / 2u, tempo, sbuf, sizeof sbuf / sizeof sbuf[0] / 2u);
+        SDL_PutAudioStreamData(*st, sbuf, (int)(frames * 4u));
+        queued += (int)(frames * 4u);
         if (audio_paused && (uint64_t)queued >= bytes_per_ms * AUDIO_CUSHION_MS) {
             SDL_ResumeAudioStreamDevice(*st);
             audio_paused = 0;

@@ -30,6 +30,8 @@ int main(void) {
     run_rdp_tests();
     printf("VI: scan-out\n");
     run_vi_tests();
+    printf("Front end: audio time-stretching\n");
+    run_stretch_tests();
     /* Later groups append their suites here so every run re-tests earlier groups. */
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
