@@ -119,6 +119,7 @@ typedef struct Derivs {
     int32_t cdr, cdg, cdb, cda;       /* d/dx for coverage correction */
     int32_t drdy, dgdy, dbdy, dady;   /* d/dy for coverage correction */
     int32_t dzpix;
+    int32_t cdz, dzdy;                /* z d/dx and d/dy for coverage correction (angrylion: >> 10, 22 bits) */
     int32_t ds, dt, dw;               /* texture coordinates d/dx along a span */
     int32_t dsdy, dtdy, dwdy;         /* texture coordinates d/dy (2-cycle LOD; low 15 bits dropped, angrylion) */
 } Derivs;
@@ -175,6 +176,7 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
         int32_t sum = ((zy & 0x8000) ? (~zy & 0x7FFF) : zy) + ((zx & 0x8000) ? (~zx & 0x7FFF) : zx);
         dv->dzpix = normalize_dzpix(sum & 0xFFFF) & 0xFFFF;
     }
+    dv->cdz = sext((uint32_t)(dzdx >> 10), 22); dv->dzdy = sext((uint32_t)(dzdy >> 10), 22);
     /* Attributes are sampled at the start of each line on the subscanline
        where the major edge's start is (ldflag), offset towards the pixel
        grid (do_offset) and back along x by the major edge's fraction. */
@@ -182,7 +184,8 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
     int do_offset = !(sign_dxhdy ^ flip);
     int32_t drdiff = 0, dgdiff = 0, dbdiff = 0, dadiff = 0, dzdiff = 0, dsdiff = 0, dtdiff = 0, dwdiff = 0;
     if (do_offset) {
-#define DIFF(de, dy) (((de) & ~0x1FF) - (((de) & ~0x1FF) >> 2) - ((dy) & ~0x1FF) + (((dy) & ~0x1FF) >> 2))
+#define DIFF(de, dy) (int32_t)((uint32_t)((de) & ~0x1FF) - (uint32_t)(((de) & ~0x1FF) >> 2) - (uint32_t)((dy) & ~0x1FF) + \
+                              (uint32_t)(((dy) & ~0x1FF) >> 2))
         drdiff = DIFF(drde, drdy); dgdiff = DIFF(dgde, dgdy); dbdiff = DIFF(dbde, dbdy);
         dadiff = DIFF(dade, dady); dzdiff = DIFF(dzde, dzdy);
         dsdiff = DIFF(dsde, dsdy); dtdiff = DIFF(dtde, dtdy); dwdiff = DIFF(dwde, dwdy);
@@ -249,14 +252,13 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
                 RdpSpan *sp = &rdp->span[j];
                 int32_t xfrac = (xright >> 8) & 0xFF;
                 sp->unscrx = sext((uint32_t)(xright >> 16), 12);
-                sp->r = ((r & ~0x1FF) + drdiff - xfrac * drdxh) & ~0x3FF;
-                sp->g = ((g & ~0x1FF) + dgdiff - xfrac * dgdxh) & ~0x3FF;
-                sp->b = ((b & ~0x1FF) + dbdiff - xfrac * dbdxh) & ~0x3FF;
-                sp->a = ((a & ~0x1FF) + dadiff - xfrac * dadxh) & ~0x3FF;
-                sp->z = ((z & ~0x1FF) + dzdiff - xfrac * dzdxh) & ~0x3FF;
-                sp->s = ((ts & ~0x1FF) + dsdiff - xfrac * dsdxh) & ~0x3FF;
-                sp->t = ((tt & ~0x1FF) + dtdiff - xfrac * dtdxh) & ~0x3FF;
-                sp->w = ((tw & ~0x1FF) + dwdiff - xfrac * dwdxh) & ~0x3FF;
+                /* two's-complement wrap as in hardware (unsigned in C) */
+#define ATTR0(v, diff, dxh) (int32_t)(((uint32_t)((v) & ~0x1FF) + (uint32_t)(diff) - (uint32_t)xfrac * (uint32_t)(dxh)) & ~0x3FFu)
+                sp->r = ATTR0(r, drdiff, drdxh); sp->g = ATTR0(g, dgdiff, dgdxh);
+                sp->b = ATTR0(b, dbdiff, dbdxh); sp->a = ATTR0(a, dadiff, dadxh);
+                sp->z = ATTR0(z, dzdiff, dzdxh);
+                sp->s = ATTR0(ts, dsdiff, dsdxh); sp->t = ATTR0(tt, dtdiff, dtdxh); sp->w = ATTR0(tw, dwdiff, dwdxh);
+#undef ATTR0
             }
             if (j >= 0 && j < RDP_SPANS) {
                 RdpSpan *sp = &rdp->span[j];
@@ -572,6 +574,120 @@ static uint32_t final_cvg(unsigned mode, int blend_en, uint32_t cvg, uint32_t me
     case 1: return (cvg + memcvg) & 7u;
     case 2: return 7u;
     default: return memcvg;
+    }
+}
+
+/* ---- Z buffer (step 3f) ------------------------------------------------------
+ * Wiki: SET_DEPTH_IMAGE gives the address; the depth image has the color
+ * image's width, 18 bits per pixel whatever the color format; z_compare_en
+ * reads and compares, z_update_en writes; z_source_sel picks the
+ * primitive depth (SET_PRIM_DEPTH: the integer part of an s15.3 value, so
+ * the maximum depth cannot be written) over per-pixel depth; z_mode picks
+ * the comparator (opaque, interpenetrating, transparent, decal); the
+ * hardware takes log2 of dz with a method exact for powers of 2. The rest
+ * follows angrylion (rdp/zbuffer.c z_compare, z_store, z_build_com_table,
+ * z_init_lut; rasterizer.c z_correct, normalize_dzpix), NOT FROM THE WIKI:
+ * a pixel's 18-bit z is stored as a 3-bit exponent and 11-bit mantissa in
+ * the halfword's upper 14 bits, the 4-bit log2(dz) in its low 2 bits and
+ * the 2 hidden bits; the comparisons, the coverage scaling in
+ * interpenetrating mode, and the memory-alpha shifts the blender applies
+ * from the two dz values.
+ */
+static uint32_t z_compress(uint32_t z) { /* 18 bits -> the upper 14 bits of the stored halfword */
+    z &= 0x3FFFFu;
+    uint32_t top = (z >> 11) & 0x7Fu, e = 0;
+    while (e < 7 && (top & (0x40u >> e))) e++;            /* leading ones: the exponent */
+    static const int sh[8] = { 4, 3, 2, 1, 0, -1, -2, -2 };
+    uint32_t m = sh[e] >= 0 ? z >> sh[e] : z << -sh[e];
+    return (m & 0x1FFCu) | e << 13;
+}
+static uint32_t z_decompress(uint32_t zval) {
+    static const uint32_t shift[8] = { 6, 5, 4, 3, 2, 1, 0, 0 };
+    static const uint32_t add[8] = { 0, 0x20000, 0x30000, 0x38000, 0x3C000, 0x3E000, 0x3F000, 0x3F800 };
+    uint32_t i = (zval >> 2) & 0x3FFFu, e = (i >> 11) & 7u;
+    return (((i & 0x7FFu) << shift[e]) + add[e]) & 0x3FFFFu;
+}
+static uint32_t top_bit16(uint32_t v) { /* angrylion deltaz_comparator_lut */
+    for (int k = 15; k >= 0; k--) if (v & (1u << k)) return 1u << k;
+    return 0;
+}
+static int32_t clampi(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+/* The pixel's z from its span value: at the first covered sample on partly
+   covered pixels; outside 0..0x3FFFF clamped (angrylion z_correct) */
+static uint32_t z_correct(const Derivs *dv, int32_t z, uint32_t cvg, int32_t offx, int32_t offy, int prim) {
+    int32_t sz = (z >> 10) & 0x3FFFFF;
+    if (cvg == 8) sz >>= 3;
+    else sz = ((sz << 2) + offx * (prim ? 0 : dv->cdz) + offy * (prim ? 0 : dv->dzdy)) >> 5;
+    switch ((sz & 0x60000) >> 17) {
+    case 2: return 0x3FFFF;
+    case 3: return 0;
+    default: return (uint32_t)sz & 0x3FFFFu;
+    }
+}
+static void z_store(Rdp *rdp, uint32_t px, uint32_t z, int32_t dzpixenc) {
+    uint32_t a = (rdp->z_addr & ~1u) + px * 2;
+    uint32_t v = z_compress(z) | (uint32_t)(dzpixenc >> 2);
+    wr8(rdp, a, (uint8_t)(v >> 8)); wr8(rdp, a + 1, (uint8_t)v);
+    hidden_wr(rdp, a, (uint8_t)(dzpixenc & 3));
+}
+typedef struct Zst {
+    int32_t blshifta, blshiftb, pastblshifta, pastblshiftb;
+} Zst;
+/* Returns whether the pixel passes; sets blend_en and the overflow flag;
+   may scale cvg (interpenetrating) */
+static int z_compare(Rdp *rdp, uint32_t px, uint32_t sz, uint32_t dzpix, int32_t dzpixenc, int force_blend, int aa_en,
+                     uint32_t *cvg, uint32_t memcvg, int *blend_en, int *overflow, Zst *zs) {
+    uint64_t om = rdp->other_modes;
+    *overflow = ((memcvg + *cvg) & 8u) != 0;
+    if (!((om >> 4) & 1u)) { /* z_compare_en off */
+        zs->blshifta = zs->pastblshifta = 0;
+        zs->blshiftb = zs->pastblshiftb = dzpixenc < 0xB ? 4 : 0xF - dzpixenc;
+        rdp->past_rawdzmem = 0xF;
+        *blend_en = force_blend || (!*overflow && aa_en);
+        return 1;
+    }
+    uint32_t a = (rdp->z_addr & ~1u) + px * 2;
+    uint16_t zval = rd16(rdp, a);
+    uint8_t hval = hidden_rd(rdp, a, zval);
+    uint32_t oz = z_decompress(zval);
+    int32_t rawdzmem = (int32_t)(((zval & 3u) << 2) | hval);
+    uint32_t dzmem = 1u << rawdzmem;
+    zs->blshifta = clampi(dzpixenc - rawdzmem, 0, 4); zs->blshiftb = clampi(rawdzmem - dzpixenc, 0, 4);
+    zs->pastblshifta = clampi(dzpixenc - rdp->past_rawdzmem, 0, 4); zs->pastblshiftb = clampi(rdp->past_rawdzmem - dzpixenc, 0, 4);
+    rdp->past_rawdzmem = rawdzmem;
+    int force_coplanar = 0;
+    uint32_t precision = (zval >> 13) & 0xFu;
+    if (precision < 3) {
+        if (dzmem != 0x8000) {
+            uint32_t mod = 16u >> precision;
+            dzmem <<= 1;
+            if (dzmem < mod) dzmem = mod;
+        } else {
+            force_coplanar = 1;
+            dzmem = 0xFFFF;
+        }
+    }
+    uint32_t dznotshift = top_bit16((dzpix | dzmem) & 0xFFFFu), dznew = dznotshift << 3;
+    sz &= 0x3FFFFu;
+    int farther = force_coplanar || (sz + dznew) >= oz;
+    *blend_en = force_blend || (!*overflow && aa_en && farther);
+    int infront = sz < oz, max = oz == 0x3FFFF;
+    int nearer = force_coplanar || ((int32_t)sz - (int32_t)dznew) <= (int32_t)oz;
+    switch ((om >> 10) & 3u) {
+    case 0: /* opaque */
+        return max || (*overflow ? infront : nearer);
+    case 1: /* interpenetrating */
+        if (!infront || !farther || !*overflow) return max || (*overflow ? infront : nearer);
+        {
+            int32_t dzenc = dz_compress((int32_t)(dznotshift & 0xFFFFu));
+            uint32_t cvgcoeff = ((oz >> dzenc) - (sz >> dzenc)) & 0xFu;
+            *cvg = ((cvgcoeff * *cvg) >> 3) & 0xFu;
+            return 1;
+        }
+    case 2: /* transparent */
+        return infront || max;
+    default: /* decal */
+        return farther && nearer && !max;
     }
 }
 
@@ -1344,18 +1460,23 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     int dolod = ((rdp->other_modes >> 48) & 1u) || cc_uses_lod(f);
     unsigned tile1 = rdp->prim_tile, newtile = rdp->prim_tile; /* per primitive (angrylion) */
     int32_t prelodfrac = 0;
+    int zprim = (int)((rdp->other_modes >> 2) & 1u); /* z_source_sel: primitive depth, no slope */
+    uint32_t dzpix = zprim ? rdp->prim_dz : (uint32_t)dv->dzpix;
+    int32_t dzpixenc = dz_compress((int32_t)dzpix), dzinc = zprim ? 0 : flip ? dv->dz : -dv->dz;
+    Zst zs;
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
         const RdpSpan *sp = &rdp->span[i];
         int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
-        int32_t ts = sp->s, tt = sp->t, tw = sp->w;
+        int32_t ts = sp->s, tt = sp->t, tw = sp->w, z = zprim ? (int32_t)rdp->prim_z : sp->z;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
         int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
         compute_cvg(rdp, i, flip);
         if (scdiff) {
             scdiff &= 0xFFF;
             for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
+            z = (int32_t)((uint32_t)z + (uint32_t)dzinc * (uint32_t)scdiff);
             ts = (int32_t)((uint32_t)ts + (uint32_t)(dsinc * scdiff));
             tt = (int32_t)((uint32_t)tt + (uint32_t)(dtinc * scdiff));
             tw = (int32_t)((uint32_t)tw + (uint32_t)(dwinc * scdiff));
@@ -1419,18 +1540,23 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
             }
             shade_pixel(rdp, dv, rgba, cvg, offx, offy);
             for (int c = 0; c < 4; c++) rgba[c] += inc[c];
+            uint32_t sz = z_correct(dv, z, cvg, offx, offy, zprim);
+            z = (int32_t)((uint32_t)z + (uint32_t)dzinc);
             if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
             cc_final(rdp, f, &p, adith, &cvg);
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
             fb_read(rdp, px, &rdp->memory, &memcvg);
-            /* Z disabled (angrylion z_compare): blend on edge pixels when
-               anti-aliasing, or always with force_blend */
-            int overflow = ((memcvg + cvg) & 8u) != 0;
-            int blend_en = p.force_blend || (!overflow && p.aa_en);
+            /* Z (angrylion z_compare; with Z off: blend on edge pixels when
+               anti-aliasing, or always with force_blend), then the blender's
+               alpha compare and coverage test */
+            int overflow, blend_en;
+            if (!z_compare(rdp, px, sz, dzpix, dzpixenc, p.force_blend, p.aa_en, &cvg, memcvg, &blend_en, &overflow, &zs)) continue;
+            p.blshifta = zs.blshifta; p.blshiftb = zs.blshiftb;
             if (!alpha_compare(rdp, &p, rdp->pixel.a)) continue;
             if (!(p.aa_en ? cvg : cvbit)) continue;
             bl_final(rdp, &p, 0, &rdp->pixel, blend_en, overflow, cdith, out);
             fb_write(rdp, px, out[0], out[1], out[2], blend_en, cvg, memcvg);
+            if ((rdp->other_modes >> 5) & 1u) z_store(rdp, px, sz, dzpixenc); /* z_update_en */
         }
     }
 }
@@ -1475,18 +1601,23 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
     RdpColor next0 = { 0, 0, 0, 0 }, next1 = { 0, 0, 0, 0 };
     int dolod = ((rdp->other_modes >> 48) & 1u) || cc_uses_lod(f0) || cc_uses_lod(f1);
     int32_t prelodfrac = 0;
+    int zprim = (int)((rdp->other_modes >> 2) & 1u);
+    uint32_t dzpix = zprim ? rdp->prim_dz : (uint32_t)dv->dzpix;
+    int32_t dzpixenc = dz_compress((int32_t)dzpix), dzinc = zprim ? 0 : flip ? dv->dz : -dv->dz;
+    Zst zs;
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
         const RdpSpan *sp = &rdp->span[i];
         int32_t rgba[4] = { sp->r, sp->g, sp->b, sp->a }, x = sp->rx;
-        int32_t ts = sp->s, tt = sp->t, tw = sp->w;
+        int32_t ts = sp->s, tt = sp->t, tw = sp->w, z = zprim ? (int32_t)rdp->prim_z : sp->z;
         int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
         int32_t scdiff = flip ? sp->rx - sp->unscrx : sp->unscrx - sp->rx;
         compute_cvg(rdp, i, flip);
         if (scdiff) {
             scdiff &= 0xFFF;
             for (int c = 0; c < 4; c++) rgba[c] += inc[c] * scdiff;
+            z = (int32_t)((uint32_t)z + (uint32_t)dzinc * (uint32_t)scdiff);
             ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc * (uint32_t)scdiff);
             tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc * (uint32_t)scdiff);
             tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc * (uint32_t)scdiff);
@@ -1527,19 +1658,22 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
                 /* second cycle: TEX0 is this pixel's TEX1, TEX1 the next pixel's TEX0 */
                 rdp->texel0 = rdp->texel1; rdp->texel1 = next0;
             }
+            uint32_t sz = z_correct(dv, z, cvg, offx, offy, zprim);
             cc_final(rdp, f1, &p, adith, &cvg);
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
             RdpColor pre = rdp->memory;
             fb_read(rdp, px, &pre, &memcvg);
-            int overflow = ((memcvg + cvg) & 8u) != 0;
-            int blend_en = p.force_blend || (!overflow && p.aa_en);
-            /* first blender cycle: memory is still the previous pixel's;
-               never divides (angrylion blender_equation_cycle0_2) */
-            int wen = (p.aa_en ? cvg : cvbit) != 0;
+            int overflow, blend_en;
+            int wen = z_compare(rdp, px, sz, dzpix, dzpixenc, p.force_blend, p.aa_en, &cvg, memcvg, &blend_en, &overflow, &zs);
+            p.blshifta = zs.blshifta; p.blshiftb = zs.blshiftb;
+            /* first blender cycle: memory is still the previous pixel's, and
+               so is the memory dz behind its shifts; never divides
+               (angrylion blender_equation_cycle0_2) */
+            if (wen) wen = (p.aa_en ? cvg : cvbit) != 0;
             if (wen) {
                 int32_t A = bl_a(rdp, p.m1b[0]), o[3];
                 bl_eq(bl_pm(rdp, p.m1a[0], &rdp->pixel), bl_pm(rdp, p.m2a[0], &rdp->pixel), A, bl_b(rdp, p.m2b[0], A),
-                      p.m2b[0] == 1, p.blshifta, p.blshiftb, 0, o);
+                      p.m2b[0] == 1, zs.pastblshifta, zs.pastblshiftb, 0, o);
                 rdp->blended.r = o[0]; rdp->blended.g = o[1]; rdp->blended.b = o[2];
             }
             rdp->memory = pre;
@@ -1556,9 +1690,11 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
                 int32_t out[3];
                 bl_final(rdp, &p, 1, &rdp->blended, blend_en, overflow, cdith, out);
                 fb_write(rdp, px, out[0], out[1], out[2], blend_en, cvg, memcvg);
+                if ((rdp->other_modes >> 5) & 1u) z_store(rdp, px, sz, dzpixenc); /* z_update_en */
             }
             if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
             cvg = ncvg;
+            z = (int32_t)((uint32_t)z + (uint32_t)dzinc);
         }
     }
 }
@@ -1576,12 +1712,6 @@ static void render_fill(Rdp *rdp, int flip) {
     }
 }
 
-/* What the 1-cycle pipeline cannot draw yet (later steps) */
-static int pipeline_supported(const Rdp *rdp) {
-    uint64_t om = rdp->other_modes;
-    if ((om >> 4) & 3u) return 0;                                   /* Z compare/update */
-    return 1; /* every texture mode, 1- and 2-cycle (3d-4b) */
-}
 
 
 /* ---- COPY mode (step 3e-2) -------------------------------------------------
@@ -1764,9 +1894,9 @@ static void draw_primitive(Rdp *rdp, const int32_t *e) {
     rdp->max_level = ((uint32_t)e[0] >> 19) & 7u;
     if (cycle == 3 && rdp->ci_size != 0)
         render_fill(rdp, flip);
-    else if (cycle == 0 && pipeline_supported(rdp))
+    else if (cycle == 0)
         render_1cycle(rdp, &dv, flip);
-    else if (cycle == 1 && pipeline_supported(rdp))
+    else if (cycle == 1)
         render_2cycle(rdp, &dv, flip);
     else if (cycle == 2 && rdp->ci_size != 3)
         render_copy(rdp, &dv, flip);
@@ -2026,6 +2156,7 @@ static void execute(Rdp *rdp) {
         rdp->k0 = sext((uint32_t)(w >> 45), 9); rdp->k1 = sext((uint32_t)(w >> 36), 9);
         rdp->k2 = sext((uint32_t)(w >> 27), 9); rdp->k3 = sext((uint32_t)(w >> 18), 9);
         break;
+    case 0x3E: rdp->z_addr = (uint32_t)w & 0xFFFFFFu; break; /* SET_DEPTH_IMAGE (wiki): 23:0 */
     case 0x2E: /* SET_PRIM_DEPTH (wiki): z 31:16, delta z 15:0 */
         rdp->prim_z = (uint32_t)w & (0x7FFFu << 16); rdp->prim_dz = (uint32_t)w & 0xFFFFu;
         break;

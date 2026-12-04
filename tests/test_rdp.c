@@ -112,10 +112,12 @@ static void test_rdp_status_flags_during_run(void) {
    words are fetched, even across DPC_END writes.
    History: the rectangle's execution showed in not_drawn because the reset
    state's 4-bit color image was not drawn; 4-bit images draw from 3e-1 on,
-   so Z compare (other modes bit 4, not drawn yet) is set first. */
+   so Z compare (other modes bit 4, not drawn yet) was set first. Z draws
+   from 3f on, so the marker is now COPY mode on a 32-bit image (wiki:
+   unavailable, counted in not_drawn). */
 static void test_rdp_incremental_partial_commands(void) {
     reset();
-    rdp.other_modes = 1u << 4;
+    rdp.other_modes = 2ull << 52; rdp.ci_size = 3;
     put64(ram, 0x100, 0x2400000000000000ull); /* texture rectangle: 2 words */
     put64(ram, 0x108, 0);
     put64(ram, 0x110, SYNC_FULL);
@@ -1233,6 +1235,52 @@ static void test_rdp_1cycle_chroma_key(void) {
     }
 }
 
+/* For the "not yet" tests whose last marker was Z (drawn from step 3f):
+   the same primitive drawn with the Z bits zbits and a depth image at
+   ZMARK of 0xFFFF halfwords (the maximum depth, angrylion z_decompress:
+   every comparator passes) must count nothing in not_drawn and draw
+   exactly what it draws without Z (an image window 10x4 at TIMG, bpp
+   bytes per pixel); with Z update its first pixel's depth becomes the
+   rectangle's z 0 (stored 0x0000; dz encodes 0). run() draws after the
+   caller's setup; it must not reset. */
+static void tex_draw(const uint64_t *cmds, unsigned n);
+enum { ZMARK = 0xF000 };
+static uint64_t zmark_bits, zm_cmds[8];
+static unsigned zm_n, zm_size, zm_tex;
+static uint32_t zm_rect[4];
+static void zm_run(void) { /* zm_cmds[0] is the other-modes word */
+    uint64_t c[8];
+    memcpy(c, zm_cmds, sizeof c);
+    c[0] |= zmark_bits;
+    if (zm_tex) tex_draw(c, zm_n);
+    else pipe_run(zm_size, c, zm_n, zm_rect[0], zm_rect[1], zm_rect[2], zm_rect[3], 1);
+}
+static void zmark_check(const uint64_t *cmds, unsigned n, unsigned size, int tex, uint32_t lrx, uint32_t lry, uint64_t zbits) {
+    unsigned bpp = size == 3 ? 4 : size == 2 ? 2 : 1;
+    uint8_t want[4][40];
+    memcpy(zm_cmds, cmds, n * sizeof *cmds);
+    zm_n = n; zm_size = size; zm_tex = (unsigned)tex;
+    zm_rect[0] = 0; zm_rect[1] = 0; zm_rect[2] = lrx; zm_rect[3] = lry;
+    reset();
+    zmark_bits = 0;
+    zm_run();
+    for (uint32_t y = 0; y < 4; y++) memcpy(want[y], ram + TIMG + y * TW * bpp, 10 * bpp);
+    unsigned nonzero = 0;
+    for (uint32_t y = 0; y < 4; y++) for (uint32_t i = 0; i < 10 * bpp; i++) nonzero += want[y][i] != 0;
+    CHECK_EQ(nonzero > 0, 1); /* it draws something */
+    reset();
+    memset(ram + ZMARK, 0xFF, 0x800);
+    rdp.z_addr = ZMARK;
+    zmark_bits = zbits;
+    zm_run();
+    zmark_bits = 0;
+    CHECK_EQ(rdp.not_drawn, 0);
+    unsigned bad = 0;
+    for (uint32_t y = 0; y < 4; y++) bad += memcmp(want[y], ram + TIMG + y * TW * bpp, 10 * bpp) != 0;
+    CHECK_EQ(bad, 0);
+    if (zbits & (1u << 5)) CHECK_EQ(ram16(ZMARK), 0);
+}
+
 /* What 1-cycle does not draw yet (later steps): texture inputs, Z, 8-bit
    images. Counted, nothing written. A texture input that cannot affect the
    result (C when A = B) does not count.
@@ -1244,19 +1292,19 @@ static void test_rdp_1cycle_chroma_key(void) {
    "test_rdp_lod_*"), so it is now TEX0 with LOD and Z compare (bit 4),
    not drawn for the Z. The 8-bit image case (c8) drew nothing until 3e-1;
    4/8-bit images draw from 3e-1 on (tests "test_rdp_ci8_*"), so it now
-   also enables Z update (bit 5), not drawn for the Z. */
+   also enables Z update (bit 5), not drawn for the Z. From 3f Z draws:
+   nothing in 1-cycle is left undrawn, so each case is now checked with
+   zmark_check (drawn with not_drawn 0, the same pixels as without its Z
+   bits against a far depth buffer, Z written on update) - the cases were
+   "not_drawn 1, pixel 0" until then. */
 static void test_rdp_1cycle_not_yet(void) {
-    uint64_t cases[3][2] = { { PASS_OM | (1ull << 48) | (1u << 4), c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
-                             { PASS_OM | (1u << 4), c_combine(15, 15, 31, 6, 7, 7, 7, 6) },
-                             { PASS_OM | (1u << 5), c_combine(15, 15, 31, 6, 7, 7, 7, 6) } };
-    for (int k = 0; k < 3; k++) {
-        pipe_run(3, cases[k], 2, 0, 0, 2 << 2, 2 << 2, 0);
-        CHECK_EQ(rdp.not_drawn, 1);
-        CHECK_EQ(px32(0, 0), 0);
-    }
-    uint64_t c8[2] = { PASS_OM | (1u << 5), c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
-    pipe_run(1, c8, 2, 0, 0, 2 << 2, 2 << 2, 0);
-    CHECK_EQ(rdp.not_drawn, 1);
+    uint64_t cases[3][2] = { { PASS_OM | (1ull << 48), c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
+                             { PASS_OM, c_combine(15, 15, 31, 6, 7, 7, 7, 6) },
+                             { PASS_OM, c_combine(15, 15, 31, 6, 7, 7, 7, 6) } };
+    const uint64_t zb[3] = { 1u << 4, 1u << 4, 1u << 5 };
+    for (int k = 0; k < 3; k++) zmark_check(cases[k], 2, 3, 0, 2 << 2, 2 << 2, zb[k]);
+    uint64_t c8[2] = { PASS_OM, c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+    zmark_check(c8, 2, 1, 0, 2 << 2, 2 << 2, 1u << 5);
     uint64_t c9[2] = { PASS_OM, c_combine(5, 5, 1, 6, 7, 7, 7, 6) }; /* C = TEX0 but A = B */
     pipe_run(3, c9, 2, 0, 0, 2 << 2, 2 << 2, 0);
     CHECK_EQ(rdp.not_drawn, 0);
@@ -1569,17 +1617,21 @@ static void test_rdp_2cycle_alpha_compare_next_pixel(void) {
    and in cycle 2 and as alpha C in cycle 2. Every 2-cycle texture input
    draws from 3d-4b on (tests "test_rdp_lod2_*"), so the same three cases
    now also enable Z compare (case 0, 2: bit 4) or Z update (case 1: bit 5),
-   not drawn for the Z; case 3 (harmless, no Z) still draws. */
+   not drawn for the Z; case 3 (harmless, no Z) still draws. From 3f Z
+   draws too: cases 0-2 are checked with zmark_check (drawn, the same
+   pixels as without Z, Z written on update) instead of "not_drawn 1,
+   pixel 0". */
 static void test_rdp_2cycle_not_yet(void) {
     unsigned plain[8] = { 15, 15, 31, 3, 7, 7, 7, 6 }, tex0[8] = { 3, 15, 13, 3, 7, 7, 7, 6 } /* (PRIM - 0) * LOD + PRIM */;
     unsigned tex1a[8] = { 15, 15, 31, 7, 6, 7, 0, 7 } /* alpha 1 * LOD */, harmless[8] = { 3, 3, 1, 3, 7, 7, 7, 6 };
     const unsigned *cases[4][2] = { { tex0, plain }, { plain, tex0 }, { plain, tex1a }, { harmless, harmless } };
     for (unsigned i = 0; i < 4; i++) {
         uint64_t zb = i == 3 ? 0 : i == 1 ? 1u << 5 : 1u << 4;
-        uint64_t c[3] = { PASS_OM2 | zb, c_combine2(cases[i][0], cases[i][1]), c_prim(0x123456FFu, 0) };
+        uint64_t c[3] = { PASS_OM2, c_combine2(cases[i][0], cases[i][1]), c_prim(0x123456FFu, 0) };
+        if (i < 3) { zmark_check(c, 3, 3, 0, 2 << 2, 1 << 2, zb); continue; }
         pipe_run(3, c, 3, 0, 0, 2 << 2, 1 << 2, 0);
-        CHECK_EQ(rdp.not_drawn, i == 3 ? 0u : 1u);
-        CHECK_EQ(px32(0, 0) != 0, i == 3);
+        CHECK_EQ(rdp.not_drawn, 0);
+        CHECK_EQ(px32(0, 0) != 0, 1);
     }
 }
 
@@ -2280,7 +2332,10 @@ static void test_rdp_tex_rect_position(void) {
    became sharpen and detail with LOD (bits 48), and case 5 (2-cycle TEX0)
    became 2-cycle TEX0 with Z compare (bit 4). From 3d-4b every 2-cycle
    texture mode draws (tests "test_rdp_lod2_*"), so cases 0-4 also enable Z
-   compare, not drawn for the Z. */
+   compare, not drawn for the Z. From 3f Z draws: cases 0-5 are checked
+   with zmark_check (drawn, the same pixels as without Z) instead of
+   "not_drawn 1, pixel (1,1) 0"; the COPY case (32-bit image) is still not
+   drawn. */
 static void test_rdp_tex_rect_modes_not_yet(void) {
     reset();
     uint64_t r[2];
@@ -2297,13 +2352,11 @@ static void test_rdp_tex_rect_modes_not_yet(void) {
     const uint64_t flags[5] = { 1ull << 48 | 1ull << 49, 1ull << 48 | 1ull << 50, 1ull << 48 | 1ull << 50, 1ull << 48, 0 };
     for (unsigned k = 0; k < 6; k++) {
         reset();
-        uint64_t om = k < 5 ? (PASS_OM2 | 1ull << 43 | flags[k] | 1u << 4) : PASS_OM2 | 1u << 4;
+        uint64_t om = k < 5 ? (PASS_OM2 | 1ull << 43 | flags[k]) : PASS_OM2;
         unsigned ft[8] = { 15, 15, 31, 1, 7, 7, 7, 1 }, fl[8] = { 1, 8, 13, 7, 7, 7, 7, 1 }; /* TEX0; C = LOD fraction */
         uint64_t comb = k == 4 ? c_combine2(fl, fl) : c_combine2(ft, ft);
         uint64_t c3[6] = { om, comb, I8_TILE(0), r[0], r[1] };
-        tex_draw(c3, 6);
-        CHECK_EQ(rdp.not_drawn, 1);
-        CHECK_EQ(px32(1, 1), 0);
+        zmark_check(c3, 6, 3, 1, 0, 0, 1u << 4);
     }
 }
 
@@ -4570,6 +4623,415 @@ static void test_rdp_copy_direction_textured(void) {
     }
 }
 
+/* ---- step 3f: Z buffer ---------------------------------------------------------- */
+
+enum { ZB = 0x8000, OM_ZCMP = 1 << 4, OM_ZUPD = 1 << 5, OM_ZPRIM = 1 << 2 };
+static uint64_t c_zimage(uint32_t a) { return 0x3Eull << 56 | (a & 0xFFFFFFu); }
+static uint64_t c_primdepth(uint32_t z, uint32_t dz) { return 0x2Eull << 56 | (uint64_t)(z & 0xFFFFu) << 16 | (dz & 0xFFFFu); }
+static uint64_t om_zmode(unsigned m) { return (uint64_t)m << 10; }
+
+/* Test models from angrylion (rdp/zbuffer.c, rasterizer.c), NOT FROM THE
+   WIKI: the stored form of an 18-bit z (z_build_com_table's ranges), its
+   decompression (z_dec_table), the hardware's log2 of dz (dz_compress: the
+   wiki's "cheap integer log2", exact for powers of 2), normalize_dzpix. */
+static uint32_t m_zcomp(uint32_t z) {
+    uint32_t t = (z >> 11) & 0x7Fu;
+    if (t < 0x40) return (z >> 4) & 0x1FFCu;
+    if (t < 0x60) return ((z >> 3) & 0x1FFCu) | 0x2000u;
+    if (t < 0x70) return ((z >> 2) & 0x1FFCu) | 0x4000u;
+    if (t < 0x78) return ((z >> 1) & 0x1FFCu) | 0x6000u;
+    if (t < 0x7C) return (z & 0x1FFCu) | 0x8000u;
+    if (t < 0x7E) return ((z << 1) & 0x1FFCu) | 0xA000u;
+    if (t < 0x7F) return ((z << 2) & 0x1FFCu) | 0xC000u;
+    return ((z << 2) & 0x1FFCu) | 0xE000u;
+}
+static uint32_t m_zdec(uint32_t zval) {
+    static const uint32_t sh[8] = { 6, 5, 4, 3, 2, 1, 0, 0 }, add[8] = { 0, 0x20000, 0x30000, 0x38000, 0x3C000, 0x3E000, 0x3F000, 0x3F800 };
+    uint32_t i = (zval >> 2) & 0x3FFFu, e = i >> 11;
+    return (((i & 0x7FFu) << sh[e]) + add[e]) & 0x3FFFFu;
+}
+static int32_t m_dzc(uint32_t v) {
+    return ((v & 0xFF00u) ? 8 : 0) | ((v & 0xF0F0u) ? 4 : 0) | ((v & 0xCCCCu) ? 2 : 0) | ((v & 0xAAAAu) ? 1 : 0);
+}
+static uint32_t m_normdz(uint32_t sum) {
+    if (sum & 0xC000u) return 0x8000u;
+    if (!(sum & 0xFFFFu)) return 1;
+    if (sum == 1) return 3;
+    for (uint32_t c = 0x2000; c; c >>= 1) if (sum & c) return c << 1;
+    return 0;
+}
+static uint32_t zb_off; /* depth image at ZB + zb_off */
+static uint32_t zb16(uint32_t x, uint32_t y) { return ram16(ZB + zb_off + (y * TW + x) * 2); }
+static uint32_t zbh(uint32_t x, uint32_t y) { return hid[(ZB + zb_off + (y * TW + x) * 2) / 2]; }
+
+/* Primitive depth (wiki "Set Primitive Depth"): z is the integer part of
+   an s15.3 depth (so 0x7FFF stores 0x3FFF8: "impossible to ... write the
+   maximum possible depth value"); dz's log2 is exact for powers of 2, and
+   0xFFFF "happens to work correctly" (15). The depth image has the color
+   image's width "irrespective of the color image format" (wiki "Set Depth
+   Image"): 2 bytes per pixel at ZB + (y * width + x) * 2 (angrylion) for
+   8-, 16- and 32-bit color images; z_update_en writes, z_compare_en alone
+   does not (wiki "Set Other Modes"). The stored halfword is m_zcomp(z) |
+   log2(dz) >> 2 with log2(dz) & 3 in the hidden bits (angrylion, NOT FROM
+   THE WIKI). 1- and 2-cycle. */
+static void test_rdp_z_prim_store(void) {
+    static const uint32_t special[] = { 0, 1, 0x3FFF, 0x4000, 0x5FFF, 0x6000, 0x6FFF, 0x7000, 0x77FF, 0x7800,
+                                        0x7BFF, 0x7C00, 0x7DFF, 0x7E00, 0x7EFF, 0x7F00, 0x7FFF };
+    unsigned nsp = sizeof special / sizeof *special, bad = 0, runs = 0;
+    for (uint32_t i = 0; i < nsp + 900; i++) {
+        uint32_t v = i < nsp ? special[i] : (i - nsp) * 37u, k = i % 17u;
+        uint32_t dz = k < 16 ? 1u << k : 0xFFFFu;
+        unsigned two = i & 1u, size = 1u + (i / 2) % 3u, flags = (i % 5u == 4) ? 1 : (i % 5u == 3) ? 2 : 0;
+        uint64_t z = flags == 1 ? 0 : flags == 2 ? OM_ZCMP : OM_ZUPD;
+        uint64_t c[5] = { (two ? PASS_OM2 : PASS_OM) | z | OM_ZPRIM, c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x10203040u, 0),
+                          c_zimage(ZB), c_primdepth(v, dz) };
+        if (two) { unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 3 }; c[1] = c_combine2(f, f); }
+        reset();
+        memset(ram + ZB, 0xAB, 0x1000);
+        zb_off = (i % 4 == 1) ? 8 : 0; /* added after the 3f mutation run: the address as given (angrylion) */
+        c[3] = c_zimage(ZB + zb_off);
+        pipe_run(size, c, 5, 3 << 2, 2 << 2, 4 << 2, 3 << 2, 1);
+        runs++;
+        uint32_t want = flags ? 0xABABu : m_zcomp(v << 3) | (uint32_t)(k < 16 ? k : 15) >> 2;
+        uint32_t wanth = flags ? 0xABABu & 1u ? 3u : 0u : (k < 16 ? k : 15) & 3u;
+        if (flags) wanth = RDP_HIDDEN_CLEAN;
+        int ok = zb16(3, 2) == want && zbh(3, 2) == wanth && zb16(2, 2) == 0xABAB && zb16(4, 2) == 0xABAB && zb16(3, 1) == 0xABAB;
+        if (!ok && bad < 4) printf("    zprim v %x dz %x size %u two %u flags %u: %04x/%u want %04x/%u\n", v, dz, size, two, flags, zb16(3, 2), zbh(3, 2), want, wanth);
+        bad += !ok;
+        if (v == 0x7FFF && !flags) { CHECK_EQ(m_zdec(zb16(3, 2)), 0x3FFF8); }
+        zb_off = 0;
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(runs > 900, 1);
+}
+
+/* Per-pixel depth (wiki "Fill Z-Buffered Triangle": z at (xh, floor(yh)),
+   dz/dx along the line, dz/de along the major edge, dz/dy per line); the
+   walker's line value (rdp.span[y].z, step 3b) steps by dz/dx per pixel
+   (the scissor's skipped pixels included); then angrylion's z_correct (NOT
+   FROM THE WIKI): (z >> 10) & 0x3FFFFF, >> 3 on fully covered pixels, else
+   (z * 4 + offx * (dzdx >> 10) + offy * (dzdy >> 10)) >> 5 with the first
+   covered sample's offsets (angrylion coverage_init_lut: a top edge 1/4
+   down: cvg 6, offx 1, offy 1; 1/2: 4, 0, 2; 3/4: 2, 1, 3), then 0x40000
+   and up stored as 0x3FFFF, 0x60000 and up (negative) as 0. dz for the
+   stored log2 is normalize_dzpix(|dzdy| + |dzdx|) of the integer halves
+   (one's complement for negative ones). The triangle of
+   test_rdp_1cycle_shade (x 2..9, lines 1-5) with its top edge at 1 + q/4;
+   random depths and slopes, some beyond the range; a scissor from x 4 in
+   some runs; z_update only, anti-aliasing on (partly covered pixels
+   draw); 1- and 2-cycle. */
+static void test_rdp_z_per_pixel(void) {
+    static const uint32_t qcvg[4] = { 8, 6, 4, 2 }, qox[4] = { 0, 1, 0, 1 }, qoy[4] = { 0, 1, 2, 3 };
+    unsigned bad = 0;
+    for (unsigned t = 0; t < 160; t++) {
+        unsigned q = t % 4, two = (t / 4) & 1u, sc = (t / 8) % 3 == 2;
+        int32_t z0 = (int32_t)(rnd(0x40000) << 13);
+        int32_t dzdx = ((int32_t)rnd(0x20000) - 0x10000) * (t % 3 == 0 ? 4096 : 512);
+        int32_t dzde = ((int32_t)rnd(0x20000) - 0x10000) * 1024, dzdy = t % 5 ? dzde : ((int32_t)rnd(0x20000) - 0x10000) * 2048;
+        if (t % 7 == 0) z0 = (int32_t)(0x3FF00u << 13) ; /* near the maximum: walks past it */
+        if (t % 11 == 0) z0 = (int32_t)0xFFF00000u;      /* negative */
+        if (t % 13 == 0) dzdx = (int32_t)(0x40000000u + rnd(0x3FFFFFFF)) * (rnd(2) ? 1 : -1); /* d/dx >> 10 past 21 bits (added after the 3f mutation run) */
+        uint64_t w[6];
+        tri_words(w, 0x09, 1, 6 << 2, 6 << 2, (1 << 2) | (int32_t)q, PX(10), 0, PX(2), 0, PX(10), 0);
+        w[4] = (uint64_t)(uint32_t)z0 << 32 | (uint32_t)dzdx;
+        w[5] = (uint64_t)(uint32_t)dzde << 32 | (uint32_t)dzdy;
+        reset();
+        memset(ram + ZB, 0xAB, 0x1000);
+        uint32_t a = 0x100;
+        uint64_t om = (two ? PASS_OM2 : PASS_OM) | OM_ZUPD | OM_AA | om_zmode(t % 4);
+        uint64_t pre[5] = { c_image(0, 3, TW, TIMG), c_scissor(sc ? 4 << 2 : 0, 0, (TW - 1) << 2, TH << 2), om,
+                            c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_zimage(ZB) };
+        if (two) { unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 3 }; pre[3] = c_combine2(f, f); }
+        for (unsigned i = 0; i < 5; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 6; i++, a += 8) put64(ram, a, w[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        uint32_t zx = ((uint32_t)dzdx >> 16) & 0xFFFFu, zy = ((uint32_t)dzdy >> 16) & 0xFFFFu;
+        uint32_t sum = ((zy & 0x8000u) ? (~zy & 0x7FFFu) : zy) + ((zx & 0x8000u) ? (~zx & 0x7FFFu) : zx);
+        int32_t enc = m_dzc(m_normdz(sum & 0xFFFFu) & 0xFFFFu);
+        int32_t cdz = (int32_t)((uint32_t)(dzdx >> 10) << 10) >> 10, cdy = (int32_t)((uint32_t)(dzdy >> 10) << 10) >> 10;
+        unsigned drawn = 0;
+        for (uint32_t y = 0; y < 7; y++)
+            for (uint32_t x = 0; x < 12; x++) {
+                uint32_t want = 0xABAB, wh = RDP_HIDDEN_CLEAN;
+                const RdpSpan *sp = &rdp.span[y];
+                if (y >= 1 && y <= 5 && x >= (sc ? 4u : 2u) && x <= 9) {
+                    uint32_t cvg = y == 1 ? qcvg[q] : 8;
+                    int32_t zp = (int32_t)((uint32_t)sp->z + (uint32_t)dzdx * (x - (uint32_t)sp->unscrx));
+                    int32_t sz = (zp >> 10) & 0x3FFFFF;
+                    if (cvg == 8) sz >>= 3;
+                    else sz = ((sz << 2) + (int32_t)qox[q] * cdz + (int32_t)qoy[q] * cdy) >> 5;
+                    uint32_t zc = ((sz & 0x60000) >> 17) == 2 ? 0x3FFFFu : ((sz & 0x60000) >> 17) == 3 ? 0 : (uint32_t)sz & 0x3FFFFu;
+                    want = m_zcomp(zc) | (uint32_t)enc >> 2; wh = (uint32_t)enc & 3u;
+                    drawn++;
+                }
+                int ok = zb16(x, y) == want && zbh(x, y) == wh;
+                if (!ok && bad < 4) printf("    zpix t %u (%u,%u): %04x/%u want %04x/%u\n", t, x, y, zb16(x, y), zbh(x, y), want, wh);
+                bad += !ok;
+            }
+        CHECK_EQ(drawn >= 30, 1);
+        CHECK_EQ(rdp.not_drawn, 0);
+    }
+    CHECK_EQ(bad, 0);
+}
+
+/* The comparison (angrylion z_compare, NOT FROM THE WIKI beyond the four
+   z_mode names): a model, against random stored depths (any 16 bits and
+   hidden bits), primitive depths (mostly near the stored one) and dz (any
+   16 bits: the primitive dz is used raw), z modes, anti-aliasing and
+   memory coverage (32-bit image, image_read on). The rectangle (0, 0.5) -
+   (8, 2): line 0 has coverage 4 (first sample not covered), line 1 full.
+   A pixel is written when the comparator passes and the blender's
+   coverage test passes (aa: coverage, else the first sample); then the
+   depth is stored and coverage mode 1 writes (cvg + memory coverage) & 7
+   (cvg as interpenetrating scaled it). 1- and 2-cycle. */
+typedef struct MZ { int pass; uint32_t cvg; int blend; } MZ;
+static MZ m_zcompare(uint32_t zval, uint32_t hval, uint32_t sz, uint32_t dzpix, int32_t dzenc, unsigned mode, int aa, int force,
+                     uint32_t cvg, uint32_t memcvg) {
+    (void)dzenc;
+    MZ r = { 0, cvg, 0 };
+    uint32_t oz = m_zdec(zval), raw = ((zval & 3u) << 2) | hval, dzmem = 1u << raw;
+    int coplanar = 0;
+    if (((zval >> 13) & 0xFu) < 3) {
+        if (dzmem != 0x8000) { uint32_t m = 16u >> ((zval >> 13) & 0xFu); dzmem <<= 1; if (dzmem < m) dzmem = m; }
+        else { coplanar = 1; dzmem = 0xFFFF; }
+    }
+    uint32_t v = (dzpix | dzmem) & 0xFFFFu, top = 0;
+    for (int k = 15; k >= 0; k--) if (v & (1u << k)) { top = 1u << k; break; }
+    uint32_t dznew = top << 3;
+    int farther = coplanar || sz + dznew >= oz, overflow = ((memcvg + cvg) & 8u) != 0;
+    r.blend = force || (!overflow && aa && farther);
+    int infront = sz < oz, max = oz == 0x3FFFF, nearer = coplanar || (int32_t)sz - (int32_t)dznew <= (int32_t)oz;
+    switch (mode) {
+    case 0: r.pass = max || (overflow ? infront : nearer); break;
+    case 1:
+        if (!infront || !farther || !overflow) r.pass = max || (overflow ? infront : nearer);
+        else { r.pass = 1; int32_t e = m_dzc(top); r.cvg = ((((oz >> e) - (sz >> e)) & 0xFu) * cvg >> 3) & 0xFu; }
+        break;
+    case 2: r.pass = infront || max; break;
+    default: r.pass = farther && nearer && !max; break;
+    }
+    return r;
+}
+static void test_rdp_z_compare(void) {
+    unsigned bad = 0, passes = 0, fails = 0, interp = 0;
+    for (unsigned t = 0; t < 1500; t++) {
+        unsigned two = t & 1u, mode = (t >> 1) & 3u, aa = (t >> 3) & 1u;
+        int force = (t % 7) == 0;
+        uint32_t pz = rnd(0x8000), pdz = rnd(4) ? 1u << rnd(16) : rnd(0x10000);
+        /* added after the 3f mutation run: dz 1 against a memory dz of 1
+           with depths 8 apart (dznew 8 vs 0), and stored depths at and
+           next to the maximum */
+        unsigned bias = t % 5, cmode = (t / 5) & 1u;
+        if (bias == 1) { pz = 0x7000 + rnd(0xFFF); pdz = 1; }
+        reset();
+        uint32_t zv[2][8], hv[2][8], mc[2][8];
+        for (uint32_t y = 0; y < 2; y++)
+            for (uint32_t x = 0; x < 8; x++) {
+                uint32_t target = rnd(3) ? (pz << 3) + rnd(0x200) - 0x100 : rnd(0x40000);
+                zv[y][x] = rnd(4) ? (m_zcomp(target & 0x3FFFFu) | rnd(4)) : rnd(0x10000);
+                hv[y][x] = rnd(4); mc[y][x] = rnd(8);
+                if (bias == 1) { zv[y][x] = m_zcomp(((pz << 3) + (rnd(2) ? 8u : 0xFFFFFFF8u)) & 0x3FFFFu); hv[y][x] = 0; }
+                if (bias == 2) { zv[y][x] = (rnd(2) ? 0xFFFCu : 0xFFF8u) | rnd(4); }
+                uint32_t a = ZB + (y * TW + x) * 2;
+                ram[a] = (uint8_t)(zv[y][x] >> 8); ram[a + 1] = (uint8_t)zv[y][x]; hid[a / 2] = (uint8_t)hv[y][x];
+                put32(ram, TIMG + (y * TW + x) * 4, 0x11223300u | mc[y][x] << 5);
+            }
+        uint64_t om = (two ? PASS_OM2 : PASS_OM) | OM_ZCMP | OM_ZUPD | OM_ZPRIM | om_zmode(mode) | OM_IMAGE_READ |
+                      (aa ? OM_AA : 0) | (force ? OM_FORCE_BLEND : 0);
+        om = (om & ~(3ull << 8)) | (uint64_t)(cmode ? 1 : 0) << 8; /* coverage: wrap, or clamp (depends on blend_en) */
+        uint64_t c[5] = { om, c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(0x405060FFu, 0), c_zimage(ZB), c_primdepth(pz, pdz) };
+        if (two) { unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 3 }; c[1] = c_combine2(f, f); }
+        pipe_run(3, c, 5, 0, 2, 8 << 2, 2 << 2, 1);
+        for (uint32_t y = 0; y < 2; y++)
+            for (uint32_t x = 0; x < 8; x++) {
+                uint32_t cvg = y ? 8 : 4, cvbit = y ? 1 : 0;
+                MZ m = m_zcompare(zv[y][x], hv[y][x], pz << 3, pdz, 0, mode, (int)aa, force, cvg, mc[y][x]);
+                int wr = m.pass && (aa ? m.cvg != 0 : cvbit != 0);
+                uint32_t wz = wr ? m_zcomp(pz << 3) | (uint32_t)m_dzc(pdz) >> 2 : zv[y][x];
+                uint32_t wh = wr ? (uint32_t)m_dzc(pdz) & 3u : hv[y][x];
+                uint32_t f0 = m.blend ? m.cvg + mc[y][x] : m.cvg - 1u;
+                uint32_t wc = !wr ? mc[y][x] : cmode ? ((m.cvg + mc[y][x]) & 7u) : (f0 & 8u) ? 7u : (f0 & 7u);
+                uint32_t gc = (ram32(TIMG + (y * TW + x) * 4) >> 5) & 7u;
+                int ok = zb16(x, y) == wz && zbh(x, y) == wh && gc == wc;
+                if (!ok && bad < 4) printf("    zcmp t %u (%u,%u) mode %u aa %u: z %04x/%u want %04x/%u cvg %u want %u\n", t, x, y, mode, aa,
+                                           zb16(x, y), zbh(x, y), wz, wh, gc, wc);
+                bad += !ok; passes += (unsigned)wr; fails += (unsigned)!wr; interp += mode == 1 && m.cvg != cvg;
+            }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(passes > 2000 && fails > 2000 && interp > 50, 1);
+}
+
+/* With Z compare, a blender B input of memory alpha is weighted by the two
+   dz values (angrylion z_compare's blshifta/blshiftb, NOT FROM THE WIKI):
+   A >> 3 shifted right by clamp(log2 dz - memory dz, 0, 4), & 0x3C; B >> 3
+   shifted right by clamp(memory dz - log2 dz, 0, 4), | 3. Transparent mode
+   against the maximum stored depth (always passes) with random memory dz
+   per pixel. 1-cycle: P = pixel, A = pixel alpha, M = memory, B = memory
+   alpha, force_blend (no divide): r = (P * a + M * (b + 1)) >> 5. 2-cycle
+   with the same first cycle (never divides) and a pass second cycle: the
+   first cycle sees the previous pixel's memory color and alpha (wiki) and
+   the previous pixel's memory dz (angrylion pastblshift), so pixel x is
+   computed from pixel x - 1's values (x >= 1). */
+static void test_rdp_z_blend_shifts(void) {
+    unsigned bad = 0;
+    for (unsigned t = 0; t < 120; t++) {
+        unsigned two = t & 1u, k = rnd(16);
+        uint32_t P = 0x20 + rnd(0xC0), A = rnd(0xFF), M = rnd(256), mcv = rnd(8);
+        uint32_t raw[8];
+        reset();
+        for (uint32_t x = 0; x < 8; x++) {
+            raw[x] = rnd(16);
+            uint32_t a = ZB + x * 2, zval = 0xFFFCu | raw[x] >> 2;
+            ram[a] = (uint8_t)(zval >> 8); ram[a + 1] = (uint8_t)zval; hid[a / 2] = (uint8_t)(raw[x] & 3u);
+            put32(ram, TIMG + x * 4, M << 24 | M << 16 | M << 8 | mcv << 5);
+        }
+        static const unsigned b0[4] = { 0, 0, 1, 1 };
+        uint64_t zf = OM_ZCMP | OM_ZPRIM | om_zmode(2) | OM_IMAGE_READ;
+        uint64_t om = two ? c_om2(b0, BL1_PASS, 3, 3, 2, zf) : c_om1(0, 0, 1, 1, 3, 3, 2, zf | OM_FORCE_BLEND);
+        uint64_t c[5] = { om, c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_prim(P << 24 | P << 16 | P << 8 | A, 0), c_zimage(ZB),
+                          c_primdepth(0x100, 1u << k) };
+        if (two) { unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 3 }; c[1] = c_combine2(f, f); }
+        pipe_run(3, c, 5, 0, 0, 8 << 2, 1 << 2, 1);
+        for (uint32_t x = two; x < 8; x++) {
+            uint32_t rm = raw[two ? x - 1 : x];
+            int32_t sha = (int32_t)k - (int32_t)rm, shb = (int32_t)rm - (int32_t)k;
+            sha = sha < 0 ? 0 : sha > 4 ? 4 : sha; shb = shb < 0 ? 0 : shb > 4 ? 4 : shb;
+            uint32_t b1 = ((A >> 3) >> sha) & 0x3Cu, b2 = (((mcv << 5) >> 3) >> shb) | 3u;
+            uint32_t want = ((P * b1 + M * (b2 + 1)) >> 5) & 0xFFu;
+            if ((px32(x, 0) >> 24) != want && bad < 4) printf("    zshift t %u x %u k %u raw %u: %02x want %02x\n", t, x, k, rm, px32(x, 0) >> 24, want);
+            bad += (px32(x, 0) >> 24) != want;
+        }
+    }
+    CHECK_EQ(bad, 0);
+}
+
+/* COPY mode ignores Z (angrylion render_spans_copy, NOT FROM THE WIKI):
+   with compare and update on, the texels are copied and the depth image
+   is untouched. */
+static void test_rdp_z_copy_ignored(void) {
+    reset();
+    memset(ram + ZB, 0, 0x400);
+    uint64_t c[10], w[2];
+    unsigned n = copy_load(c, 64, 4, 1);
+    c[n++] = c_settile(0, 2, 8, 0, 0, 0);
+    c[n++] = OM_COPY | OM_ZCMP | OM_ZUPD;
+    c[n++] = c_zimage(ZB);
+    c_texrect(w, 0, 0, 0, 7 << 2, 1 << 2, 0, 0, 0, 4 << 10, 1 << 10);
+    c[n++] = w[0]; c[n++] = w[1];
+    copy_run(2, 32, c, n, 0);
+    unsigned bad = 0;
+    for (uint32_t x = 0; x < 8; x++) bad += ram16(TIMG + x * 2) != tex16(32, x, 0);
+    for (uint32_t i = 0; i < 0x400; i++) bad += ram[ZB + i] != 0;
+    CHECK_EQ(bad, 0);
+}
+
+/* Partly covered pixels of any shape (added after the 3f mutation run,
+   which needed coverage 7): single-line triangles with random slanted
+   edges; each pixel's coverage mask is taken from rdp.cvgbuf (the
+   coverage itself is step 3c-1's), and the correction offsets from it as
+   angrylion coverage_init_lut (NOT FROM THE WIKI): the first subscanline
+   with a covered sample (yarray), then its first covered sample (xarray).
+   Expected depths as test_rdp_z_per_pixel. */
+static void m_cvoff(uint8_t b, uint32_t *cvg, int32_t *ox, int32_t *oy) {
+    static const uint8_t ya[16] = { 0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0 };
+    static const uint8_t xa[16] = { 0, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t m = (b & 5u) | ((b & 0x5Au) << 4) | ((b & 0xA0u) << 8), my = 0;
+    *cvg = 0;
+    for (int k = 0; k < 8; k++) *cvg += (b >> k) & 1u;
+    for (unsigned k = 0; k < 4; k++) my |= (uint32_t)((m & (0xF000u >> (k << 2))) != 0) << k;
+    *oy = ya[my];
+    *ox = xa[(m & (0xF000u >> ((uint32_t)*oy << 2))) >> (((uint32_t)*oy ^ 3u) << 2)];
+}
+static void test_rdp_z_masks(void) {
+    unsigned bad = 0, partial = 0, seven = 0;
+    for (unsigned t = 0; t < 300; t++) {
+        int lm = (int)(t & 1u);
+        int32_t y0 = 2, yh = y0 * 4 + (int32_t)rnd(3), yl = y0 * 4 + 4;
+        int32_t xh = PX(3) + (int32_t)rnd(0x40000), xl = PX(14) + (int32_t)rnd(0x40000);
+        int32_t dh = ((int32_t)rnd(0x60000) - 0x30000), dl = ((int32_t)rnd(0x60000) - 0x30000);
+        uint64_t w[6];
+        if (lm) tri_words(w, 0x09, 1, yl, yl, yh, xl, dl, xh, dh, xl, dl);
+        else tri_words(w, 0x09, 0, yl, yl, yh, xh, dh, xl, dl, xh, dh);
+        int32_t z0 = (int32_t)(rnd(0x30000) << 13), dzdx = ((int32_t)rnd(0x20000) - 0x10000) * 2048;
+        int32_t dzdy = ((int32_t)rnd(0x20000) - 0x10000) * 2048;
+        if (t % 9 == 0) dzdx = (int32_t)(0x40000000u + rnd(0x3FFFFFFF)) * (rnd(2) ? 1 : -1);
+        w[4] = (uint64_t)(uint32_t)z0 << 32 | (uint32_t)dzdx;
+        w[5] = (uint64_t)(uint32_t)dzdy << 32 | (uint32_t)dzdy;
+        unsigned two = (t >> 1) & 1u, zprim = t % 3 == 2; /* primitive depth: no correction, no slope (added after the 3f mutation run) */
+        uint32_t pz = rnd(0x8000), pdz = 1u << rnd(16);
+        reset();
+        memset(ram + ZB, 0xAB, 0x1000);
+        uint32_t a = 0x100;
+        uint64_t pre[6] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2),
+                            (two ? PASS_OM2 : PASS_OM) | OM_ZUPD | OM_AA | (zprim ? OM_ZPRIM : 0), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_zimage(ZB),
+                            c_primdepth(pz, pdz) };
+        if (two) { unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 3 }; pre[3] = c_combine2(f, f); }
+        for (unsigned i = 0; i < 6; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 6; i++, a += 8) put64(ram, a, w[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        const RdpSpan *sp = &rdp.span[y0];
+        uint32_t zx = ((uint32_t)dzdx >> 16) & 0xFFFFu, zy = ((uint32_t)dzdy >> 16) & 0xFFFFu;
+        uint32_t sum = ((zy & 0x8000u) ? (~zy & 0x7FFFu) : zy) + ((zx & 0x8000u) ? (~zx & 0x7FFFu) : zx);
+        int32_t enc = m_dzc(m_normdz(sum & 0xFFFFu) & 0xFFFFu);
+        int32_t cdz = (int32_t)((uint32_t)(dzdx >> 10) << 10) >> 10, cdy = (int32_t)((uint32_t)(dzdy >> 10) << 10) >> 10;
+        if (!sp->valid) continue;
+        int32_t lo = lm ? sp->rx : sp->lx, hi = lm ? sp->lx : sp->rx;
+        for (int32_t x = lo; x <= hi; x++) {
+            uint32_t cvg; int32_t ox, oy;
+            m_cvoff(rdp.cvgbuf[x & 1023], &cvg, &ox, &oy);
+            uint32_t want = 0xABAB, wh = RDP_HIDDEN_CLEAN;
+            if (cvg) {
+                /* steps from the unscissored edge: the scissor offset is
+                   taken & 0xFFF (angrylion), so a drawn start one past the
+                   edge counts 4095 steps */
+                int32_t scd = (lm ? sp->rx - sp->unscrx : sp->unscrx - sp->rx) & 0xFFF;
+                int32_t d = scd + (lm ? x - sp->rx : sp->rx - x);
+                int32_t zp = (int32_t)((uint32_t)sp->z + (uint32_t)(lm ? dzdx : -dzdx) * (uint32_t)d);
+                int32_t sz = (zp >> 10) & 0x3FFFFF;
+                if (cvg == 8) sz >>= 3;
+                else sz = (int32_t)((uint32_t)(sz << 2) + (uint32_t)(ox * cdz) + (uint32_t)(oy * cdy)) >> 5;
+                uint32_t zc = ((sz & 0x60000) >> 17) == 2 ? 0x3FFFFu : ((sz & 0x60000) >> 17) == 3 ? 0 : (uint32_t)sz & 0x3FFFFu;
+                want = m_zcomp(zc) | (uint32_t)enc >> 2; wh = (uint32_t)enc & 3u;
+                if (zprim) { int32_t pe = m_dzc(pdz); want = m_zcomp(pz << 3) | (uint32_t)pe >> 2; wh = (uint32_t)pe & 3u; }
+                partial += cvg < 8; seven += cvg == 7;
+            }
+            int ok = zb16((uint32_t)x, (uint32_t)y0) == want && zbh((uint32_t)x, (uint32_t)y0) == wh;
+            if (!ok && bad < 4) printf("    zmask t %u x %d mask %02x: %04x want %04x\n", t, x, rdp.cvgbuf[x & 1023], zb16((uint32_t)x, (uint32_t)y0), want);
+            bad += !ok;
+        }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(partial > 300 && seven > 20, 1);
+}
+
+/* Transparent mode passes a pixel at the maximum depth over a stored
+   maximum depth (angrylion: infront || max, NOT FROM THE WIKI): per-pixel
+   depth past the range is held at 0x3FFFF (z_correct), which is not "in
+   front" of a stored 0x3FFFF; opaque mode (max) and decal (!max) for
+   contrast. Added after the 3f mutation run. The triangle of
+   test_rdp_z_per_pixel with z far past the maximum. */
+static void test_rdp_z_at_max(void) {
+    for (unsigned mode = 0; mode < 4; mode++) {
+        uint64_t w[6];
+        tri_words(w, 0x09, 1, 6 << 2, 6 << 2, 1 << 2, PX(10), 0, PX(2), 0, PX(10), 0);
+        w[4] = (uint64_t)0x90000000u << 32; w[5] = 0; /* (z >> 10) >> 3 = 0x48000: bits 18:17 = 2, held at 0x3FFFF */
+        reset();
+        for (uint32_t i = 0; i < 0x800; i += 2) { ram[ZB + i] = 0xFF; ram[ZB + i + 1] = 0xFC; hid[(ZB + i) / 2] = 0; }
+        uint32_t a = 0x100;
+        uint64_t pre[5] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2),
+                            PASS_OM | OM_ZCMP | om_zmode(mode), c_combine(15, 15, 31, 3, 7, 7, 7, 3), c_zimage(ZB) };
+        for (unsigned i = 0; i < 5; i++, a += 8) put64(ram, a, pre[i]);
+        for (unsigned i = 0; i < 6; i++, a += 8) put64(ram, a, w[i]);
+        put64(ram, a, SYNC_FULL); a += 8;
+        run_list(0x100, a);
+        /* opaque, interpenetrating (overflow: infront false, so max), transparent: drawn; decal: not */
+        CHECK_EQ(px32(5, 3) != 0, mode != 3);
+    }
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -4671,4 +5133,11 @@ void run_rdp_tests(void) {
     RUN(test_rdp_copy_fraction);
     RUN(test_rdp_copy_ci4_image);
     RUN(test_rdp_copy_coord_clamp);
+    RUN(test_rdp_z_prim_store);
+    RUN(test_rdp_z_per_pixel);
+    RUN(test_rdp_z_compare);
+    RUN(test_rdp_z_blend_shifts);
+    RUN(test_rdp_z_copy_ignored);
+    RUN(test_rdp_z_masks);
+    RUN(test_rdp_z_at_max);
 }

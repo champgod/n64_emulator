@@ -1540,3 +1540,54 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,472,845 checks, 0 failures.
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## RDP step 3f: the Z buffer in 1/2-cycle (2026-12-03)
+
+**Sources:** the wiki gives SET_DEPTH_IMAGE, SET_PRIM_DEPTH, the other-modes Z bits and the four Z modes by name. It does not give the compression, the comparison arithmetic or the blender shifts. Those follow angrylion (rdp/zbuffer.c, coverage.c), NOT FROM THE WIKI.
+
+**What was added:**
+- **Depth image:** SET_DEPTH_IMAGE stores the address as given. Pixel x is at `(addr & ~1) + 2x`.
+- **Depth per pixel:** per-pixel z is the span z stepped by dz/dx, then `(z >> 10) & 0x3FFFFF`.
+  - Full coverage: `>> 3`.
+  - Partial coverage: corrected to the first covered sample, `((z << 2) + offx*dzdx + offy*dzdy) >> 5`, with offsets from the coverage mask as in angrylion's coverage_init_lut.
+  - Then clamped by bits 18:17: 2 gives 0x3FFFF, 3 gives 0.
+- **Primitive depth (z_source_sel):** the SET_PRIM_DEPTH z (top 15 bits), with no correction and no slopes. Its dz is the given delta.
+- **Storage:** 18-bit z compressed to a 3-bit exponent and 11-bit mantissa in bits 15:2. The 4-bit dz encoding goes in the low 2 bits and RDRAM's two hidden bits.
+- **Compare:**
+  - precision factor and force_coplanar;
+  - dz is the top bit of dzpix|dzmem;
+  - farther, nearer, infront, max;
+  - opaque, interpenetrating (scales coverage), transparent, decal;
+  - Z update stores after the color write.
+- **Blender shifts:** blshifta and blshiftb are the dz encodings' difference, clamped 0..4. In 2-cycle mode, the first blender cycle uses the previous pixel's memory dz (past_rawdzmem, 0xF with Z compare off).
+- **COPY mode:** ignores Z.
+
+**Emulator bug found by the tests (fixed):** the edge walker's per-line attribute start (`(z & ~0x1FF) + diff - xfrac*dzdxh`, and the do_offset diffs) overflowed signed int with very large slopes. That is undefined behaviour in C, and UBSan caught it. The hardware wraps (two's complement), so the arithmetic is now done unsigned. Values are unchanged wherever it didn't overflow.
+
+**Not modelled (NOT FROM THE WIKI, angrylion):**
+- angrylion's FILL mode with Z compare or image read "crashes" before a line is written, and Z update without z_source_sel crashes after the first line. Here FILL ignores Z.
+- past_rawdzmem starts at 0 at init.
+
+**Test history:** `1cycle_not_yet`, `2cycle_not_yet` and `tex_rect_modes_not_yet` had Z cases that expected not_drawn. They now go through `zmark_check`, which expects the same pixels as without Z against a far depth buffer, not_drawn 0, and Z written when updating. `incremental_partial_commands` used the Z bit as its "not drawn" marker and now uses COPY to a 32-bit image. Each change has a history comment.
+
+**Tests:**
+- `z_prim_store` (including a depth image at an offset address);
+- `z_per_pixel` (including slopes past 21 bits);
+- `z_compare`: 1,500 random runs against a model, with biases near dz 1 and at the maximum depth, and both coverage modes;
+- `z_blend_shifts`;
+- `z_copy_ignored`;
+- `z_masks`: partly covered pixels of every shape, plus primitive depth;
+- `z_at_max`: depth held at 0x3FFFF over a stored maximum.
+
+**My test errors:** the scissor offset wraps at 12 bits (a drawn start one past the unscissored edge counts 4095 steps); my first `z_masks` model forgot it. A depth value meant to be "past the maximum" was in the negative clamp range. Neither was an emulator bug.
+
+**Mutation check:** 48 mutants, then reruns. All caught except four I judge equivalent:
+- clamp to 3 instead of 4 for blshifta: a 5-bit input `>> 3` is already ≤ 3 and the `& 0x3C` clears it;
+- 5 instead of 4 for blshiftb at enc 0xA with Z off: `>> 4` vs `>> 5` of ≤ 31, then `| 3`;
+- negative clamp to 1 instead of 0: exponent-0 compression drops the low 6 bits, and the compare cases need dzenc ≥ 3;
+- dropping force_coplanar: dzmem 0xFFFF gives dznew 0x40000, which is past every 18-bit depth anyway.
+
+**Results:**
+- Unit tests: 4,475,747 checks, 0 failures (-Werror, ASan+UBSan).
+- nemu64: the same 46 failures by name.
+- Dillon's: 26 of 26.

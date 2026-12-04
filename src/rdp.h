@@ -31,9 +31,12 @@
  * Step 3d-4b: texture LOD in 2-cycle (d/dx and d/dy, per-cycle tiles).
  * Step 3e-1: 4- and 8-bit color images in 1/2-cycle.
  * Step 3e-2: COPY mode (16-bit, 4/8-bit and TLUT textures; alpha compare).
- * Still counted in not_drawn and not drawn yet: Z compare/update (1/2-cycle)
- * and COPY to a 32-bit image (unavailable, wiki); for triangles the edge
- * walker still runs, so its spans can be inspected.
+ * Step 3f: the Z buffer in 1/2-cycle (SET_DEPTH_IMAGE, per-pixel and
+ * primitive depth, compression, the four Z modes, update, the blender's dz
+ * shifts); COPY mode ignores Z.
+ * Still counted in not_drawn and not drawn: COPY to a 32-bit image
+ * (unavailable, wiki); for triangles the edge walker still runs, so its
+ * spans can be inspected.
  *
  * Sources, in order: n64brew wiki "Reality Display Processor/Interface" and
  * "Reality Display Processor/Commands"; nemu64-test's RDP tests (hardware)
@@ -121,6 +124,8 @@ typedef struct Rdp {
     RdpColor prim, env, blend, fog;   /* SET_*_COLOR */
     uint32_t prim_lod_frac, prim_min_level;
     uint32_t prim_z, prim_dz;         /* SET_PRIM_DEPTH */
+    uint32_t z_addr;                  /* SET_DEPTH_IMAGE */
+    int32_t past_rawdzmem;            /* the previous pixel's dz from the Z buffer (2-cycle blender, angrylion) */
     uint64_t combine;                 /* SET_COMBINE_MODE word */
     unsigned ti_format, ti_size;      /* SET_TEXTURE_IMAGE */
     uint32_t ti_width, ti_addr;
