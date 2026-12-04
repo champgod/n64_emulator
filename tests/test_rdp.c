@@ -109,9 +109,13 @@ static void test_rdp_status_flags_during_run(void) {
 }
 
 /* Incremental transfers (wiki): a command is executed only once all its
-   words are fetched, even across DPC_END writes. */
+   words are fetched, even across DPC_END writes.
+   History: the rectangle's execution showed in not_drawn because the reset
+   state's 4-bit color image was not drawn; 4-bit images draw from 3e-1 on,
+   so Z compare (other modes bit 4, not drawn yet) is set first. */
 static void test_rdp_incremental_partial_commands(void) {
     reset();
+    rdp.other_modes = 1u << 4;
     put64(ram, 0x100, 0x2400000000000000ull); /* texture rectangle: 2 words */
     put64(ram, 0x108, 0);
     put64(ram, 0x110, SYNC_FULL);
@@ -1232,7 +1236,9 @@ static void test_rdp_1cycle_chroma_key(void) {
    3d-3a on (tests "test_rdp_bilerp_*"), so it became TEX0 with texture
    LOD (bit 48); every 1-cycle texture mode draws from 3d-3c on (tests
    "test_rdp_lod_*"), so it is now TEX0 with LOD and Z compare (bit 4),
-   not drawn for the Z. */
+   not drawn for the Z. The 8-bit image case (c8) drew nothing until 3e-1;
+   4/8-bit images draw from 3e-1 on (tests "test_rdp_ci8_*"), so it now
+   also enables Z update (bit 5), not drawn for the Z. */
 static void test_rdp_1cycle_not_yet(void) {
     uint64_t cases[3][2] = { { PASS_OM | (1ull << 48) | (1u << 4), c_combine(1, 8, 10, 7, 7, 7, 7, 3) },
                              { PASS_OM | (1u << 4), c_combine(15, 15, 31, 6, 7, 7, 7, 6) },
@@ -1242,7 +1248,7 @@ static void test_rdp_1cycle_not_yet(void) {
         CHECK_EQ(rdp.not_drawn, 1);
         CHECK_EQ(px32(0, 0), 0);
     }
-    uint64_t c8[2] = { PASS_OM, c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
+    uint64_t c8[2] = { PASS_OM | (1u << 5), c_combine(15, 15, 31, 6, 7, 7, 7, 6) };
     pipe_run(1, c8, 2, 0, 0, 2 << 2, 2 << 2, 0);
     CHECK_EQ(rdp.not_drawn, 1);
     uint64_t c9[2] = { PASS_OM, c_combine(5, 5, 1, 6, 7, 7, 7, 6) }; /* C = TEX0 but A = B */
@@ -3984,6 +3990,104 @@ static void test_rdp_lod2_clamps(void) {
     CHECK_EQ(px32(2, 1) != 0, 1);
 }
 
+/* ---- step 3e-1: 4- and 8-bit color images in 1/2-cycle ---------------------- */
+
+/* Run cmds on a color image of the given size and width at TIMG, then a
+   FILL_RECTANGLE ulx..lrx, uly..lry (pixels, exclusive) */
+static void ci_run(unsigned size, unsigned width, const uint64_t *cmds, unsigned n, uint32_t lrx, uint32_t lry) {
+    irqs = 0;
+    uint32_t a = 0x100;
+    put64(ram, a, c_image(0, size, width, TIMG)); a += 8;
+    put64(ram, a, c_scissor(0, 0, (width - 1) << 2, TH << 2)); a += 8;
+    for (unsigned i = 0; i < n; i++, a += 8) put64(ram, a, cmds[i]);
+    put64(ram, a, c_fillrect(0, 0, lrx << 2, lry << 2)); a += 8;
+    put64(ram, a, SYNC_FULL); a += 8;
+    run_list(0x100, a);
+    CHECK_EQ(irqs, 1);
+}
+static uint8_t ram8(uint32_t a) { return ram[a]; }
+
+/* 8-bit images, 1- and 2-cycle: a pixel is one byte at TIMG + y * width +
+   x; the wiki: "all 8-bit modes behave identically" (format ignored);
+   angrylion (fbwrite_8, NOT FROM THE WIKI): red is written at even
+   addresses, green at odd ones - by address, not by x: with the odd width
+   7 each line starts on the other parity, and an image at the odd address
+   TIMG + 1 (added after the 3e-1 mutation run) swaps them for the same
+   pixel index. Primitive color (0x12, 0x34, 0x56) through the combiner
+   and blender; bytes outside the rectangle keep 0xEE; the hidden bits are
+   untouched (not modelled). */
+static void test_rdp_ci8_write(void) {
+    for (unsigned two = 0; two < 2; two++)
+        for (unsigned fmt = 0; fmt < 9; fmt += 4) {
+            uint32_t base = TIMG + (fmt == 8 ? 1u : 0u); /* third run: format 0 at an odd address */
+            reset();
+            for (uint32_t i = 0; i < 7 * 4 + 1; i++) ram[TIMG + i] = 0xEE;
+            unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+            uint64_t c[2] = { two ? PASS_OM2 : PASS_OM, two ? c_combine2(f, f) : c_combine(15, 15, 31, 3, 7, 7, 7, 6) };
+            uint64_t cmds[3] = { c[0], c[1], c_prim(0x123456FFu, 0) };
+            irqs = 0;
+            uint32_t a = 0x100;
+            put64(ram, a, c_image(fmt & 4u, 1, 7, base)); a += 8;
+            put64(ram, a, c_scissor(0, 0, 6 << 2, TH << 2)); a += 8;
+            for (unsigned i = 0; i < 3; i++, a += 8) put64(ram, a, cmds[i]);
+            put64(ram, a, c_fillrect(1 << 2, 0, 6 << 2, 3 << 2)); a += 8;
+            put64(ram, a, SYNC_FULL); a += 8;
+            run_list(0x100, a);
+            CHECK_EQ(irqs, 1);
+            CHECK_EQ(rdp.not_drawn, 0);
+            for (uint32_t y = 0; y < 4; y++)
+                for (uint32_t x = 0; x < 7; x++) {
+                    uint32_t ad = base + y * 7 + x;
+                    uint8_t want = (x >= 1 && x < 6 && y < 3) ? ((ad & 1u) ? 0x34 : 0x12) : 0xEE;
+                    CHECK_EQ(ram8(ad), want);
+                }
+        }
+}
+
+/* 8-bit reads (angrylion fbread_8, NOT FROM THE WIKI): the byte as red,
+   green and blue with full coverage. Seen through the wiki's 2-cycle bug
+   ("In the first cycle of 2-cycle mode, memory color is read from the
+   previous pixel"): the blender outputs memory (as in
+   test_rdp_2cycle_memory_previous_pixel), so 2-cycle copies each byte from
+   the pixel before it (the first pixel of the primitive: the state before
+   it, skipped); 1-cycle leaves every byte as it was. Width 8. */
+static void test_rdp_ci8_read(void) {
+    static const unsigned b0[4] = { 0, 3, 1, 2 };
+    unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+    for (int two = 0; two < 2; two++) {
+        reset();
+        for (uint32_t i = 0; i < 8 * 3; i++) ram[TIMG + i] = (uint8_t)(0x11 * (i % 15) + i / 8);
+        uint64_t c[3] = { two ? c_om2(b0, BL1_PASS, 3, 3, 2, OM_IMAGE_READ) : c_om1(1, 3, 1, 2, 3, 3, 2, OM_IMAGE_READ),
+                          two ? c_combine2(f, f) : c_combine(15, 15, 31, 3, 7, 7, 7, 6), c_prim(0x11111100u, 0) };
+        ci_run(1, 8, c, 3, 4, 3);
+        for (uint32_t y = 0; y < 3; y++)
+            for (uint32_t x = 0; x < 4; x++) {
+                if (two && x == 0 && y == 0) continue;
+                uint32_t i = y * 8 + x, src = i;
+                if (two) src = x > 0 ? i - 1 : (y - 1) * 8 + 4; /* the previous line's last processed pixel */
+                uint8_t orig = (uint8_t)(0x11 * (src % 15) + src / 8);
+                if (ram8(TIMG + i) != orig) printf("    ci8_read two %d (%u,%u): %02x want %02x\n", two, x, y, ram8(TIMG + i), orig);
+                CHECK_EQ(ram8(TIMG + i), orig);
+            }
+    }
+}
+
+/* 4-bit images (wiki: "4-bit modes only write 0s as bytes"; the byte at
+   TIMG + y * width + x per pixel as angrylion fbwrite_4, NOT FROM THE
+   WIKI), 1- and 2-cycle: a white primitive writes zeros over 0xEE. */
+static void test_rdp_ci4_write(void) {
+    for (unsigned two = 0; two < 2; two++) {
+        reset();
+        for (uint32_t i = 0; i < 9 * 4; i++) ram[TIMG + i] = 0xEE;
+        unsigned f[8] = { 15, 15, 31, 3, 7, 7, 7, 6 };
+        uint64_t c[3] = { two ? PASS_OM2 : PASS_OM, two ? c_combine2(f, f) : c_combine(15, 15, 31, 3, 7, 7, 7, 6), c_prim(0xFFFFFFFFu, 0) };
+        ci_run(0, 9, c, 3, 5, 3);
+        CHECK_EQ(rdp.not_drawn, 0);
+        for (uint32_t y = 0; y < 4; y++)
+            for (uint32_t x = 0; x < 9; x++) CHECK_EQ(ram8(TIMG + y * 9 + x), (x < 5 && y < 3) ? 0 : 0xEE);
+    }
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -4071,4 +4175,7 @@ void run_rdp_tests(void) {
     RUN(test_rdp_lod2_random);
     RUN(test_rdp_lod2_hand);
     RUN(test_rdp_lod2_clamps);
+    RUN(test_rdp_ci8_write);
+    RUN(test_rdp_ci8_read);
+    RUN(test_rdp_ci4_write);
 }

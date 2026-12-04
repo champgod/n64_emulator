@@ -298,6 +298,10 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
  */
 
 /* RDRAM with hidden bits (halfword index h) */
+static uint8_t rd8(const Rdp *rdp, uint32_t a) {
+    a &= 0xFFFFFFu;
+    return a < rdp->bus->rdram_size ? rdp->bus->rdram[a] : 0;
+}
 static uint16_t rd16(const Rdp *rdp, uint32_t a) {
     a &= 0xFFFFFEu;
     if (a + 1 >= rdp->bus->rdram_size) return 0;
@@ -570,11 +574,18 @@ static uint32_t final_cvg(unsigned mode, int blend_en, uint32_t cvg, uint32_t me
 }
 
 static void fb_read(Rdp *rdp, uint32_t px, RdpColor *mem, uint32_t *memcvg) {
+    if (rdp->ci_size == 0) { /* 4-bit: reads as black, full coverage (angrylion fbread_4) */
+        mem->r = mem->g = mem->b = 0; *memcvg = 7; mem->a = 0xE0;
+        return;
+    }
     if (!((rdp->other_modes >> 6) & 1u)) { /* image_read_en off */
         *memcvg = 7; mem->a = 0xE0;
         return;
     }
-    if (rdp->ci_size == 2) {
+    if (rdp->ci_size == 1) { /* 8-bit: the byte as r, g, b; full coverage (angrylion fbread_8) */
+        mem->r = mem->g = mem->b = rd8(rdp, rdp->ci_addr + px);
+        *memcvg = 7; mem->a = 0xE0;
+    } else if (rdp->ci_size == 2) {
         uint32_t a = rdp->ci_addr + px * 2;
         uint16_t w = rd16(rdp, a);
         uint32_t low;
@@ -595,6 +606,17 @@ static void fb_read(Rdp *rdp, uint32_t px, RdpColor *mem, uint32_t *memcvg) {
     }
 }
 static void fb_write(Rdp *rdp, uint32_t px, int32_t r, int32_t g, int32_t b, int blend_en, uint32_t cvg, uint32_t memcvg) {
+    if (rdp->ci_size < 2) {
+        /* 4-bit: a zero byte at the pixel's byte address (wiki: "4-bit modes
+           only write 0s as bytes"); 8-bit: red at even addresses, green at
+           odd ones (angrylion fbwrite_8, NOT FROM THE WIKI; the wiki: "all
+           8-bit modes behave identically"). Hidden bits are left alone
+           (angrylion's 8-bit hidden-bit history is not modelled, like the
+           rejected-pixel writes of 3c-1). */
+        uint32_t a = rdp->ci_addr + px;
+        wr8(rdp, a, rdp->ci_size == 0 ? 0 : (uint8_t)((a & 1u) ? g : r));
+        return;
+    }
     uint32_t fc = final_cvg((unsigned)(rdp->other_modes >> 8) & 3u, blend_en, cvg, memcvg);
     if (rdp->ci_size == 2) {
         uint32_t a = rdp->ci_addr + px * 2;
@@ -1555,7 +1577,6 @@ static void render_fill(Rdp *rdp, int flip) {
 /* What the 1-cycle pipeline cannot draw yet (later steps) */
 static int pipeline_supported(const Rdp *rdp) {
     uint64_t om = rdp->other_modes;
-    if (rdp->ci_size != 2 && rdp->ci_size != 3) return 0;          /* 4/8-bit images */
     if ((om >> 4) & 3u) return 0;                                   /* Z compare/update */
     return 1; /* every texture mode, 1- and 2-cycle (3d-4b) */
 }

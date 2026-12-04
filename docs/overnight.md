@@ -1458,3 +1458,38 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,472,212 checks, 0 failures.
 - nemu64-test: the same 46 failures by name.
 - Dillon's: 26 of 26.
+
+## RDP step 3e-1: 4- and 8-bit color images in 1/2-cycle (2026-12-03)
+
+**What's in it:** 1- and 2-cycle primitives now draw to 4- and 8-bit color images (COPY mode is next). What remains not drawn: Z compare/update, and COPY mode.
+
+**From the wiki:**
+- "all 8-bit modes behave identically": the format is ignored.
+- "4-bit modes only write 0s as bytes".
+
+**From angrylion (fbwrite_4/8, fbread_4/8), NOT FROM THE WIKI:**
+- **Addressing:** a 4- or 8-bit pixel is one byte at image + y·width + x.
+- **8-bit writes:** red at even addresses, green at odd ones. It goes by address (pinned with an image at an odd address), not by x.
+- **8-bit reads:** the byte as red, green and blue, with coverage 7 (alpha 0xE0).
+- **4-bit reads:** black with coverage 7.
+
+**Not modelled (same family as 3c-1's rejected-pixel writes):** angrylion's hidden-bit bookkeeping for 8-bit writes (a per-halfword history of the last written hidden bits, and delayed writes on left-to-right spans). 8-bit writes leave hidden bits alone, as the existing 8-bit FILL already did. Worth revisiting together with the rejected-pixel writes if a test ROM touches them.
+
+**Test history:**
+- `test_rdp_1cycle_not_yet`: the 8-bit image case now also enables Z update (not drawn for the Z).
+- `test_rdp_incremental_partial_commands`: used the reset state's 4-bit image as its "not drawn" marker; it now sets Z compare first.
+- Both have history comments.
+
+**Tests:**
+- `ci8_write`: 1- and 2-cycle, formats 0 and 4, width 7 (lines alternate parity), plus an image at an odd address.
+- `ci8_read`: 1-cycle leaves bytes unchanged through a memory pass-through blender; 2-cycle shifts each byte by one pixel, via the wiki's "memory color from the previous pixel" bug.
+- `ci4_write`: zeros at the pixel byte addresses.
+
+**Mutation check:**
+- 7 mutants. The x-vs-address parity mutant survived until the odd-address image was added; one mutant didn't compile and was rewritten.
+- Now all are caught except one equivalent: the 4-bit read, which can't be observed because 4-bit writes are always 0.
+
+**Results:**
+- Unit tests: 4,472,493 checks, 0 failures.
+- nemu64-test: the same 46 failures.
+- Dillon's: 26 of 26.
