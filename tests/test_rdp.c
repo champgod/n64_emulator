@@ -5032,6 +5032,50 @@ static void test_rdp_z_at_max(void) {
     }
 }
 
+/* SHADE as each combiner input (added when a mutant swapping C = SHADE for
+   ENV survived: the model test leaves SHADE out). A flat-shaded triangle
+   (no slopes; interior pixels, so no coverage correction): A, B, D from
+   PRIM / SHADE / ENV, C from SHADE, SHADE_ALPHA, PRIM, ENV; the model as
+   test_rdp_1cycle_combiner_vs_model. */
+static void test_rdp_1cycle_combiner_shade_inputs(void) {
+    static const unsigned abd[3] = { 3, 4, 5 }, cs[4] = { 4, 11, 3, 5 };
+    unsigned bad = 0, shade_c = 0;
+    for (unsigned t = 0; t < 120; t++) {
+        int32_t v[4], z4[4] = { 0, 0, 0, 0 }, sv[4], pv[4], ev[4];
+        for (int c = 0; c < 4; c++) { sv[c] = (int32_t)rnd(256); v[c] = sv[c] << 16; }
+        uint32_t prim = rnd(0x10000) << 16 | rnd(0x10000), env = rnd(0x10000) << 16 | rnd(0x10000);
+        for (int i = 0; i < 4; i++) { pv[i] = (int32_t)((prim >> (24 - 8 * i)) & 0xFF); ev[i] = (int32_t)((env >> (24 - 8 * i)) & 0xFF); }
+        unsigned a = abd[rnd(3)], b = abd[rnd(3)], c = cs[t % 4], d = abd[rnd(3)];
+        shade_c += c == 4 || c == 11;
+        uint64_t w[12];
+        tri_words(w, 0x0C, 1, 6 << 2, 6 << 2, 1 << 2, PX(10), 0, PX(2), 0, PX(10), 0);
+        shade_words(w + 4, v, z4, z4, z4);
+        reset();
+        uint32_t ad = 0x100;
+        uint64_t pre[6] = { c_image(0, 3, TW, TIMG), c_scissor(0, 0, (TW - 1) << 2, TH << 2), PASS_OM,
+                            c_combine(a, b, c, d, 7, 7, 7, 4), c_prim(prim, 0), c_rgba(0x3B, env) };
+        for (unsigned i = 0; i < 6; i++, ad += 8) put64(ram, ad, pre[i]);
+        for (unsigned i = 0; i < 12; i++, ad += 8) put64(ram, ad, w[i]);
+        put64(ram, ad, SYNC_FULL); ad += 8;
+        run_list(0x100, ad);
+        for (unsigned y = 1; y <= 5; y++)
+            for (unsigned x = 2; x <= 9; x++) {
+                int32_t out[3];
+                for (int ch = 0; ch < 3; ch++) {
+                    const int32_t *src[6] = { NULL, NULL, NULL, pv, sv, ev };
+                    int32_t va = src[a][ch], vb = src[b][ch], vd = src[d][ch];
+                    int32_t vc = c == 4 ? sv[ch] : c == 11 ? sv[3] : c == 3 ? pv[ch] : ev[ch];
+                    out[ch] = m_clamp((((m_ext(va) - m_ext(vb)) * m_sc(vc) + m_ext(vd) * 256 + 0x80) & 0x1FFFF) >> 8);
+                }
+                uint32_t want = (uint32_t)out[0] << 24 | (uint32_t)out[1] << 16 | (uint32_t)out[2] << 8 | 0xE0u;
+                if (px32(x, y) != want && bad < 3) printf("    shade cc %u (%u %u %u %u) at %u,%u: %08x want %08x\n", t, a, b, c, d, x, y, px32(x, y), want);
+                bad += px32(x, y) != want;
+            }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(shade_c, 60);
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -5059,6 +5103,7 @@ void run_rdp_tests(void) {
     RUN(test_rdp_1cycle_combiner_vs_model);
     RUN(test_rdp_1cycle_combiner_wiki_values);
     RUN(test_rdp_1cycle_combined_previous_pixel);
+    RUN(test_rdp_1cycle_combiner_shade_inputs);
     RUN(test_rdp_1cycle_blender_force);
     RUN(test_rdp_1cycle_blend_divider);
     RUN(test_rdp_1cycle_shade);

@@ -1802,3 +1802,17 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,480,838 checks, 0 failures.
 - nemu64: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## First real game: Majora's Mask (user's dump, roms/, git-ignored) (2026-12-04)
+
+- Boots: CIC 6105 and FlashRAM detected; 600 VI fields run without an unimplemented instruction.
+- 600 fields (10 s of NTSC time) took 18.0 s: 55% of full speed. The user reports slow play and choppy audio (audio underruns whenever emulation is behind real time).
+- Idle skip applies heavily: 769,768,230 steps skipped in 600 fields.
+- Profile (sampled, -O2 -g): the RDP dominates, not the CPU. Combiner input selection (cc_rgb 1027 samples, cc_eval 414) was the largest item, then rsp_step 498, draw_primitive 454, tex_sample 348, vr4300_execute+step 632.
+
+## RDP speed, step 1: combiner inputs resolved per primitive
+
+- cc_rgb/cc_alpha were switches run for every channel of every pixel. They are now cc_rgb_ptr/cc_alpha_ptr, which return a pointer to the input. A CcPtrs table is built once per primitive (cc_ptrs), and pixels read through it. This is angrylion's approach. The cases are unchanged; the old functions were removed (history in the comment).
+- Mutation spot-check: alpha D "1" → 0 was caught. C = SHADE → ENV survived, because the combiner model test leaves SHADE out. Added test_rdp_1cycle_combiner_shade_inputs: a flat-shaded triangle with A/B/D from PRIM/SHADE/ENV and C from SHADE, SHADE_ALPHA, PRIM or ENV. It catches that mutant.
+- MM 600 fields: 18.0 s → 12.1–13.0 s (about 80% of full speed), with the final frame byte-identical (cmp).
+- Results: unit tests 4,480,840 checks, 0 failures; nemu64 same 46; Dillon's 26/26.

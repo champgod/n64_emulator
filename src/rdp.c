@@ -331,68 +331,73 @@ static int32_t clamp9(int32_t v) { /* wiki: 256-383 -> 255, 384-511 -> 0 */
 }
 
 /* Combiner inputs (wiki tables). ch: 0-2 r/g/b, 3 alpha. */
-static int32_t chan(const RdpColor *c, int ch) { return ch == 0 ? c->r : ch == 1 ? c->g : ch == 2 ? c->b : c->a; }
-static int32_t cc_rgb(const Rdp *rdp, int slot, unsigned code, int ch) {
+/* Speed: the inputs resolved to pointers once per primitive (angrylion
+   does the same). History: these were cc_rgb/cc_alpha returning values
+   through a switch per pixel; the cases are unchanged. */
+static const int32_t cc_k0 = 0, cc_k256 = 0x100;
+static const int32_t *chanp(const RdpColor *c, int ch) { return ch == 0 ? &c->r : ch == 1 ? &c->g : ch == 2 ? &c->b : &c->a; }
+static const int32_t *cc_rgb_ptr(const Rdp *rdp, int slot, unsigned code, int ch) {
     /* slot 0 A, 1 B, 2 C, 3 D */
     if (slot == 2) {
         switch (code & 0x1Fu) {
-        case 0: return chan(&rdp->combined, ch);
-        case 3: return chan(&rdp->prim, ch);
-        case 4: return chan(&rdp->shade, ch);
-        case 5: return chan(&rdp->env, ch);
-        case 6: return rdp->key_scale[ch];
-        case 7: return rdp->combined.a;
-        case 10: return rdp->prim.a;
-        case 11: return rdp->shade.a;
-        case 12: return rdp->env.a;
-        case 14: return (int32_t)rdp->prim_lod_frac;
-        case 15: return rdp->k5;
-        case 1: return chan(&rdp->texel0, ch);
-        case 2: return chan(&rdp->texel1, ch);
-        case 8: return rdp->texel0.a;
-        case 9: return rdp->texel1.a;
-        case 13: return rdp->lod_frac;
-        default: return 0; /* 16+ zero */
+        case 0: return chanp(&rdp->combined, ch);
+        case 3: return chanp(&rdp->prim, ch);
+        case 4: return chanp(&rdp->shade, ch);
+        case 5: return chanp(&rdp->env, ch);
+        case 6: return &rdp->key_scale[ch];
+        case 7: return &rdp->combined.a;
+        case 10: return &rdp->prim.a;
+        case 11: return &rdp->shade.a;
+        case 12: return &rdp->env.a;
+        case 14: return (const int32_t *)&rdp->prim_lod_frac;
+        case 15: return &rdp->k5;
+        case 1: return chanp(&rdp->texel0, ch);
+        case 2: return chanp(&rdp->texel1, ch);
+        case 8: return &rdp->texel0.a;
+        case 9: return &rdp->texel1.a;
+        case 13: return &rdp->lod_frac;
+        default: return &cc_k0; /* 16+ zero */
         }
     }
     unsigned c = slot == 3 ? (code & 7u) : (code & 0xFu);
     switch (c) {
-    case 0: return chan(&rdp->combined, ch);
-    case 3: return chan(&rdp->prim, ch);
-    case 4: return chan(&rdp->shade, ch);
-    case 5: return chan(&rdp->env, ch);
-    case 6: return slot == 1 ? rdp->key_center[ch] : 0x100; /* B: key center; A, D: 1 (= 256) */
-    case 7: return slot == 0 ? rdp->noise : slot == 1 ? rdp->k4 : 0;
-    case 1: return chan(&rdp->texel0, ch);
-    case 2: return chan(&rdp->texel1, ch);
-    default: return 0;
+    case 0: return chanp(&rdp->combined, ch);
+    case 3: return chanp(&rdp->prim, ch);
+    case 4: return chanp(&rdp->shade, ch);
+    case 5: return chanp(&rdp->env, ch);
+    case 6: return slot == 1 ? &rdp->key_center[ch] : &cc_k256; /* B: key center; A, D: 1 (= 256) */
+    case 7: return slot == 0 ? &rdp->noise : slot == 1 ? &rdp->k4 : &cc_k0;
+    case 1: return chanp(&rdp->texel0, ch);
+    case 2: return chanp(&rdp->texel1, ch);
+    default: return &cc_k0;
     }
 }
-static int32_t cc_alpha(const Rdp *rdp, int slot, unsigned code) {
+static const int32_t *cc_alpha_ptr(const Rdp *rdp, int slot, unsigned code) {
     code &= 7u;
     if (slot == 2) {
         switch (code) {
-        case 3: return rdp->prim.a;
-        case 4: return rdp->shade.a;
-        case 5: return rdp->env.a;
-        case 6: return (int32_t)rdp->prim_lod_frac;
-        case 1: return rdp->texel0.a;
-        case 2: return rdp->texel1.a;
-        case 0: return rdp->lod_frac;
-        default: return 0; /* 7 zero */
+        case 3: return &rdp->prim.a;
+        case 4: return &rdp->shade.a;
+        case 5: return &rdp->env.a;
+        case 6: return (const int32_t *)&rdp->prim_lod_frac;
+        case 1: return &rdp->texel0.a;
+        case 2: return &rdp->texel1.a;
+        case 0: return &rdp->lod_frac;
+        default: return &cc_k0; /* 7 zero */
         }
     }
     switch (code) {
-    case 0: return rdp->combined.a;
-    case 1: return rdp->texel0.a;
-    case 2: return rdp->texel1.a;
-    case 3: return rdp->prim.a;
-    case 4: return rdp->shade.a;
-    case 5: return rdp->env.a;
-    case 6: return 0x100;
-    default: return 0;
+    case 0: return &rdp->combined.a;
+    case 1: return &rdp->texel0.a;
+    case 2: return &rdp->texel1.a;
+    case 3: return &rdp->prim.a;
+    case 4: return &rdp->shade.a;
+    case 5: return &rdp->env.a;
+    case 6: return &cc_k256;
+    default: return &cc_k0;
     }
 }
+typedef struct CcPtrs { const int32_t *rgb[4][3], *a[4]; } CcPtrs;
 /* (A - B) * C + D with a rounding 0x80; C sign-extends from bit 8 (wiki:
    "C is more prone to overflow"). The color result keeps 8 more fraction
    bits (17 bits) for the chroma key. */
@@ -420,6 +425,15 @@ static CcFields cc_fields(uint64_t w, int cycle) {
    same input, A and B do not when C is the zero input. */
 /* An input counts only where it can affect the result (C = 0 hides A, B;
    A = B hides C) */
+static CcPtrs cc_ptrs(const Rdp *rdp, CcFields f) {
+    CcPtrs q;
+    const unsigned rgbc[4] = { f.a, f.b, f.c, f.d }, ac[4] = { f.aa, f.ab, f.ac, f.ad };
+    for (int sl = 0; sl < 4; sl++) {
+        for (int ch = 0; ch < 3; ch++) q.rgb[sl][ch] = cc_rgb_ptr(rdp, sl, rgbc[sl], ch);
+        q.a[sl] = cc_alpha_ptr(rdp, sl, ac[sl]);
+    }
+    return q;
+}
 static int cc_uses_tex(CcFields f) {
     int rgb_c_zero = f.c >= 16, a_c_zero = f.ac == 7;
     int t = f.d == 1 || f.d == 2 || f.ad == 1 || f.ad == 2;
@@ -1316,22 +1330,21 @@ static void shade_pixel(Rdp *rdp, const Derivs *dv, const int32_t rgba[4], uint3
 /* One combiner cycle's equations: color results (17 bits) in col, alpha
    into combined.a. Inputs read the state before this cycle (COMBINED is the
    previous result). */
-static void cc_eval(Rdp *rdp, CcFields f, int32_t col[3]) {
+static void cc_eval(Rdp *rdp, const CcPtrs *q, int32_t col[3]) {
     for (int c = 0; c < 3; c++)
-        col[c] = cc_eq(cc_rgb(rdp, 0, f.a, c), cc_rgb(rdp, 1, f.b, c), cc_rgb(rdp, 2, f.c, c), cc_rgb(rdp, 3, f.d, c));
-    int32_t ca = cc_alpha(rdp, 2, f.ac) & 0x1FF;
+        col[c] = cc_eq(*q->rgb[0][c], *q->rgb[1][c], *q->rgb[2][c], *q->rgb[3][c]);
+    int32_t ca = *q->a[2] & 0x1FF;
     if (ca & 0x100) ca -= 0x200;
-    rdp->combined.a = (((ext9(cc_alpha(rdp, 0, f.aa)) - ext9(cc_alpha(rdp, 1, f.ab))) * ca +
-                        ext9(cc_alpha(rdp, 3, f.ad)) * 256 + 0x80) >> 8) & 0x1FF;
+    rdp->combined.a = (((ext9(*q->a[0]) - ext9(*q->a[1])) * ca + ext9(*q->a[3]) * 256 + 0x80) >> 8) & 0x1FF;
 }
 
 /* The final combiner cycle (1-cycle mode, or 2-cycle's second): pixel
    color with clamping, chroma key, coverage as alpha, alpha dither
    (angrylion combiner_1cycle / combiner_2cycle_cycle1) */
-static void cc_final(Rdp *rdp, CcFields f, const Px *p, int32_t adith, uint32_t *cvg) {
+static void cc_final(Rdp *rdp, const CcPtrs *q, const Px *p, int32_t adith, uint32_t *cvg) {
     int32_t bypass[3], col[3], keyalpha = 0, temp = 0;
-    for (int c = 0; c < 3; c++) bypass[c] = cc_rgb(rdp, 0, f.a, c);
-    cc_eval(rdp, f, col);
+    for (int c = 0; c < 3; c++) bypass[c] = *q->rgb[0][c];
+    cc_eval(rdp, q, col);
     rdp->pixel.a = clamp9(rdp->combined.a);
     if (rdp->pixel.a == 0xFF) rdp->pixel.a = 0x100;
     if (p->key_en) keyalpha = chroma_key_alpha(rdp, col);
@@ -1362,9 +1375,9 @@ static void cc_final(Rdp *rdp, CcFields f, const Px *p, int32_t adith, uint32_t 
 /* 2-cycle's first combiner cycle: no clamping (wiki: "no clamping occurring
    between combiner cycles"); the alpha compare value is formed here
    (angrylion combiner_2cycle_cycle0) */
-static void cc_cycle0(Rdp *rdp, CcFields f, const Px *p, int32_t adith, uint32_t cvg, int32_t *acalpha) {
+static void cc_cycle0(Rdp *rdp, const CcPtrs *q, const Px *p, int32_t adith, uint32_t cvg, int32_t *acalpha) {
     int32_t col[3];
-    cc_eval(rdp, f, col);
+    cc_eval(rdp, q, col);
     if (p->alpha_compare_en) {
         int32_t pre = clamp9(rdp->combined.a);
         if (pre == 0xFF) pre = 0x100;
@@ -1448,6 +1461,7 @@ static int32_t tc_at(int32_t base, int32_t inc, int32_t k) { return (int32_t)((u
 static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     if (!bldiv_ready) bldiv_init();
     CcFields f = cc_fields(rdp->combine, 1);
+    const CcPtrs fq = cc_ptrs(rdp, f);
     int tex = cc_uses_tex(f);
     Px p = px_modes(rdp, dv);
     int noise_needed = f.a == 7 || p.alpha_dither == 2;
@@ -1543,7 +1557,7 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
             uint32_t sz = z_correct(dv, z, cvg, offx, offy, zprim);
             z = (int32_t)((uint32_t)z + (uint32_t)dzinc);
             if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
-            cc_final(rdp, f, &p, adith, &cvg);
+            cc_final(rdp, &fq, &p, adith, &cvg);
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
             fb_read(rdp, px, &rdp->memory, &memcvg);
             /* Z (angrylion z_compare; with Z off: blend on edge pixels when
@@ -1573,6 +1587,7 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
 static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
     if (!bldiv_ready) bldiv_init();
     CcFields f0 = cc_fields(rdp->combine, 0), f1 = cc_fields(rdp->combine, 1);
+    const CcPtrs f0q = cc_ptrs(rdp, f0), f1q = cc_ptrs(rdp, f1);
     Px p = px_modes(rdp, dv);
     int noise_needed = f0.a == 7 || f1.a == 7 || p.alpha_dither == 2;
     int dither_needed = noise_needed || ((p.rgb_dither << 2) | p.alpha_dither) != 0xF;
@@ -1637,7 +1652,7 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
                 cvmask_info(rdp->cvgbuf[x & 1023], &cvg, &cvbit, &offx, &offy);
                 shade_pixel(rdp, dv, rgba, cvg, offx, offy);
                 if (dither_needed) dither_values(rdp, x, i, noise_needed, &cdith, &adith);
-                cc_cycle0(rdp, f0, &p, adith, cvg, &acalpha);
+                cc_cycle0(rdp, &f0q, &p, adith, cvg, &acalpha);
             }
             ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc); tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc);
             tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc);
@@ -1659,7 +1674,7 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
                 rdp->texel0 = rdp->texel1; rdp->texel1 = next0;
             }
             uint32_t sz = z_correct(dv, z, cvg, offx, offy, zprim);
-            cc_final(rdp, f1, &p, adith, &cvg);
+            cc_final(rdp, &f1q, &p, adith, &cvg);
             uint32_t px = (uint32_t)(i * (int32_t)rdp->ci_width + x);
             RdpColor pre = rdp->memory;
             fb_read(rdp, px, &pre, &memcvg);
@@ -1684,7 +1699,7 @@ static void render_2cycle(Rdp *rdp, const Derivs *dv, int flip) {
             cvmask_info(j < length ? rdp->cvgbuf[x & 1023] : 0, &ncvg, &cvbit, &offx, &offy);
             shade_pixel(rdp, dv, rgba, ncvg, offx, offy);
             if (tex || dolod) { rdp->texel0 = next0; rdp->texel1 = next1; rdp->lod_frac = prelodfrac; }
-            cc_cycle0(rdp, f0, &p, adith, ncvg, &acalpha);
+            cc_cycle0(rdp, &f0q, &p, adith, ncvg, &acalpha);
             if (wen) wen = alpha_compare(rdp, &p, acalpha);
             if (wen) {
                 int32_t out[3];
