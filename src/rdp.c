@@ -191,6 +191,8 @@ static void walk_triangle(Rdp *rdp, const int32_t *e, Derivs *dv) {
     int32_t drdxh = (drdx >> 8) & ~1, dgdxh = (dgdx >> 8) & ~1, dbdxh = (dbdx >> 8) & ~1,
             dadxh = (dadx >> 8) & ~1, dzdxh = (dzdx >> 8) & ~1;
     int32_t dsdxh = (dsdx >> 8) & ~1, dtdxh = (dtdx >> 8) & ~1, dwdxh = (dwdx >> 8) & ~1;
+    if (((rdp->other_modes >> 52) & 3u) == 2) /* COPY: no x-fraction correction (angrylion) */
+        drdxh = dgdxh = dbdxh = dadxh = dzdxh = dsdxh = dtdxh = dwdxh = 0;
     int ldflag = (sign_dxhdy ^ flip) ? 0 : 3;
     int32_t clyl = (int32_t)rdp->sc_lry, clyh = (int32_t)rdp->sc_uly;
     int32_t clipxl = (int32_t)rdp->sc_lrx << 1, clipxh = (int32_t)rdp->sc_ulx << 1;
@@ -1581,6 +1583,178 @@ static int pipeline_supported(const Rdp *rdp) {
     return 1; /* every texture mode, 1- and 2-cycle (3d-4b) */
 }
 
+
+/* ---- COPY mode (step 3e-2) -------------------------------------------------
+ * Wiki: COPY writes several pixels per cycle, "64-bits worth of texels at a
+ * time" (dsdx 4.0 for 16-bit images); rectangles are inclusive on the right
+ * and bottom; 4/8-bit textures only to 8-bit images, 16-bit (and CI through
+ * the 16-bit TLUT) only to 16-bit images; unavailable with a 32-bit image
+ * (counted in not_drawn); "Alpha compare in COPY mode targeting 16-bit
+ * framebuffers ... only considers the least-significant bit". The rest
+ * follows angrylion (render_spans_copy, fetch_qword_copy, read_tmem_copy,
+ * replicate_for_copy, tclod_copy), NOT FROM THE WIKI: per step one 64-bit
+ * fetch of four texels s..s+3 (bank-sorted TMEM reads, no clamping, mask
+ * and mirror per texel), whose bytes are written from the span's start in
+ * the drawing direction, at most to the span's end; 4- and 8-bit texels are
+ * replicated to bytes in the upper word; hidden bits are left alone (as
+ * 3e-1). */
+static uint32_t tmem16(const Rdp *rdp, uint32_t idx) {
+    idx &= 0x7FFu;
+    return (uint32_t)rdp->tmem[2 * idx] << 8 | rdp->tmem[2 * idx + 1];
+}
+static uint32_t copy_sort_idx(const uint32_t idx[4], uint32_t bank) {
+    for (int k = 0; k < 4; k++)
+        if ((idx[k] & 3u) == bank) return idx[k] & 0x3FFu;
+    return 0;
+}
+static uint32_t copy_color_index(const RdpTile *tile, uint32_t readshort, uint32_t nyb) {
+    uint32_t lo, hi;
+    if (tile->size == 0) { lo = (nyb ^ 3u) << 2; hi = tile->palette; }
+    else { lo = ((nyb & 2u) ^ 2u) << 2; hi = lo ? (readshort >> 12) & 0xFu : (readshort >> 4) & 0xFu; }
+    return hi << 4 | ((readshort >> lo) & 0xFu);
+}
+static uint32_t copy_replicate(const RdpTile *tile, uint32_t in, uint32_t nyb, unsigned fmt, unsigned size) {
+    if (size == 0) {
+        uint32_t n = (in >> ((nyb ^ 3u) << 2)) & 0xFu;
+        if (fmt == 2) return tile->palette << 4 | n;                          /* CI */
+        if (fmt == 3) { n = n << 4 | n; return (n & 0xE0u) | ((n & 0xE0u) >> 3) | ((n & 0xC0u) >> 6); } /* IA */
+        return n << 4 | n;
+    }
+    if (size == 1) {
+        uint32_t hs = ((nyb ^ 3u) | 1u) << 2;
+        if (fmt == 3) { uint32_t n = (in >> hs) & 0xFu; return n << 4 | n; }
+        return ((in >> hs) & 0xFu) << 4 | ((in >> (hs & ~4u)) & 0xFu);
+    }
+    return (in >> 8) & 0xFFu;
+}
+static int32_t copy_mask(int32_t c, unsigned mask, unsigned mirror) {
+    if (!mask) return c;
+    if (mirror) c ^= -((c >> (mask <= 10 ? mask : 10)) & 1);
+    return c & (int32_t)(mask >= 10 ? 0x3FFu : ((1u << mask) - 1u));
+}
+static uint64_t copy_fetch(const Rdp *rdp, int32_t sss, int32_t sst, unsigned tn) {
+    const RdpTile *tile = &rdp->tile[tn & 7u];
+    uint64_t om = rdp->other_modes;
+    int tlut = (int)((om >> 47) & 1u);
+    unsigned tsize = tlut ? 2u : tile->size, tfmt = tlut ? (((om >> 46) & 1u) ? 3u : 0u) : tile->format;
+    int32_t ss = (tc_shift(sss, tile->shift_s) - (int32_t)(tile->sl << 3)) >> 5;
+    int32_t st = (tc_shift(sst, tile->shift_t) - (int32_t)(tile->tl << 3)) >> 5;
+    int32_t sk[4];
+    for (int k = 0; k < 4; k++) sk[k] = copy_mask(ss + k, tile->mask_s, tile->ms);
+    st = copy_mask(st, tile->mask_t, tile->mt);
+    /* read_tmem_copy: indices in nibbles */
+    uint32_t tbase = (((uint32_t)tile->line * (uint32_t)st) & 0x1FFu) + tile->tmem;
+    uint32_t sh[4];
+    for (int k = 0; k < 4; k++) {
+        uint32_t v = (uint32_t)sk[k];
+        sh[k] = (tile->size == 1 || tile->format == 1 ? v << 1 : tile->size >= 2 ? v << 2 : v) & 0x1FFFu;
+    }
+    tbase <<= 4;
+    uint32_t ia = (tbase + sh[0]) & 0x1FFFu, ibhi = (tbase + sh[1]) & 0x1FFFu, ic = (tbase + sh[2]) & 0x1FFFu, idhi = (tbase + sh[3]) & 0x1FFFu;
+    uint32_t iblo = ibhi, idlo = idhi;
+    if (tile->format == 1) { /* YUV */
+        iblo = (ia + ((sh[1] - sh[0]) << 1)) & 0x1FFFu;
+        idlo = (iblo + sh[3] - sh[0]) & 0x1FFFu;
+    }
+    uint32_t ix[6] = { ia, iblo, ibhi, ic, idlo, idhi };
+    if (st & 1) for (int k = 0; k < 6; k++) ix[k] ^= 8u;
+    int hib[6]; uint32_t lob[6];
+    for (int k = 0; k < 6; k++) { hib[k] = (ix[k] & 0x1000u) != 0; lob[k] = ix[k] & 0xFu; ix[k] >>= 2; }
+    uint32_t q0[4] = { ix[0], ix[1], ix[3], ix[4] }, sw[4], srt[8];
+    for (uint32_t b = 0; b < 4; b++) sw[b] = tmem16(rdp, copy_sort_idx(q0, b));
+    srt[0] = sw[lob[0] >> 2]; srt[1] = sw[lob[1] >> 2]; srt[2] = sw[lob[3] >> 2]; srt[3] = sw[lob[4] >> 2];
+    uint32_t hidx[4];
+    if (tlut) {
+        const uint32_t nyb[4] = { lob[0] & 3u, lob[1] & 3u, lob[3] & 3u, lob[4] & 3u };
+        for (uint32_t k = 0; k < 4; k++) hidx[k] = copy_color_index(tile, srt[k], nyb[k]) << 2 | k;
+    } else {
+        uint32_t q1[4] = { ix[0], ix[2], ix[3], ix[5] };
+        for (uint32_t b = 0; b < 4; b++) hidx[b] = copy_sort_idx(q1, b);
+    }
+    for (uint32_t b = 0; b < 4; b++) sw[b] = tmem16(rdp, hidx[b] | 0x400u);
+    if (tlut) for (int k = 0; k < 4; k++) srt[4 + k] = sw[k];
+    else { srt[4] = sw[lob[0] >> 2]; srt[5] = sw[lob[2] >> 2]; srt[6] = sw[lob[3] >> 2]; srt[7] = sw[lob[5] >> 2]; }
+    /* fetch_qword_copy */
+    int large = tfmt == 1 || (tfmt == 0 && tsize == 3);
+    uint32_t a, b, c, d;
+    if (tlut) { a = srt[4]; b = srt[5]; c = srt[6]; d = srt[7]; }
+    else if (large) { a = srt[0]; b = srt[1]; c = srt[2]; d = srt[3]; }
+    else { a = hib[0] ? srt[4] : srt[0]; b = hib[1] ? srt[5] : srt[1]; c = hib[3] ? srt[6] : srt[2]; d = hib[4] ? srt[7] : srt[3]; }
+    uint32_t lo = c << 16 | d, hi;
+    if (tsize == 2) hi = a << 16 | b;
+    else hi = copy_replicate(tile, a, lob[0] & 3u, tfmt, tsize) << 24 | copy_replicate(tile, b, lob[1] & 3u, tfmt, tsize) << 16 |
+              copy_replicate(tile, c, lob[3] & 3u, tfmt, tsize) << 8 | copy_replicate(tile, d, lob[4] & 3u, tfmt, tsize);
+    return (uint64_t)hi << 32 | lo;
+}
+/* tclod_copy: the tile with tex_lod_en, from the next two positions (no
+   minimum level, no LOD fraction) */
+static unsigned copy_tile(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32_t dsinc, int32_t dtinc, int32_t dwinc) {
+    uint64_t om = rdp->other_modes;
+    unsigned prim = rdp->prim_tile;
+    if (!((om >> 48) & 1u)) return prim;
+    int32_t ns, nt, fs, ft;
+    tc_div_raw(rdp, (int32_t)((uint32_t)s + (uint32_t)dsinc) >> 16, (int32_t)((uint32_t)t + (uint32_t)dtinc) >> 16,
+               (int32_t)((uint32_t)w + (uint32_t)dwinc) >> 16, &ns, &nt);
+    tc_div_raw(rdp, (int32_t)((uint32_t)s + (uint32_t)dsinc * 2u) >> 16, (int32_t)((uint32_t)t + (uint32_t)dtinc * 2u) >> 16,
+               (int32_t)((uint32_t)w + (uint32_t)dwinc * 2u) >> 16, &fs, &ft);
+    int lodclamp = ((ns | nt | fs | ft) & 0x60000) != 0;
+    int32_t lod = lodclamp ? 0 : lod_4x17(ns, fs, nt, ft, 0);
+    unsigned l = 0; int magnify = 0;
+    if ((lod & 0x4000) || lodclamp) l = rdp->max_level;
+    else if (lod < 32) magnify = 1;
+    else {
+        l = log2_8(((uint32_t)lod >> 5) & 0xFFu);
+        int distant = rdp->max_level ? ((lod & 0x6000) || l >= rdp->max_level) : 1;
+        if (distant) l = rdp->max_level;
+    }
+    return (prim + l + (((om >> 50) & 1u) && !magnify ? 1u : 0u)) & 7u;
+}
+static void render_copy(Rdp *rdp, const Derivs *dv, int flip) {
+    unsigned size = rdp->ci_size;
+    uint64_t om = rdp->other_modes;
+    int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
+    int32_t xinc = flip ? 1 : -1;
+    uint32_t adv = size == 0 ? 8u : 16u >> size, bpp = size == 2 ? 2u : 1u;
+    for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
+        if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
+        const RdpSpan *sp = &rdp->span[i];
+        int32_t s = sp->s, t = sp->t, w = sp->w;
+        uint32_t row = (uint32_t)i * rdp->ci_width;
+        uint32_t fbptr = rdp->ci_addr + (row + (uint32_t)sp->rx) * bpp, fbend = rdp->ci_addr + (row + (uint32_t)sp->lx) * bpp;
+        int32_t length = flip ? sp->lx - sp->rx : sp->rx - sp->lx;
+        for (int32_t j = 0; j <= length; j += (int32_t)adv) {
+            int32_t rs, rt;
+            tc_div_raw(rdp, s >> 16, t >> 16, w >> 16, &rs, &rt);
+            unsigned tn = copy_tile(rdp, s, t, w, dsinc, dtinc, dwinc);
+            uint64_t q = size >= 1 ? copy_fetch(rdp, tc_sat(rs), tc_sat(rt), tn) : 0;
+            unsigned amask = 0xFF;
+            if ((om >> 0) & 1u) { /* alpha_compare_en */
+                amask = 0;
+                if (size == 2) {
+                    for (int k = 0; k < 4; k++) if ((q >> (16 * k)) & 1u) amask |= 3u << (2 * k);
+                } else if (size == 1) {
+                    int dith = (int)((om >> 1) & 1u);
+                    uint32_t th = dith ? (irand(&rdp->rseed) & 0xFFu) : (uint32_t)rdp->blend.a;
+                    for (int k = 0; k < 4; k++) {
+                        /* dithered: the threshold rotated right 2 bits per byte below the top (angrylion) */
+                        uint32_t r = 2u * (3u - (uint32_t)k);
+                        uint32_t cur = dith ? ((th >> r) | (th << (8u - r))) & 0xFFu : th;
+                        if (((q >> (8 * k)) & 0xFFu) >= cur) amask |= 3u << (2 * k);
+                    }
+                }
+            }
+            int32_t wm = flip ? (int32_t)(fbend - fbptr + bpp) : (int32_t)(fbptr - fbend + bpp);
+            if (wm > 8) wm = 8;
+            uint32_t a = fbptr;
+            for (int k = 7; wm > 0; k--, wm--, a += (uint32_t)xinc)
+                if (amask & (1u << k)) wr8(rdp, a, (uint8_t)(q >> (8 * k)));
+            s = (int32_t)((uint32_t)s + (uint32_t)dsinc); t = (int32_t)((uint32_t)t + (uint32_t)dtinc);
+            w = (int32_t)((uint32_t)w + (uint32_t)dwinc);
+            fbptr += flip ? 8u : (uint32_t)-8;
+        }
+    }
+}
+
 static void draw_primitive(Rdp *rdp, const int32_t *e) {
     Derivs dv;
     walk_triangle(rdp, e, &dv);
@@ -1594,6 +1768,8 @@ static void draw_primitive(Rdp *rdp, const int32_t *e) {
         render_1cycle(rdp, &dv, flip);
     else if (cycle == 1 && pipeline_supported(rdp))
         render_2cycle(rdp, &dv, flip);
+    else if (cycle == 2 && rdp->ci_size != 3)
+        render_copy(rdp, &dv, flip);
     else
         rdp->not_drawn++;
 }
@@ -1619,12 +1795,12 @@ static void triangle(Rdp *rdp) {
 /* TEXTURE_RECTANGLE (flip): wiki "equivalent to a left-major triangle"
    with s, t at (ulx, uly) and d/dx, d/dy from dsdx, dtdy (flip exchanges
    s and t's directions); attribute layout as angrylion rdp_tex_rect. FILL
-   mode: as FILL_RECTANGLE (wiki); COPY mode: later step. */
+   mode: as FILL_RECTANGLE (wiki); COPY mode: render_copy (3e-2). */
 static void tex_rect(Rdp *rdp, uint64_t w0, uint64_t w1, int flip) {
     unsigned cycle = (unsigned)(rdp->other_modes >> 52) & 3u;
     if (cycle == 3) { fill_rectangle(rdp, w0 & ~(0x3Full << 56)); return; }
-    if (cycle == 2) { rdp->not_drawn++; return; }
     uint32_t xl = (uint32_t)(w0 >> 44) & 0xFFFu, yl = (uint32_t)(w0 >> 32) & 0xFFFu;
+    if (cycle == 2) yl |= 3; /* COPY: the bottom edge inclusive (wiki; angrylion yl |= 3) */
     uint32_t xh = (uint32_t)(w0 >> 12) & 0xFFFu, yh = (uint32_t)w0 & 0xFFFu;
     unsigned tn = (unsigned)(w0 >> 24) & 7u;
     uint32_t s = (uint32_t)(w1 >> 48) & 0xFFFFu, t = (uint32_t)(w1 >> 32) & 0xFFFFu;
@@ -1652,6 +1828,7 @@ static void tex_rect(Rdp *rdp, uint64_t w0, uint64_t w1, int flip) {
 static void rect_primitive(Rdp *rdp, uint64_t w) {
     uint32_t xl = (uint32_t)(w >> 44) & 0xFFFu, yl = (uint32_t)(w >> 32) & 0xFFFu;
     uint32_t xh = (uint32_t)(w >> 12) & 0xFFFu, yh = (uint32_t)w & 0xFFFu;
+    if (((rdp->other_modes >> 52) & 3u) == 2) yl |= 3; /* COPY: the bottom edge inclusive */
     int32_t e[44] = { 0 };
     e[0] = (int32_t)((0x3680u << 16) | yl);
     e[1] = (int32_t)((yl << 16) | yh);

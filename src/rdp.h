@@ -30,10 +30,10 @@
  * convert_one, the cycle-2 TEX0/TEX1 overlap).
  * Step 3d-4b: texture LOD in 2-cycle (d/dx and d/dy, per-cycle tiles).
  * Step 3e-1: 4- and 8-bit color images in 1/2-cycle.
- * Every other drawing command, cycle type and feature (textures, Z, COPY,
- * 4/8-bit color images in 1/2-cycle) is parsed and counted in
- * not_drawn, not drawn yet (later steps); for triangles the edge walker still
- * runs, so its spans can be inspected.
+ * Step 3e-2: COPY mode (16-bit, 4/8-bit and TLUT textures; alpha compare).
+ * Still counted in not_drawn and not drawn yet: Z compare/update (1/2-cycle)
+ * and COPY to a 32-bit image (unavailable, wiki); for triangles the edge
+ * walker still runs, so its spans can be inspected.
  *
  * Sources, in order: n64brew wiki "Reality Display Processor/Interface" and
  * "Reality Display Processor/Commands"; nemu64-test's RDP tests (hardware)

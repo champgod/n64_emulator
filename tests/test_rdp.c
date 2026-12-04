@@ -268,12 +268,15 @@ static void test_rdp_fill_rectangle(void) {
        History: until step 3c-1 this also covered 1-cycle (cyc 0); 1-cycle
        rectangles are drawn from 3c-1 on (tests "test_rdp_1cycle_*"), so
        only 2-cycle and COPY remained here. From step 3c-2 2-cycle is drawn
-       too (tests "test_rdp_2cycle_*"): only COPY remains. */
+       too (tests "test_rdp_2cycle_*"): only COPY remains. COPY draws from
+       3e-2 on (tests "test_rdp_copy_*") except to a 32-bit image (wiki:
+       "COPY mode is unavailable when a 32-bit color image is configured"),
+       so the COPY case now uses a 32-bit image (it was 16-bit). */
     { uint32_t r[4] = { 0, 0, 15 << 2, 15 << 2 };
       fill(0, 0xFFFFFFFFu, full, r, 3);
       for (unsigned i = 0; i < 0x200; i++) CHECK_EQ(ram[0x4000 + i], 0);
       for (unsigned cyc = 2; cyc < 3; cyc++) {
-          fill(2, 0xFFFFFFFFu, full, r, cyc);
+          fill(3, 0xFFFFFFFFu, full, r, cyc);
           CHECK_EQ(rdp.not_drawn, 1);
           for (unsigned i = 0; i < 0x200; i++) CHECK_EQ(ram[0x4000 + i], 0);
       } }
@@ -604,10 +607,13 @@ static void test_rdp_triangle_not_fill_mode(void) {
     uint64_t w[4];
     tri_words(w, 0x08, 1, 32, 32, 0, PX(8), 0, 0, 0, 0, PX(1));
     /* History: covered cycles 1..2 until step 3c-2, which draws 2-cycle
-       (tests "test_rdp_2cycle_*"); now COPY only. */
+       (tests "test_rdp_2cycle_*"); now COPY only. COPY draws from 3e-2 on
+       (tests "test_rdp_copy_*"): the triangle copies tile 0 of the
+       all-zero TMEM, so the image stays 0 (checked below); not_drawn was
+       expected to be 1 until then and is now 0. */
     for (unsigned cyc = 2; cyc < 3; cyc++) {
         tri_run(w, 4, full_sc, 0, 0, cyc);
-        CHECK_EQ(rdp.not_drawn, 1);
+        CHECK_EQ(rdp.not_drawn, 0);
         CHECK_EQ(rdp.span[5].valid, 1);
         CHECK_EQ(rdp.span[5].rx, 0);
         CHECK_EQ(rdp.span[5].lx, 5);
@@ -4088,6 +4094,482 @@ static void test_rdp_ci4_write(void) {
     }
 }
 
+/* ---- step 3e-2: COPY mode ---------------------------------------------------- */
+
+enum { TEXA = 0xC000, PALA = 0xE000 };
+#define OM_COPY (c_modes(2))
+#define OM_EN_TLUT (1ull << 47)
+#define OM_TEX_LOD (1ull << 48)
+#define OM_DETAIL (1ull << 50)
+static uint8_t tbyte(uint32_t i) { return (uint8_t)((i * 37u + 11u) ^ ((i >> 3) * 91u)); }
+static uint16_t tex16(uint32_t w, uint32_t s, uint32_t t) { return ram16(TEXA + (t * w + s) * 2); }
+/* TEXA filled with tbyte(); a LOAD_TILE of `rows` rows of `bytes` bytes
+   (as 8-bit, or 16-bit if size16) into TMEM 0 via tile 7: 3 commands */
+static unsigned copy_load(uint64_t *c, unsigned bytes, unsigned rows, int size16) {
+    for (uint32_t i = 0; i < bytes * rows; i++) ram[TEXA + i] = tbyte(i);
+    unsigned w = size16 ? bytes / 2 : bytes;
+    c[0] = c_teximg(0, size16 ? 2 : 1, w, TEXA);
+    c[1] = c_settile(0, size16 ? 2 : 1, bytes / 8, 0, 7, 0);
+    c[2] = c_tilecmd(0x34, 0, 0, (w - 1) << 2, (rows - 1) << 2, 7);
+    return 3;
+}
+/* image (size, width) at TIMG pre-filled with 0xEE for 8 lines, full
+   scissor (or sc_lrx pixels if nonzero), cmds, SYNC_FULL */
+static void copy_run(unsigned isize, unsigned iw, const uint64_t *cmds, unsigned n, uint32_t sc_lrx) {
+    unsigned bpp = isize == 2 ? 2 : isize == 3 ? 4 : 1;
+    for (uint32_t i = 0; i < iw * 8 * bpp; i++) ram[TIMG + i] = 0xEE;
+    irqs = 0;
+    uint32_t a = 0x100;
+    put64(ram, a, c_image(0, isize, iw, TIMG)); a += 8;
+    put64(ram, a, c_scissor(0, 0, (sc_lrx ? sc_lrx : iw - 1) << 2, TH << 2)); a += 8;
+    for (unsigned i = 0; i < n; i++, a += 8) put64(ram, a, cmds[i]);
+    put64(ram, a, SYNC_FULL); a += 8;
+    run_list(0x100, a);
+    CHECK_EQ(irqs, 1);
+}
+
+/* 16-bit textures to a 16-bit image (wiki "Texture Rectangle": in COPY
+   mode the lower-right bounds are inclusive; dsdx 4.0 steps 64 bits of
+   16-bit texels, so each pixel is the texel at (s + x - ulx, t + y -
+   uly)); FILL_RECTANGLE in COPY mode is a texture rectangle with tile, s,
+   t, dsdx and dtdy all 0 (wiki), so every line repeats texels 0..3 of
+   line 0; the scissor is inclusive on the right in COPY mode (wiki); alpha
+   compare on a 16-bit image writes only texels with bit 0 set (wiki); a
+   32-bit image draws nothing (wiki: "COPY mode is unavailable"; counted in
+   not_drawn, NOT FROM THE WIKI). Texture RGBA16 32x8. */
+static void test_rdp_copy_16(void) {
+    static const uint32_t cs[4][6] = { { 0, 1, 15, 4, 3, 2 }, { 0, 0, 7, 7, 0, 0 }, { 0, 2, 3, 2, 9, 5 }, { 0, 0, 23, 1, 1, 6 } };
+    for (int ci = 0; ci < 4; ci++)
+        for (int ac = 0; ac < 2; ac++) {
+            reset();
+            uint64_t c[8], w[2];
+            unsigned n = copy_load(c, 64, 8, 1);
+            c[n++] = c_settile(0, 2, 8, 0, 0, 0);
+            c[n++] = OM_COPY | (ac ? OM_ALPHA_COMPARE : 0);
+            const uint32_t *k = cs[ci];
+            c_texrect(w, 0, k[0] << 2, k[1] << 2, k[2] << 2, k[3] << 2, 0, (int32_t)(k[4] << 5), (int32_t)(k[5] << 5), 4 << 10, 1 << 10);
+            c[n++] = w[0]; c[n++] = w[1];
+            copy_run(2, 32, c, n, 0);
+            CHECK_EQ(rdp.not_drawn, 0);
+            unsigned bad = 0;
+            for (uint32_t y = 0; y < 8; y++)
+                for (uint32_t x = 0; x < 32; x++) {
+                    uint16_t want = 0xEEEE;
+                    if (x >= k[0] && x <= k[2] && y >= k[1] && y <= k[3]) {
+                        uint16_t tx = tex16(32, k[4] + x - k[0], k[5] + y - k[1]);
+                        if (!ac || (tx & 1u)) want = tx;
+                    }
+                    bad += ram16(TIMG + (y * 32 + x) * 2) != want;
+                }
+            CHECK_EQ(bad, 0);
+        }
+    /* FILL_RECTANGLE in COPY mode; then the scissor's inclusive right edge */
+    for (int sc = 0; sc < 2; sc++) {
+        reset();
+        uint64_t c[8];
+        unsigned n = copy_load(c, 64, 8, 1);
+        c[n++] = c_settile(0, 2, 8, 0, 0, 0);
+        c[n++] = OM_COPY;
+        c[n++] = c_fillrect(0, 1 << 2, 11 << 2, 3 << 2);
+        copy_run(2, 32, c, n, sc ? 6 : 0);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < 8; y++)
+            for (uint32_t x = 0; x < 32; x++) {
+                int in = x <= (sc ? 6u : 11u) && y >= 1 && y <= 3;
+                bad += ram16(TIMG + (y * 32 + x) * 2) != (in ? tex16(32, x & 3u, 0) : 0xEEEE);
+            }
+        CHECK_EQ(bad, 0);
+    }
+    /* 32-bit image */
+    reset();
+    uint64_t c[8], w[2];
+    unsigned n = copy_load(c, 64, 8, 1);
+    c[n++] = c_settile(0, 2, 8, 0, 0, 0);
+    c[n++] = OM_COPY;
+    c_texrect(w, 0, 0, 0, 7 << 2, 3 << 2, 0, 0, 0, 4 << 10, 1 << 10);
+    c[n++] = w[0]; c[n++] = w[1];
+    copy_run(3, 32, c, n, 0);
+    CHECK_EQ(rdp.not_drawn, 1);
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < 32 * 8 * 4; i++) bad += ram[TIMG + i] != 0xEE;
+    CHECK_EQ(bad, 0);
+}
+
+/* The 8 bytes of one COPY step for 4/8-bit textures (angrylion
+   fetch_qword_copy, NOT FROM THE WIKI): the upper four are texels s..s+3
+   made into bytes; the lower four are the 16-bit TMEM words holding texels
+   s+2 and s+3. tsize 0/1; nyb(i) = the nibble index of texel i. */
+static uint8_t copy_rep(unsigned fmt, unsigned tsize, unsigned pal, uint32_t texel) {
+    if (tsize == 1) return fmt == 3 ? (uint8_t)((texel >> 4) * 0x11u) : (uint8_t)texel;
+    if (fmt == 2) return (uint8_t)(pal << 4 | texel);
+    if (fmt == 3) { /* IA4 (3-bit intensity, 1-bit alpha) as angrylion: n replicated, then 3:3:2 */
+        uint32_t n = texel * 0x11u;
+        return (uint8_t)((n & 0xE0u) | ((n & 0xE0u) >> 3) | ((n & 0xC0u) >> 6));
+    }
+    return (uint8_t)(texel * 0x11u);
+}
+static uint8_t copy_byte(unsigned fmt, unsigned tsize, unsigned pal, uint32_t rowb, uint32_t s, unsigned k) {
+    /* texel s of the row starting at TEXA + rowb */
+    #define TX(i) (tsize ? ram[TEXA + rowb + (i)] : (uint32_t)(ram[TEXA + rowb + (i) / 2] >> (((i) & 1u) ? 0 : 4)) & 0xFu)
+    if (k < 4) return copy_rep(fmt, tsize, pal, TX(s + k));
+    uint32_t tx = s + 2 + ((k - 4) >> 1);              /* texel s+2 (bytes 4, 5) or s+3 (6, 7) */
+    uint32_t sb = tsize ? (tx & ~1u) : (tx >> 2) * 2;  /* byte address of its 16-bit word */
+    return ram[TEXA + rowb + sb + (k & 1u)];
+    #undef TX
+}
+
+/* 8-bit images (angrylion, NOT FROM THE WIKI beyond "4-bit or 8-bit
+   texture ... only possible if the destination color image is 8-bit"):
+   one step per 8 pixels writes the 8 bytes of copy_byte(); I8, CI8 (no
+   TLUT), IA8, I4, IA4, CI4; s even and odd, a span that ends inside a step
+   (lrx 29: pixels 30, 31 not written), lines t0 + y. */
+static void test_rdp_copy_8(void) {
+    static const unsigned fmts[6][2] = { { 4, 1 }, { 2, 1 }, { 3, 1 }, { 4, 0 }, { 3, 0 }, { 2, 0 } };
+    for (int f = 0; f < 6; f++)
+        for (uint32_t s0 = 0; s0 < 3; s0++)
+            for (int clip = 0; clip < 2; clip++) {
+                unsigned fmt = fmts[f][0], tsz = fmts[f][1];
+                reset();
+                uint64_t c[8], w[2];
+                unsigned n = copy_load(c, 64, 6, 0);
+                c[n++] = c_settile(fmt, tsz, 8, 0, 0, 5);
+                c[n++] = OM_COPY;
+                uint32_t lrx = clip ? 29 : 31;
+                c_texrect(w, 0, 0, 1 << 2, lrx << 2, 4 << 2, 0, (int32_t)(s0 << 5), 1 << 5, 8 << 10, 1 << 10);
+                c[n++] = w[0]; c[n++] = w[1];
+                copy_run(1, 40, c, n, 0);
+                CHECK_EQ(rdp.not_drawn, 0);
+                unsigned bad = 0;
+                for (uint32_t y = 0; y < 8; y++)
+                    for (uint32_t x = 0; x < 40; x++) {
+                        uint8_t want = 0xEE;
+                        if (x <= lrx && y >= 1 && y <= 4)
+                            want = copy_byte(fmt, tsz, 5, (y - 1 + 1) * 64, s0 + (x / 8) * 8, x % 8);
+                        if (ram[TIMG + y * 40 + x] != want && bad < 4)
+                            printf("    copy_8 f%d s%u clip%d (%u,%u): %02x want %02x\n", f, s0, clip, x, y, ram[TIMG + y * 40 + x], want);
+                        bad += ram[TIMG + y * 40 + x] != want;
+                    }
+                CHECK_EQ(bad, 0);
+            }
+}
+
+/* TLUT (wiki: "CI textures are treated as 16-bit in COPY mode as the TLUT
+   is 16-bit"): CI8 and CI4 (palette 3) to a 16-bit image; each pixel is
+   the TLUT entry of its texel (angrylion read_tmem_copy, the four texels'
+   entries, NOT FROM THE WIKI beyond the quote). Palette loaded with
+   LOAD_TLUT to TMEM 0x800. */
+static uint16_t palv(uint32_t i) { return (uint16_t)(i * 0x9E37u ^ 0x5A5Au); }
+static void test_rdp_copy_tlut(void) {
+    for (unsigned tsz = 0; tsz < 2; tsz++)
+        for (uint32_t s0 = 0; s0 < 6; s0 += 5) {
+            reset();
+            uint64_t c[12], w[2];
+            unsigned n = copy_load(c, 64, 4, 0);
+            for (uint32_t i = 0; i < 256; i++) { ram[PALA + 2 * i] = (uint8_t)(palv(i) >> 8); ram[PALA + 2 * i + 1] = (uint8_t)palv(i); }
+            c[n++] = c_teximg(0, 2, 256, PALA);
+            c[n++] = c_settile(2, 0, 0, 0x100, 6, 0);
+            c[n++] = c_tilecmd(0x30, 0, 0, 255 << 2, 0, 6);
+            c[n++] = c_settile(2, tsz, 8, 0, 0, 3);
+            c[n++] = OM_COPY | OM_EN_TLUT;
+            c_texrect(w, 0, 0, 0, 15 << 2, 3 << 2, 0, (int32_t)(s0 << 5), 0, 4 << 10, 1 << 10);
+            c[n++] = w[0]; c[n++] = w[1];
+            copy_run(2, 32, c, n, 0);
+            unsigned bad = 0;
+            for (uint32_t y = 0; y < 8; y++)
+                for (uint32_t x = 0; x < 32; x++) {
+                    uint16_t want = 0xEEEE;
+                    if (x < 16 && y < 4) {
+                        uint32_t i = s0 + x, b = ram[TEXA + y * 64 + (tsz ? i : i / 2)];
+                        want = palv(tsz ? b : (3u << 4 | ((i & 1u) ? b & 0xFu : b >> 4)));
+                    }
+                    if (ram16(TIMG + (y * 32 + x) * 2) != want && bad < 3)
+                        printf("    copy_tlut tsz %u s0 %u (%u,%u): %04x want %04x\n", tsz, s0, x, y, ram16(TIMG + (y * 32 + x) * 2), want);
+                    bad += ram16(TIMG + (y * 32 + x) * 2) != want;
+                }
+            CHECK_EQ(bad, 0);
+        }
+}
+
+/* Coordinates (angrylion tc_pipeline_copy, NOT FROM THE WIKI beyond the
+   tile fields' meaning): shift, minus the tile's sl/tl, then mask and
+   mirror per texel (s..s+3) - no clamping even with cs/ct set. RGBA16
+   32x8 to a 16-bit image; s0, t0 integers; dsdx 4.0 so step k starts at
+   s0 + 4k before the shift. */
+static int32_t wrap_m(int32_t c, unsigned mask, unsigned mir) {
+    if (!mask) return c;
+    if (mir && ((c >> mask) & 1)) c = ~c;
+    return c & ((1 << mask) - 1);
+}
+static void test_rdp_copy_wrap(void) {
+    /* masks, ms, maskt, mt, shifts, shiftt, sl, tl, s0, t0, clamp */
+    static const unsigned cs[7][11] = {
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, { 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, { 3, 1, 1, 1, 0, 0, 0, 0, 2, 0, 0 },
+        { 0, 0, 2, 0, 1, 0, 0, 0, 4, 1, 0 }, { 0, 0, 0, 0, 0, 15, 3, 1, 5, 1, 1 }, { 2, 1, 2, 1, 0, 0, 1, 1, 3, 2, 1 },
+        { 0, 0, 0, 0, 2, 0, 1, 0, 8, 2, 1 } };
+    for (int ci = 0; ci < 7; ci++) {
+        const unsigned *k = cs[ci];
+        reset();
+        uint64_t c[10], w[2];
+        unsigned n = copy_load(c, 64, 8, 1);
+        c[n++] = c_settile_full(0, 2, 8, 0, 0, 0, k[10], k[3], k[2], k[5], k[10], k[1], k[0], k[4]);
+        c[n++] = c_tilecmd(0x32, k[6] << 2, k[7] << 2, 1 << 2, 1 << 2, 0); /* sh, th 1: clamping would show */
+        c[n++] = OM_COPY;
+        c_texrect(w, 0, 0, 0, 15 << 2, 3 << 2, 0, (int32_t)(k[8] << 5), (int32_t)(k[9] << 5), 4 << 10, 1 << 10);
+        c[n++] = w[0]; c[n++] = w[1];
+        copy_run(2, 32, c, n, 0);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < 8; y++)
+            for (uint32_t x = 0; x < 32; x++) {
+                uint16_t want = 0xEEEE;
+                if (x < 16 && y < 4) {
+                    int32_t S = (int32_t)(k[8] + (x / 4) * 4), T = (int32_t)(k[9] + y);
+                    S = k[4] < 11 ? S >> k[4] : S << (16 - k[4]);
+                    T = k[5] < 11 ? T >> k[5] : T << (16 - k[5]);
+                    int32_t ss = wrap_m(S - (int32_t)k[6] + (int32_t)(x % 4), k[0], k[1]);
+                    int32_t tt = wrap_m(T - (int32_t)k[7], k[2], k[3]);
+                    want = tex16(32, (uint32_t)ss, (uint32_t)tt);
+                }
+                if (ram16(TIMG + (y * 32 + x) * 2) != want && bad < 3)
+                    printf("    copy_wrap %d (%u,%u): %04x want %04x\n", ci, x, y, ram16(TIMG + (y * 32 + x) * 2), want);
+                bad += ram16(TIMG + (y * 32 + x) * 2) != want;
+            }
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Alpha compare to an 8-bit image (angrylion, NOT FROM THE WIKI): the four
+   lower bytes of the step (copy_byte 4..7) are compared with the threshold
+   (blend alpha; dithered: angrylion's noise byte, rotated right 2 bits per
+   byte), byte 4 + i gating pixels 2i and 2i+1 of the step. I8, s0 1. */
+static uint32_t t_irand(uint32_t *st) { *st = *st * 0x343FDu + 0x269EC3u; return (*st >> 16) & 0x7FFFu; }
+static void test_rdp_copy_alpha8(void) {
+    static const uint32_t ths[4] = { 0, 0x80, 0xC4, 0xFF };
+    for (int dith = 0; dith < 2; dith++)
+        for (int ti = 0; ti < 4; ti++) {
+            reset();
+            uint32_t seed = rdp.rseed;
+            uint64_t c[10], w[2];
+            unsigned n = copy_load(c, 64, 4, 0);
+            c[n++] = c_settile(4, 1, 8, 0, 0, 0);
+            c[n++] = OM_COPY | OM_ALPHA_COMPARE | (dith ? OM_DITHER_ALPHA : 0);
+            c[n++] = c_rgba(0x39, ths[ti]);
+            c_texrect(w, 0, 0, 0, 31 << 2, 3 << 2, 0, 1 << 5, 0, 8 << 10, 1 << 10);
+            c[n++] = w[0]; c[n++] = w[1];
+            copy_run(1, 40, c, n, 0);
+            unsigned bad = 0, written = 0;
+            for (uint32_t y = 0; y < 4; y++)
+                for (uint32_t st = 0; st < 4; st++) {
+                    uint32_t th = dith ? t_irand(&seed) & 0xFFu : ths[ti];
+                    for (uint32_t i = 0; i < 8; i++) {
+                        uint32_t r = 2 * (i / 2), cur = dith ? ((th >> r) | (th << (8 - r))) & 0xFFu : th;
+                        uint8_t g = copy_byte(4, 1, 0, y * 64, 1 + st * 8, 4 + i / 2);
+                        uint8_t want = g >= cur ? copy_byte(4, 1, 0, y * 64, 1 + st * 8, i) : 0xEE;
+                        written += g >= cur;
+                        bad += ram[TIMG + y * 40 + st * 8 + i] != want;
+                    }
+                }
+            CHECK_EQ(bad, 0);
+            if (!dith) CHECK_EQ(written > 0 && written < 128, ti > 0 && ti < 3);
+        }
+}
+
+/* The drawing direction (angrylion render_spans_copy, NOT FROM THE WIKI):
+   a step's bytes go from the span's start (rx) towards its end, one byte
+   per 8-bit pixel - leftwards for right-major triangles. Untextured
+   triangles: s = t = 0, so each step writes the same 8 bytes (I8 tile 0).
+   The span ends come from the edge walker (tested in step 3b). */
+static void test_rdp_copy_direction(void) {
+    uint64_t tw[2][4];
+    tri_words(tw[0], 0x08, 1, 32, 32, 0, PX(8), 0, 0, 0, 0, PX(1));
+    tri_words(tw[1], 0x08, 0, 32, 32, 0, PX(0), 0, PX(17), 0, PX(17), -PX(2));
+    for (int ti = 0; ti < 2; ti++) {
+        reset();
+        uint64_t c[10];
+        unsigned n = copy_load(c, 64, 4, 0);
+        c[n++] = c_settile(4, 1, 8, 0, 0, 0);
+        c[n++] = OM_COPY;
+        for (int i = 0; i < 4; i++) c[n++] = tw[ti][i];
+        copy_run(1, 40, c, n, 0);
+        unsigned bad = 0, drawn = 0;
+        for (uint32_t y = 0; y < 8; y++) {
+            const RdpSpan *sp = &rdp.span[y];
+            for (int32_t x = 0; x < 40; x++) {
+                uint8_t want = 0xEE;
+                int in = sp->valid && (ti == 0 ? x >= sp->rx && x <= sp->lx : x <= sp->rx && x >= sp->lx);
+                if (in) { int32_t d = ti == 0 ? x - sp->rx : sp->rx - x; want = copy_byte(4, 1, 0, 0, 0, (unsigned)(d % 8)); drawn++; }
+                if (ram[TIMG + y * 40 + (uint32_t)x] != want && bad < 6)
+                    printf("    copy_dir %d (%d,%u) span %d %d..%d: %02x want %02x\n", ti, x, y, sp->valid, sp->rx, sp->lx, ram[TIMG + y * 40 + (uint32_t)x], want);
+                bad += ram[TIMG + y * 40 + (uint32_t)x] != want;
+            }
+        }
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(drawn > 20, 1);
+    }
+}
+
+/* Tile choice (angrylion tclod_copy, NOT FROM THE WIKI): with tex_lod_en
+   the LOD comes from the next two steps' coordinates; a rectangle's
+   maximum level is 0, so the tile is the primitive's unless detail is on
+   and the LOD is not magnifying (>= 1 texel per step): then the next tile.
+   Tile 1 here starts two texture lines later. dsdx 4.0 (LOD 4) and 0.5
+   (magnify). */
+static void test_rdp_copy_lod_tile(void) {
+    for (int mode = 0; mode < 4; mode++)
+        for (int mag = 0; mag < 2; mag++) {
+            reset();
+            uint64_t c[10], w[2];
+            unsigned n = copy_load(c, 64, 8, 1);
+            c[n++] = c_settile(0, 2, 8, 0, 0, 0);
+            c[n++] = c_settile(0, 2, 8, 16, 1, 0);
+            uint64_t f = mode == 1 ? OM_TEX_LOD : mode == 2 ? OM_TEX_LOD | OM_DETAIL : mode == 3 ? OM_DETAIL : 0;
+            c[n++] = OM_COPY | f;
+            c_texrect(w, 0, 0, 0, 15 << 2, 1 << 2, 0, 0, 0, mag ? 1 << 9 : 4 << 10, 1 << 10);
+            c[n++] = w[0]; c[n++] = w[1];
+            copy_run(2, 32, c, n, 0);
+            unsigned bad = 0, tile1 = mode == 2 && !mag;
+            for (uint32_t y = 0; y < 2; y++)
+                for (uint32_t x = 0; x < 16; x++) {
+                    uint32_t s = mag ? (x / 4) / 2 + x % 4 : x;
+                    bad += ram16(TIMG + (y * 32 + x) * 2) != tex16(32, s, y + (tile1 ? 2 : 0));
+                }
+            CHECK_EQ(bad, 0);
+        }
+}
+
+/* Wiki ("Texture Rectangle"): "In COPY and FILL mode the fractional bits
+   are ignored and the lower-right bounds are inclusive": fractional
+   corners draw the same pixels and texels as their integer parts (the
+   texture coordinates get no subpixel correction in COPY mode, angrylion).
+   Upper-left 0.75/1.25 and 0.5/1.5, lower-right 15.5/3.75 and 15.25/3.5,
+   against 0/1 - 15/3. */
+static void test_rdp_copy_fraction(void) {
+    static const uint32_t fr[3][4] = { { 0, 0, 0, 0 }, { 3, 1, 2, 3 }, { 2, 2, 1, 2 } };
+    for (int f = 0; f < 3; f++) {
+        reset();
+        uint64_t c[8], w[2];
+        unsigned n = copy_load(c, 64, 8, 1);
+        c[n++] = c_settile(0, 2, 8, 0, 0, 0);
+        c[n++] = OM_COPY;
+        c_texrect(w, 0, fr[f][0], (1 << 2) | fr[f][1], (15 << 2) | fr[f][2], (3 << 2) | fr[f][3], 0, 2 << 5, 1 << 5, 4 << 10, 1 << 10);
+        c[n++] = w[0]; c[n++] = w[1];
+        copy_run(2, 32, c, n, 0);
+        unsigned bad = 0;
+        for (uint32_t y = 0; y < 8; y++)
+            for (uint32_t x = 0; x < 32; x++) {
+                uint16_t want = (x <= 15 && y >= 1 && y <= 3) ? tex16(32, 2 + x, y) : 0xEEEE;
+                if (ram16(TIMG + (y * 32 + x) * 2) != want && bad < 3)
+                    printf("    copy_frac %d (%u,%u): %04x want %04x\n", f, x, y, ram16(TIMG + (y * 32 + x) * 2), want);
+                bad += ram16(TIMG + (y * 32 + x) * 2) != want;
+            }
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* 4-bit images in COPY mode (wiki "Set Color Image": "4-bit modes only
+   write 0s as bytes"): the rectangle's bytes (one per pixel, angrylion,
+   NOT FROM THE WIKI) become 0, with an I8 texture of nonzero bytes. */
+static void test_rdp_copy_ci4_image(void) {
+    reset();
+    uint64_t c[8], w[2];
+    unsigned n = copy_load(c, 64, 4, 0);
+    c[n++] = c_settile(4, 1, 8, 0, 0, 0);
+    c[n++] = OM_COPY;
+    c_texrect(w, 0, 0, 1 << 2, 19 << 2, 2 << 2, 0, 0, 0, 8 << 10, 1 << 10);
+    c[n++] = w[0]; c[n++] = w[1];
+    copy_run(0, 40, c, n, 0);
+    unsigned bad = 0;
+    for (uint32_t y = 0; y < 8; y++)
+        for (uint32_t x = 0; x < 40; x++) bad += ram[TIMG + y * 40 + x] != ((x <= 19 && y >= 1 && y <= 2) ? 0 : 0xEE);
+    CHECK_EQ(bad, 0);
+}
+
+/* Texture coordinates in COPY mode go through the same divide and clamp
+   as in 1-cycle mode (angrylion tclod_copy calls tclod_tcclamp, NOT FROM
+   THE WIKI): without perspective a 16-bit s simply wraps (s from 1022.0 in
+   steps of 4.0 reaches texels 1026 & 31 = 2, ...); with perspective (w = 0
+   in a rectangle) the divide overflows and is clamped. The first pixel of
+   COPY step k must show the texel 1-cycle point sampling shows at pixel k
+   (dsdx 4.0 in both), compared without bit 0 (coverage in 1-cycle).
+   RGBA16 32x4, mask_s 5, mask_t 2: an unmasked t past the texture would
+   differ between the two (angrylion: 1-cycle rows t & 0xFF, COPY
+   (line * t) & 0x1FF words). */
+static void test_rdp_copy_coord_clamp(void) {
+    static const int32_t s0s[3] = { 0x7FC0, 0x0123, (int32_t)0x8460 };
+    for (int persp = 0; persp < 2; persp++)
+        for (int si = 0; si < 3; si++) {
+            uint16_t one[16];
+            for (int copy = 0; copy < 2; copy++) {
+                reset();
+                uint64_t c[10], w[2];
+                unsigned n = copy_load(c, 64, 4, 1);
+                c[n++] = c_settile_full(0, 2, 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 5, 0);
+                uint64_t ps = persp ? 1ull << 51 : 0;
+                if (copy) c[n++] = OM_COPY | ps;
+                else { c[n++] = PASS_OM | 1ull << 43 /* no YUV conversion */ | ps; c[n++] = CC_TEX0; }
+                c_texrect(w, 0, 0, 0, copy ? 63 << 2 : 16 << 2, copy ? 0 : 1 << 2, 0, s0s[si], 0, 4 << 10, 1 << 10);
+                c[n++] = w[0]; c[n++] = w[1];
+                copy_run(2, 64, c, n, 0);
+                if (!copy) for (uint32_t x = 0; x < 16; x++) one[x] = ram16(TIMG + x * 2);
+                else {
+                    unsigned bad = 0;
+                    for (uint32_t k = 0; k < 16; k++) {
+                        if ((ram16(TIMG + k * 8) | 1u) != (one[k] | 1u) && bad < 3)
+                            printf("    coord persp %d s %x k %u: %04x want %04x\n", persp, (unsigned)s0s[si], k, ram16(TIMG + k * 8), one[k]);
+                        bad += (ram16(TIMG + k * 8) | 1u) != (one[k] | 1u);
+                    }
+                    CHECK_EQ(bad, 0);
+                    if (!persp && si == 0) CHECK_EQ(ram16(TIMG + 8), tex16(32, 2, 0)); /* the wrap */
+                }
+            }
+        }
+}
+
+/* As test_rdp_copy_direction with textured triangles (id 0x0A): s steps by
+   d/dx once per COPY step, in the drawing direction (angrylion: dsinc =
+   -ds for right-major spans, NOT FROM THE WIKI); step k of a line fetches
+   texels from (span s - k * ds) / 32 (right-major) or + (left-major).
+   d/dx 8.0 texels, s 24.0 at the triangles' x origin; added after the
+   3e-2 mutation run, where a dropped sign survived the untextured test. */
+static void test_rdp_copy_direction_textured(void) {
+    uint64_t tw[2][4];
+    tri_words(tw[0], 0x0A, 1, 32, 32, 0, PX(8), 0, 0, 0, 0, PX(1));
+    tri_words(tw[1], 0x0A, 0, 32, 32, 0, PX(0), 0, PX(17), 0, PX(17), -PX(2));
+    int32_t s0[2] = { 8 << 5, 40 << 5 };
+    for (int ti = 0; ti < 2; ti++) {
+        reset();
+        uint64_t c[20];
+        unsigned n = copy_load(c, 64, 4, 0);
+        c[n++] = c_settile(4, 1, 8, 0, 0, 0);
+        c[n++] = OM_COPY;
+        for (int i = 0; i < 4; i++) c[n++] = tw[ti][i];
+        c[n++] = (uint64_t)(uint16_t)s0[ti] << 48;                  /* s, t, w */
+        c[n++] = (uint64_t)(uint16_t)(8 << 5) << 48;                /* ds/dx 8.0 */
+        for (int i = 0; i < 6; i++) c[n++] = 0;
+        copy_run(1, 40, c, n, 0);
+        unsigned bad = 0, steps = 0;
+        int32_t ds = (8 << 5) << 16;
+        for (uint32_t y = 0; y < 8; y++) {
+            const RdpSpan *sp = &rdp.span[y];
+            for (int32_t x = 0; x < 40; x++) {
+                uint8_t want = 0xEE;
+                int in = sp->valid && (ti == 0 ? x >= sp->rx && x <= sp->lx : x <= sp->rx && x >= sp->lx);
+                if (in) {
+                    int32_t d = ti == 0 ? x - sp->rx : sp->rx - x, k = d / 8;
+                    int32_t sk = (int32_t)((uint32_t)sp->s + (uint32_t)(ti == 0 ? ds : -ds) * (uint32_t)k);
+                    int32_t idx = (int32_t)(int16_t)(uint16_t)(sk >> 16) >> 5;
+                    CHECK_EQ(idx >= 0 && idx < 60, 1);
+                    if (idx < 0 || idx >= 60) idx = 0;
+                    want = copy_byte(4, 1, 0, 0, (uint32_t)idx, (unsigned)(d % 8));
+                    steps += k > 0 && d % 8 == 0;
+                }
+                bad += ram[TIMG + y * 40 + (uint32_t)x] != want;
+            }
+        }
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(steps > 2, ti == 1);
+    }
+}
+
 void run_rdp_tests(void) {
     RUN(test_rdp_start_end_masking);
     RUN(test_rdp_start_pending);
@@ -4178,4 +4660,15 @@ void run_rdp_tests(void) {
     RUN(test_rdp_ci8_write);
     RUN(test_rdp_ci8_read);
     RUN(test_rdp_ci4_write);
+    RUN(test_rdp_copy_16);
+    RUN(test_rdp_copy_8);
+    RUN(test_rdp_copy_tlut);
+    RUN(test_rdp_copy_wrap);
+    RUN(test_rdp_copy_alpha8);
+    RUN(test_rdp_copy_direction);
+    RUN(test_rdp_copy_direction_textured);
+    RUN(test_rdp_copy_lod_tile);
+    RUN(test_rdp_copy_fraction);
+    RUN(test_rdp_copy_ci4_image);
+    RUN(test_rdp_copy_coord_clamp);
 }

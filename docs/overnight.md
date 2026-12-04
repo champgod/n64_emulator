@@ -1493,3 +1493,50 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,472,493 checks, 0 failures.
 - nemu64-test: the same 46 failures.
 - Dillon's: 26 of 26.
+
+## RDP step 3e-2: COPY mode (2026-12-03)
+
+**What's in it:** texture rectangles, fill rectangles and triangles in COPY mode. 16-bit textures go to 16-bit images; 4- and 8-bit textures go to 8-bit images; CI textures go through the 16-bit TLUT. A 32-bit image draws nothing and is counted in not_drawn, because the wiki says COPY is "unavailable" there. Not drawn yet: Z (next).
+
+**From the wiki:**
+- Rectangles are inclusive on the right and bottom, and their fractional bits are ignored.
+- The scissor is inclusive on the right.
+- dsdx steps 64 bits of texels.
+- FILL_RECTANGLE acts as TEXTURE_RECTANGLE with tile, s, t, dsdx and dtdy all 0.
+- 16-bit alpha compare looks only at texel bit 0.
+- 4-bit images get zeros.
+
+**From angrylion (NOT FROM THE WIKI):**
+- **One step = one 64-bit fetch of texels s..s+3:**
+  - TMEM reads are bank-sorted; shift, minus sl/tl, then mask and mirror per texel; no clamping.
+  - TLUT: the four texels' palette entries.
+  - 4/8-bit textures: the upper word holds texels s..s+3 made into bytes; the lower word holds the 16-bit TMEM words containing texels s+2 and s+3.
+- **Writing:** a step's bytes are written from the span's start in the drawing direction (leftwards for right-major), stopping at the span's end.
+- **8-bit alpha compare:** the lower word's bytes are compared with blend alpha. With dithering, the threshold is a noise byte rotated right by 2 bits per byte.
+- **Tile choice (tclod_copy):** uses the next two steps' coordinates, with no minimum level.
+- **Edge walker:** COPY skips the attributes' x-fraction correction.
+- **Coordinates:** they go through the same divide and clamp as 1-cycle. 1-cycle fetches use row `t & 0xFF`, but COPY uses `(line * t) & 0x1FF` words, so the two differ for an unmasked t past the texture.
+
+**Uncertainty, worth a hardware test:** in angrylion an 8-bit COPY step writes 8 pixels from only 4 distinct texels. With s even, they come out as s, s+1, s+2, s+3, s+2, s+3, s+2, s+3. The wiki's "64-bits worth of texels" would suggest 8 distinct texels. I followed angrylion. Not a direct contradiction, so it is not in the pending decisions.
+
+**Not modelled:** hidden bits on COPY writes, including angrylion's delayed 8-bit hidden-bit writes (same family as 3e-1). Also not modelled: the wiki's "upper_left.x should be 0 (crash?)" and "lower_right.x a multiple of 4 minus 1 (memory corruption)". Both are TOVERIFY on the wiki; angrylion just clips the last step to the span.
+
+**Test history:**
+- `test_rdp_fill_rectangle`: its COPY "not drawn" case now uses a 32-bit image.
+- `test_rdp_triangle_not_fill_mode`: COPY now draws there (zeros from an empty TMEM), so it expects not_drawn 0.
+- Both have history comments.
+
+**Tests:**
+- `copy_16`, `copy_8`, `copy_tlut`, `copy_wrap`, `copy_alpha8` (plain and dithered).
+- `copy_direction` and `copy_direction_textured` (the latter added after a dsinc-sign mutant survived).
+- `copy_lod_tile`, `copy_fraction`, `copy_ci4_image`.
+- `copy_coord_clamp`: cross-checks against 1-cycle point sampling, with and without perspective.
+
+**My test errors:** a wrong palette-load tile; a byte-index mixup; an expectation of clamping in non-perspective mode (angrylion wraps 16 bits); a 1-cycle reference missing bi_lerp_0. None were emulator bugs.
+
+**Mutation check:** 34 mutants. All are caught except one equivalent (`8 >> (size - 1)` vs `16 >> size`). The second round added tests for the 4-bit image and the perspective clamp.
+
+**Results:**
+- Unit tests: 4,472,845 checks, 0 failures.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.
