@@ -25,6 +25,7 @@
  * Step 3d-2b: TLUT (palette) sampling for point-sampled textures.
  * Step 3d-3a: bilinear filtering (with and without TLUT, mid_texel) in 1-cycle.
  * Step 3d-3b: perspective correction (persp_tex_en), textured triangles.
+ * Step 3d-3c: texture LOD in 1-cycle (tile selection, detail, sharpen, LOD fraction).
  * Every other drawing command, cycle type and feature (textures, Z, COPY,
  * 4/8-bit color images in 1/2-cycle) is parsed and counted in
  * not_drawn, not drawn yet (later steps); for triangles the edge walker still
@@ -131,6 +132,8 @@ typedef struct Rdp {
     RdpColor texel0, texel1;          /* texture samples (TEX0, TEX1 combiner inputs) */
     int32_t k0, k1, k2, k3;           /* SET_CONVERT texture filter constants (9-bit signed) */
     unsigned prim_tile;               /* tile of the primitive being drawn */
+    unsigned max_level;               /* the primitive's maximum LOD level (triangle word 0 53:51; rectangles 0) */
+    int32_t lod_frac;                 /* LOD_FRACTION combiner input (9 bits) */
     int32_t noise, blender_shade_alpha;
     uint32_t rseed;                   /* noise generator (NOT FROM HARDWARE) */
     uint8_t cvgbuf[1024];             /* coverage masks of the current line */

@@ -1298,3 +1298,66 @@ Every changed expectation keeps its old value in a history comment. New tests fa
 - Unit tests: 4,454,669 checks, 0 failures.
 - nemu64-test: 46, unchanged (cache only).
 - Dillon's: 26 of 26.
+
+## RDP step 3d-3c: texture LOD in 1-cycle (2026-12-03)
+
+**What's in it:** texture LOD in 1-cycle mode:
+- tex_lod_en (bit 48) selects the tile per pixel, from the primitive's tile plus the level;
+- detail (bit 50) and sharpen (bit 49);
+- the LOD_FRACTION combiner input (RGB C 13, alpha C 0);
+- the triangle's maximum level (word 0, 53:51); texture rectangles use level 0;
+- min_level from SET_PRIM_COLOR.
+
+Every 1-cycle texture mode now draws. What's left: textures in 2-cycle, COPY mode, Z.
+
+**From the wiki:**
+- L = 32 · 2^(N − base);
+- below min_level the base tile is used;
+- detail and sharpen exist;
+- texture rectangles use the base tile.
+
+**From angrylion (tex.c / rasterizer.c: tclod_4x17_to_15, lodfrac_lodtile_signals, tclod_1cycle_current/next, render_spans_1cycle), NOT FROM THE WIKI:**
+- **lod:** the larger of |Δs| and |Δt| between two later sample positions. A negative difference counts one less, and 0x4000 or more is distant.
+- **Overflow:** any of the four coordinates over or underflowing the divide makes the LOD distant.
+- **Level:** log2 of the low 8 bits of lod/32. It is distant at the maximum level, or at lod 0x2000 and above.
+- **Fraction:** (lod·8 >> level) & 0xFF. It is 0xFF when distant and 0 when magnified, unless detail or sharpen is on (then lod·8 or min_level·8, plus 0x100 for sharpen).
+- **Detail:** adds one tile when not magnified.
+- **Sample positions:**
+  - Each sample's LOD comes from its next and far positions: (+1, +2) normally.
+  - Near the end of a span the far position is one pixel behind.
+  - Near the end of a span it can instead come from the next line's start, depending on whether the span length plus scissor offset is over 7, exactly 7 or exactly 6.
+- **State between primitives:** the tile and fraction carry from pixel to pixel through the TEX1 sample. Each span's first pixel computes its own.
+
+**Pending decision for the user (new):** SET_PRIM_COLOR's min_level is 47:40 (8 bits) in the wiki, but 44:40 (5 bits) in angrylion. No hardware test settles it.
+- Kept at 5 bits (hardware-derived), like the other pending items.
+- It only matters for values of 32 and up.
+- `test_rdp_lod_hand`'s last case (min_level written as 0x48) pins it and flips with the decision.
+- The source comment said "wiki: 44:40" until this step. That was wrong, and it is now corrected.
+
+**Test history:**
+- `test_rdp_1cycle_not_yet` case 0 was TEX0 with LOD. It is now TEX0 with LOD and Z compare, not drawn because of the Z.
+- In `test_rdp_tex_rect_modes_not_yet`, cases 0–4 (sharpen, detail, LOD with detail, LOD, the LOD-fraction input) now run in 2-cycle, where textures are not drawn yet.
+- Both have history comments.
+
+**Tests:**
+- `lod_random`: 600 triangles, 10,392 pixels, against a model (m_lod_tri / m_lod) written in its own form.
+  - Variation: LOD on and off, detail, sharpen, prim tile, min and max level, left- and right-major, widths 1–12, scissor, affine and perspective, w near 0.
+  - Three passes: TEX0 tile, LOD fraction, TEX1 tile.
+  - All 8 tiles were seen, and 4,114 fractions fell strictly between levels.
+- `lod_hand`: 11 wiki-formula cases. k texels per pixel gives tile base + log2 k; k = 3 gives fraction 128, half way between levels; there are cases for magnified, max-level clamp, detail and min_level, plus the 5-bit min_level pin.
+- `lod_rect`: rectangles always use their tile, with fraction 0xFF.
+- `lod_mutation_gaps`: a one-pixel long span and a 7-pixel span taking positions from the next line, w ≤ 0 distant, lod 0x2080 (distant at 0x2000+, the detail fraction), and the alpha LOD input.
+- `lod_persp_spans`: 400 perspective triangles with strong w gradients. Only these make the next-line position choices visible; with affine coordinates every pixel-to-pixel distance is equal. The next-line rule changed the tile 314 times. It also covers a near-only underflow.
+
+**Mutation check:**
+- First run: 36 mutants, 23 caught, 1 didn't compile (rewritten).
+- Added the TEX1 pass, `lod_mutation_gaps` and `lod_persp_spans`. One of my own test cases was mis-set (both positions underflowed); I fixed it so only the near one does.
+- Now every non-equivalent mutant is caught. Three are equivalent:
+  - the 0x1C000 vs 0x18000 distant mask (bit 14 is already in lod);
+  - masking lod/32 to 9 bits (log2_8 only looks at bits 1–7);
+  - dropping the `lod < min_level` comparison (a 5-bit min_level is always below 32; this becomes testable if the decision goes to 8 bits).
+
+**Results:**
+- Unit tests: 4,458,960 checks, 0 failures (-Werror, ASan/UBSan).
+- nemu64-test: the same 46 failures by name (cache only).
+- Dillon's: 26 of 26.

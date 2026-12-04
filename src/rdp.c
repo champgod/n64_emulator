@@ -320,9 +320,7 @@ static int32_t clamp9(int32_t v) { /* wiki: 256-383 -> 255, 384-511 -> 0 */
     return (v & 0x100) ? ((v & 0x80) ? 0 : 0xFF) : v;
 }
 
-/* Combiner inputs (wiki tables). ch: 0-2 r/g/b, 3 alpha. Texture inputs
-   and LOD fraction are not reached here (such primitives are not drawn
-   yet); they read 0. */
+/* Combiner inputs (wiki tables). ch: 0-2 r/g/b, 3 alpha. */
 static int32_t chan(const RdpColor *c, int ch) { return ch == 0 ? c->r : ch == 1 ? c->g : ch == 2 ? c->b : c->a; }
 static int32_t cc_rgb(const Rdp *rdp, int slot, unsigned code, int ch) {
     /* slot 0 A, 1 B, 2 C, 3 D */
@@ -343,7 +341,8 @@ static int32_t cc_rgb(const Rdp *rdp, int slot, unsigned code, int ch) {
         case 2: return chan(&rdp->texel1, ch);
         case 8: return rdp->texel0.a;
         case 9: return rdp->texel1.a;
-        default: return 0; /* 13 LOD fraction (not yet); 16+ zero */
+        case 13: return rdp->lod_frac;
+        default: return 0; /* 16+ zero */
         }
     }
     unsigned c = slot == 3 ? (code & 7u) : (code & 0xFu);
@@ -369,7 +368,8 @@ static int32_t cc_alpha(const Rdp *rdp, int slot, unsigned code) {
         case 6: return (int32_t)rdp->prim_lod_frac;
         case 1: return rdp->texel0.a;
         case 2: return rdp->texel1.a;
-        default: return 0; /* 0 LOD fraction (not yet), 7 zero */
+        case 0: return rdp->lod_frac;
+        default: return 0; /* 7 zero */
         }
     }
     switch (code) {
@@ -807,17 +807,78 @@ static int32_t tc_sat(int32_t v) {
     if ((v & 0x18000) == 0x10000) return 0x8000;
     return v & 0xFFFF;
 }
-/* s, t, w: the interpolated values' upper halves (s10.5 / w s10.5) */
-static void tc_coord(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32_t *os, int32_t *ot) {
+/* s, t, w: the interpolated values' upper halves (s10.5 / w s10.5). Raw:
+   17 bits plus the over/underflow flags (LOD uses these) */
+static void tc_div_raw(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32_t *os, int32_t *ot) {
     if (!((rdp->other_modes >> 51) & 1u)) { /* tcdiv_nopersp */
-        *os = tc_sat(sign16(s) & 0x1FFFF); *ot = tc_sat(sign16(t) & 0x1FFFF);
+        *os = sign16(s) & 0x1FFFF; *ot = sign16(t) & 0x1FFFF;
         return;
     }
     if (!tcdiv_ready) tcdiv_init();
     int w_carry = sign16(w) <= 0;
     int32_t e = tcdiv_table[w & 0x7FFF], shift = e & 0xF, rcp = e >> 4;
-    *os = tc_sat(tcdiv_one(s, rcp, shift, w_carry));
-    *ot = tc_sat(tcdiv_one(t, rcp, shift, w_carry));
+    *os = tcdiv_one(s, rcp, shift, w_carry);
+    *ot = tcdiv_one(t, rcp, shift, w_carry);
+}
+
+/* Texture LOD (step 3d-3c). Wiki: tex_lod_en (bit 48) enables texture
+   LOD; the LOD selecting tile N is 32 * 2^(N - base tile) (base: the
+   triangle's tile; rectangles tile 0... and their max level is 0, so they
+   always use the base tile, angrylion); below min_level (SET_PRIM_COLOR)
+   the base tile; the maximum level from the triangle (word 0 53:51);
+   detail (bit 50) and sharpen (bit 49) modes; LOD_FRACTION is a combiner
+   input. NOT FROM THE WIKI (angrylion tclod_4x17_to_15,
+   lodfrac_lodtile_signals, tclod_1cycle_current/next): the LOD is the
+   larger of |ds|, |dt| between two later pixels of the span (1-cycle: no
+   vertical term), negative differences one less (~d), 0x4000 and up
+   "distant"; which pixels depends on the position in the span (near the
+   end: one behind, or the next line's start); the fraction and tile rules
+   below. */
+static int32_t lod_4x17(int32_t scurr, int32_t snext, int32_t tcurr, int32_t tnext) {
+    int32_t ds = ((snext & 0x1FFFF) ^ 0x10000) - 0x10000 - (((scurr & 0x1FFFF) ^ 0x10000) - 0x10000);
+    if (ds & 0x20000) ds = ~ds & 0x1FFFF;
+    int32_t dt = ((tnext & 0x1FFFF) ^ 0x10000) - 0x10000 - (((tcurr & 0x1FFFF) ^ 0x10000) - 0x10000);
+    if (dt & 0x20000) dt = ~dt & 0x1FFFF;
+    int32_t d = ds > dt ? ds : dt;
+    int32_t lod = d & 0x7FFF;
+    if (d & 0x1C000) lod |= 0x4000;
+    return lod;
+}
+static unsigned log2_8(uint32_t v) { unsigned k = 0; for (unsigned b = 1; b < 8; b++) if ((v >> b) & 1u) k = b; return k; }
+static void lod_signals(const Rdp *rdp, int lodclamp, int32_t lod, unsigned *l_tile, int *magnify, int *distant, int32_t *lf) {
+    uint64_t om = rdp->other_modes;
+    int sharpen = (int)((om >> 49) & 1u), detail = (int)((om >> 50) & 1u);
+    if ((lod & 0x4000) || lodclamp) {
+        *magnify = 0; *l_tile = 0; *distant = 1; *lf = 0xFF;
+    } else if (lod < (int32_t)rdp->prim_min_level || lod < 32) {
+        int32_t base = lod < (int32_t)rdp->prim_min_level ? (int32_t)rdp->prim_min_level : lod;
+        *magnify = 1; *l_tile = 0; *distant = rdp->max_level == 0;
+        if (!sharpen && !detail) *lf = *distant ? 0xFF : 0;
+        else *lf = base << 3 | (sharpen ? 0x100 : 0);
+    } else {
+        *magnify = 0;
+        *l_tile = log2_8(((uint32_t)lod >> 5) & 0xFFu);
+        *distant = rdp->max_level ? ((lod & 0x6000) || *l_tile >= rdp->max_level) : 1;
+        if (!sharpen && !detail && *distant) *lf = 0xFF;
+        else *lf = ((lod << 3) >> *l_tile) & 0xFF;
+    }
+}
+/* The LOD of a sample from its "next" and "far" raw coordinates: sets *lf
+   and, with tex_lod_en, the tile */
+static void lod_apply(const Rdp *rdp, int32_t ns, int32_t nt, int32_t fs, int32_t ft, unsigned prim_tile, unsigned *tile, int32_t *lf) {
+    int lodclamp = ((fs | ft | ns | nt) & 0x60000) != 0;
+    int32_t lod = lodclamp ? 0 : lod_4x17(ns, fs, nt, ft);
+    unsigned l_tile; int magnify, distant;
+    lod_signals(rdp, lodclamp, lod, &l_tile, &magnify, &distant, lf);
+    if ((rdp->other_modes >> 48) & 1u) {
+        if (distant) l_tile = rdp->max_level;
+        unsigned detail = (unsigned)((rdp->other_modes >> 50) & 1u);
+        *tile = (prim_tile + l_tile + (detail && !magnify ? 1u : 0u)) & 7u;
+    }
+}
+static void tc_coord(const Rdp *rdp, int32_t s, int32_t t, int32_t w, int32_t *os, int32_t *ot) {
+    tc_div_raw(rdp, s, t, w, os, ot);
+    *os = tc_sat(*os); *ot = tc_sat(*ot);
 }
 static int32_t tc_shift(int32_t coord, unsigned shifter) {
     if (shifter < 11) return (int32_t)(int16_t)(uint16_t)((uint32_t)coord & 0xFFFFu) >> shifter;
@@ -1154,6 +1215,8 @@ static int alpha_compare(Rdp *rdp, const Px *p, int32_t alpha) {
     return alpha >= th;
 }
 
+/* a texture coordinate's upper half k pixels on */
+static int32_t tc_at(int32_t base, int32_t inc, int32_t k) { return (int32_t)((uint32_t)base + (uint32_t)inc * (uint32_t)k) >> 16; }
 static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     if (!bldiv_ready) bldiv_init();
     CcFields f = cc_fields(rdp->combine, 1);
@@ -1166,6 +1229,9 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
     int32_t cdith = 7, adith = 0;
     int bilerp0 = (int)((rdp->other_modes >> 43) & 1u);
     int32_t dsinc = flip ? dv->ds : -dv->ds, dtinc = flip ? dv->dt : -dv->dt, dwinc = flip ? dv->dw : -dv->dw;
+    int dolod = ((rdp->other_modes >> 48) & 1u) || cc_uses_lod(f);
+    unsigned tile1 = rdp->prim_tile, newtile = rdp->prim_tile; /* per primitive (angrylion) */
+    int32_t prelodfrac = 0;
 
     for (int32_t i = rdp->span_y0; i <= rdp->span_y1; i++) {
         if (i < 0 || i >= RDP_SPANS || !rdp->span[i].valid) continue;
@@ -1182,34 +1248,62 @@ static void render_1cycle(Rdp *rdp, const Derivs *dv, int flip) {
             tt = (int32_t)((uint32_t)tt + (uint32_t)(dtinc * scdiff));
             tw = (int32_t)((uint32_t)tw + (uint32_t)(dwinc * scdiff));
         }
-        int longspan = length + scdiff > 7;
+        int longspan = length + scdiff > 7, midspan = length + scdiff == 7, onelessthanmid = length + scdiff == 6;
+        const RdpSpan *nl = (i + 1 < RDP_SPANS && rdp->span[i + 1].valid) ? &rdp->span[i + 1] : NULL;
         /* shade steps every pixel, drawn or rejected */
         for (int32_t j = 0; j <= length; j++, x += xinc) {
             uint32_t cvg, cvbit, memcvg;
             int32_t offx, offy, out[3];
             cvmask_info(rdp->cvgbuf[x & 1023], &cvg, &cvbit, &offx, &offy);
-            if (tex) {
+            if (tex || dolod) {
                 /* TEX0: this pixel's sample (the previous pixel's TEX1 after
                    the first); TEX1: the next pixel's (wiki RH#001), from the
                    next line's start at the end of a long span when that
-                   line is drawn (angrylion get_texel1_1cycle) */
-                if (j) rdp->texel0 = rdp->texel1;
+                   line is drawn (angrylion get_texel1_1cycle). With LOD,
+                   each sample's tile and LOD fraction come from two later
+                   positions (angrylion tclod_1cycle_current / _next). */
+                int endspan = j == length, preendspan = j == length - 1;
+                int32_t ns, nt, nw;
+                if (!endspan || !longspan || !nl) { ns = tc_at(ts, dsinc, 1); nt = tc_at(tt, dtinc, 1); nw = tc_at(tw, dwinc, 1); }
+                else { ns = nl->s >> 16; nt = nl->t >> 16; nw = nl->w >> 16; }
+                int32_t rns, rnt;
+                tc_div_raw(rdp, ns, nt, nw, &rns, &rnt);
+                if (j) { rdp->texel0 = rdp->texel1; rdp->lod_frac = prelodfrac; }
                 else {
                     int32_t cs0, ct0;
                     tc_coord(rdp, ts >> 16, tt >> 16, tw >> 16, &cs0, &ct0);
-                    tex_sample(rdp, &rdp->texel0, cs0, ct0, rdp->prim_tile, bilerp0);
+                    if (dolod) {
+                        int32_t fs, ft, fw, rfs, rft;
+                        if (nl && endspan && longspan) { fs = tc_at(nl->s, dsinc, 1); ft = tc_at(nl->t, dtinc, 1); fw = tc_at(nl->w, dwinc, 1); }
+                        else if (nl && ((preendspan && longspan) || (endspan && midspan))) { fs = tc_at(ts, dsinc, -1); ft = tc_at(tt, dtinc, -1); fw = tc_at(tw, dwinc, -1); }
+                        else { fs = tc_at(ts, dsinc, 2); ft = tc_at(tt, dtinc, 2); fw = tc_at(tw, dwinc, 2); }
+                        tc_div_raw(rdp, fs, ft, fw, &rfs, &rft);
+                        lod_apply(rdp, rns, rnt, rfs, rft, rdp->prim_tile, &tile1, &rdp->lod_frac);
+                    }
+                    tex_sample(rdp, &rdp->texel0, cs0, ct0, tile1, bilerp0);
                 }
-                int32_t ns, nt, nw;
-                if (j != length || !longspan || i + 1 >= RDP_SPANS || !rdp->span[i + 1].valid) {
-                    ns = (int32_t)((uint32_t)ts + (uint32_t)dsinc) >> 16; nt = (int32_t)((uint32_t)tt + (uint32_t)dtinc) >> 16;
-                    nw = (int32_t)((uint32_t)tw + (uint32_t)dwinc) >> 16;
-                } else {
-                    ns = rdp->span[i + 1].s >> 16; nt = rdp->span[i + 1].t >> 16; nw = rdp->span[i + 1].w >> 16;
-                }
+                int nextspan = endspan;
+                endspan = preendspan; preendspan = j == length - 2;
                 ts = (int32_t)((uint32_t)ts + (uint32_t)dsinc); tt = (int32_t)((uint32_t)tt + (uint32_t)dtinc);
                 tw = (int32_t)((uint32_t)tw + (uint32_t)dwinc);
-                tc_coord(rdp, ns, nt, nw, &ns, &nt);
-                tex_sample(rdp, &rdp->texel1, ns, nt, rdp->prim_tile, bilerp0);
+                if (dolod) { /* the TEX1 pixel's LOD: positions relative to it (ts) or the next line */
+                    const int32_t *bs = NULL; /* base: NULL = this line (ts), else the next line's start */
+                    int kn = 1, kf = 2;
+                    if (nl) {
+                        if (!nextspan) {
+                            if (!endspan || !longspan) { if ((preendspan && longspan) || (endspan && midspan)) kf = -1; }
+                            else { bs = &nl->s; kn = 0; kf = 1; }
+                        } else if (longspan) { bs = &nl->s; kn = 1; kf = 2; }
+                        else if (midspan) { bs = &nl->s; kn = 0; kf = 1; }
+                        else if (onelessthanmid) kf = -1;
+                    }
+                    int32_t b_s = bs ? nl->s : ts, b_t = bs ? nl->t : tt, b_w = bs ? nl->w : tw;
+                    int32_t rxs, rxt, rfs, rft;
+                    tc_div_raw(rdp, tc_at(b_s, dsinc, kn), tc_at(b_t, dtinc, kn), tc_at(b_w, dwinc, kn), &rxs, &rxt);
+                    tc_div_raw(rdp, tc_at(b_s, dsinc, kf), tc_at(b_t, dtinc, kf), tc_at(b_w, dwinc, kf), &rfs, &rft);
+                    lod_apply(rdp, rxs, rxt, rfs, rft, rdp->prim_tile, &newtile, &prelodfrac);
+                }
+                tex_sample(rdp, &rdp->texel1, tc_sat(rns), tc_sat(rnt), newtile, bilerp0);
             }
             shade_pixel(rdp, dv, rgba, cvg, offx, offy);
             for (int c = 0; c < 4; c++) rgba[c] += inc[c];
@@ -1325,10 +1419,7 @@ static int pipeline_supported(const Rdp *rdp, int two_cycle) {
         if (cc_uses_texture(cc_fields(rdp->combine, 1)) || cc_uses_texture(cc_fields(rdp->combine, 0))) return 0;
         return 1;
     }
-    CcFields f = cc_fields(rdp->combine, 1);
-    if (cc_uses_lod(f)) return 0;                                   /* LOD fraction */
-    if (cc_uses_tex(f) && ((om >> 48) & 0x7u)) return 0;            /* LOD, sharpen, detail */
-    return 1;
+    return 1; /* 1-cycle: every texture mode (3d-3c) */
 }
 
 static void draw_primitive(Rdp *rdp, const int32_t *e) {
@@ -1337,6 +1428,7 @@ static void draw_primitive(Rdp *rdp, const int32_t *e) {
     unsigned cycle = (unsigned)(rdp->other_modes >> 52) & 3u;
     int flip = (int)(((uint32_t)e[0] >> 23) & 1u);
     rdp->prim_tile = ((uint32_t)e[0] >> 16) & 7u;
+    rdp->max_level = ((uint32_t)e[0] >> 19) & 7u;
     if (cycle == 3 && rdp->ci_size != 0)
         render_fill(rdp, flip);
     else if (cycle == 0 && pipeline_supported(rdp, 0))
@@ -1608,7 +1700,12 @@ static void execute(Rdp *rdp) {
         else if (id == 0x3B) rdp->env = c;
         else {
             rdp->prim = c;
-            rdp->prim_min_level = (uint32_t)(w >> 40) & 0x1Fu; /* wiki: 44:40 */
+            /* min_level: the wiki gives 47:40 (8 bits); angrylion reads
+               44:40 (5 bits). Kept at 5 bits (hardware-derived) pending
+               the user's decision (docs/overnight.md, 3d-3c); only values
+               of 32 and up differ. The comment here said "wiki: 44:40"
+               until 3d-3c, which was wrong. */
+            rdp->prim_min_level = (uint32_t)(w >> 40) & 0x1Fu;
             rdp->prim_lod_frac = (uint32_t)(w >> 32) & 0xFFu;  /* wiki: 39:32 */
         }
         break;
