@@ -633,8 +633,11 @@ void n64sys_tick(N64Sys *s, uint32_t pclocks) {
             s->cart_latch_valid = 0;
     }
     s->vi_line_clock += pclocks;
-    while (s->vi_line_clock >= N64_PCLOCKS_PER_VI_LINE) {
-        s->vi_line_clock -= N64_PCLOCKS_PER_VI_LINE;
+    uint32_t htotal = s->vi[7] & 0xFFFu;
+    uint32_t line = htotal ? (uint32_t)(((uint64_t)(htotal + 1u) * 93750000u + 24340906u) / 48681812u)
+                           : N64_PCLOCKS_PER_VI_LINE;
+    while (s->vi_line_clock >= line) {
+        s->vi_line_clock -= line;
         uint32_t half_lines = s->vi[6] & 0x3FFu; /* V_SYNC: half-lines per field */
         if (half_lines < 2)
             half_lines = 525;

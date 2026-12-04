@@ -34,9 +34,13 @@ enum { N64_MI_SP = 0x01, N64_MI_SI = 0x02, N64_MI_AI = 0x04, N64_MI_VI = 0x08,
 #define N64_SP_SSTEP    0x020u
 #define N64_SP_INTBREAK 0x040u
 
-/* PCLOCKs per VI line (NTSC, H_SYNC 3093 quarter pixels at 48.68 MHz VI
-   clock, CPU at 93.75 MHz: about 1490). Approximate. */
-#define N64_PCLOCKS_PER_VI_LINE 1490u
+/* PClocks per VI line: (H_TOTAL + 1) VI clocks (wiki "Video Interface":
+   NTSC H_TOTAL 3093, VI clock 48.681812 MHz, so 63.56 us) at the CPU's
+   93.75 MHz, rounded: 5958. Used while H_TOTAL is 0 (VI not set up); a
+   game's own H_TOTAL then sets the length (n64sys_tick).
+   History: was 1490, a factor of 4 too short (the VI ran 4x too fast
+   against the CPU); found when the front end measured fields per second. */
+#define N64_PCLOCKS_PER_VI_LINE 5958u
 
 /* PClocks a cart write latch stays visible (hardware: between ~30 and ~330
    instructions in nemu64-test's decay test). Approximate. */

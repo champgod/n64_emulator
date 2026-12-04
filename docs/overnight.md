@@ -1591,3 +1591,41 @@ Texture LOD and the LOD fraction in 2-cycle are still counted in not_drawn (3d-4
 - Unit tests: 4,475,747 checks, 0 failures (-Werror, ASan+UBSan).
 - nemu64: the same 46 failures by name.
 - Dillon's: 26 of 26.
+
+## Front end: VI scan-out and SDL3 window (2026-12-03)
+
+**Added:**
+- **`src/vi.c`, `vi_scanout`:** builds the VI's picture from its registers and RDRAM.
+  - Active area (wiki "Video Interface"): H_END − H_START screen pixels by (V_END − V_START)/2 lines.
+  - Pixel choice: the integer part of X_OFFSET + x·X_SCALE and Y_OFFSET + y·Y_SCALE (2.10) picks the framebuffer pixel.
+  - TYPE 0/1, or an empty area, gives no picture.
+  - 16-bit components become 8 bits with zero low bits (angrylion, NOT FROM THE WIKI).
+- **`tools/n64run.c` (`make n64run`, release -O2, no sanitizers, still -Werror):**
+  - an SDL3 window (Homebrew SDL3 in /opt/homebrew), the active area stretched to the window;
+  - .z64/.v64/.n64 detection;
+  - a picture at each V_CURRENT wrap;
+  - `--frames N --dump f.bmp --headless` for checking without a window.
+- **Tests (`tests/test_vi.c`):** NTSC 320×240 16-bit mapping, 40 random scale/offset/area/depth cases against the wiki's formula, colour expansion, and blank modes.
+
+**Emulator bug found (fixed):**
+- **What was wrong:** N64_PCLOCKS_PER_VI_LINE was 1490. A line is H_TOTAL+1 = 3094 VI clocks at 48.681812 MHz (wiki), about 63.56 µs, which is 5958 PClocks at 93.75 MHz. The VI ran 4× too fast against the CPU, so a game got a quarter of its CPU time per frame.
+- **Fix:** the line length now comes from H_TOTAL; until a game sets it, the NTSC default 5958 is used.
+- **Tests:** `test_vi` checks 5958, and that H_TOTAL 3093 and 2047 give 5958 and 3944.
+- **Uncertainty:** the NTSC VI clock is used for PAL/MPAL too. PAL's VI clock is 49.66 MHz, so PAL lines are about 2% long.
+
+**Not modelled yet:**
+- VI resampling (AA_MODE other than REPLICATE is sampled as REPLICATE), AA, divot, dedither, gamma;
+- the REPLICATE fetch erratum;
+- the field bit of V_CURRENT (interlace);
+- "no VI interrupt when TYPE is 0" (the interrupt still fires);
+- mid-frame register changes.
+
+**Speed (release build, M-series Mac, n64-systemtest):**
+- 60 VI fields in 4.4 s, about 13.6 fields/s, roughly 23% of full speed. The timing model is one PClock per instruction.
+- `sample` profile: nearly all the time is in the CPU interpreter (vr4300_step/execute, address translation per fetch, the generic bus read).
+- Next optimisation candidates: an instruction-fetch fast path (cache the translated page) and direct RDRAM access before the generic bus.
+
+**Results:**
+- Unit tests: 4,475,778 checks, 0 failures.
+- nemu64: the same 46 failures.
+- Dillon's: 26 of 26.

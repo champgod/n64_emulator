@@ -640,6 +640,24 @@ static void test_vi(void) {
     CHECK_EQ(rd(0x04400010, 4), 0x20C);
     n64sys_tick(&sys, N64_PCLOCKS_PER_VI_LINE);
     CHECK_EQ(rd(0x04400010, 4), 0);
+    /* The NTSC line is 3094 VI clocks at 48.681812 MHz (wiki): 63.56 us,
+       5958 PClocks at 93.75 MHz. (Added with the front end, when 1490 was
+       found to be 4x short.) */
+    CHECK_EQ(N64_PCLOCKS_PER_VI_LINE, 5958);
+    /* H_TOTAL sets the line: 3093 as the default; 2047 (the wiki's
+       power-on value) 2048 VI clocks = 3944 PClocks */
+    static const uint32_t ht[2] = { 3093, 2047 }, len[2] = { 5958, 3944 };
+    for (unsigned i = 0; i < 2; i++) {
+        boot_sys();
+        wr(0x04400018, 4, 0x20D);
+        wr(0x0440001C, 4, ht[i]);
+        n64sys_tick(&sys, len[i] - 1);
+        CHECK_EQ(rd(0x04400010, 4), 0);
+        n64sys_tick(&sys, 1);
+        CHECK_EQ(rd(0x04400010, 4), 2);
+        n64sys_tick(&sys, 9 * len[i]);
+        CHECK_EQ(rd(0x04400010, 4), 20);
+    }
 }
 
 static void test_hle_boot(void) {
